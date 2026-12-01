@@ -59,7 +59,7 @@ import {
   type FabricTraceContextV1,
 } from "./trace-context.js";
 import type { FabricTokenUsagePayload } from "../lifecycle/types.js";
-import { AgentAdmission, assertAgentTask, beginAgentSettlement, createAgentLifecycle, finishAgentSettlement, terminalAgentStatuses, type AgentLifecycleState } from "./lifecycle.js";
+import { AgentAdmission, assertAgentTask, beginAgentSettlement, createAgentLifecycle, finishAgentSettlement, terminalAgentStatuses, toWaitTimeoutSnapshot, type AgentLifecycleState } from "./lifecycle.js";
 import { removeTree } from "./rm.js";
 import {
   adoptedWorkerHandle,
@@ -2191,7 +2191,7 @@ export class AgentManager {
           if (launched?.settled) {
             return this.#consumeSettled(launched);
           }
-          return { ...this.status(id), timedOut: true };
+          return toWaitTimeoutSnapshot(this.status(id));
         }
         if ("result" in raced.value) {
           queued.background = false;
@@ -2209,7 +2209,7 @@ export class AgentManager {
         if (managed.settled) {
           return this.#consumeSettled(managed);
         }
-        return { ...this.status(id), timedOut: true };
+        return toWaitTimeoutSnapshot(this.status(id));
       }
       managed.background = false;
       this.#onResultConsumed?.(id);

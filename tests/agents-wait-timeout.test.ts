@@ -7,7 +7,9 @@ import { ActorManager } from "../src/actors/manager.js";
 import { GlobalActorRegistry } from "../src/actors/global-registry.js";
 import { AGENT_STATUS_POLL_INTERVAL_MS } from "../src/agents/constants.js";
 import { AgentManager } from "../src/agents/manager.js";
+import { agentServiceArgs, agentServiceDescriptors } from "../src/agents/service-schema.js";
 import type { AgentRunResult, AgentWaitResult } from "../src/agents/types.js";
+import { WORKER_RECOVERY_FILE } from "../src/agents/worker-recovery.js";
 import { DEFAULT_FABRIC_CONFIG, MAX_AGENT_TIMEOUT_MS, type FabricAgentConfig } from "../src/config.js";
 import { validationMessage } from "../src/core/action-arguments.js";
 import { LifecycleBroker } from "../src/lifecycle/broker.js";
@@ -596,6 +598,240 @@ describe("agents.wait observation-only timeoutMs", () => {
     const otherDone = await provider.invoke("wait", { id: otherId, timeoutMs: 5_000 }, invocationContext()) as AgentWaitResult;
     expect(otherDone).toMatchObject({ id: otherId, status: "completed", residency: "durable", text: "other done" });
     expect("timedOut" in otherDone).toBe(false);
+  });
+
+  it("keeps hosted AgentService wait/join schemas and descriptions free of timeoutMs", () => {
+    const descriptors = agentServiceDescriptors({
+      steer: true,
+      followUp: true,
+      compact: true,
+      resume: true,
+      topology: true,
+    });
+    const wait = descriptors.find((entry) => entry.name === "wait")!;
+    const join = descriptors.find((entry) => entry.name === "join")!;
+    expect(wait).toBeDefined();
+    expect(join).toBeDefined();
+    expect(join.description).toContain("Alias for agents.wait");
+    expect(join.inputSchema).toEqual(wait.inputSchema);
+    expect(wait.inputSchema).not.toHaveProperty("properties.timeoutMs");
+    expect(wait.description).not.toMatch(/timeoutMs/i);
+    expect(join.description).not.toMatch(/timeoutMs/i);
+    expect(() => agentServiceArgs("wait", { id: "child-1", timeoutMs: 500 })).toThrow(/Invalid hosted agents\.wait/);
+    expect(() => agentServiceArgs("join", { id: "child-1", timeoutMs: 500 })).toThrow(/Invalid hosted agents\.join/);
+  });
+
+  it("never reports a terminal status alongside timedOut: true if status.json is terminal before settlement", async () => {
+    vi.useFakeTimers();
+    const runner = registerControllableRunner("wait-timeout-presettle");
+    const { provider, manager } = setupProvider();
+
+    const handle = await provider.invoke("spawn", {
+      task: "pre-settle race",
+      runner: runner.runnerId,
+    }, invocationContext()) as { id: string };
+
+    // Simulate a terminal status.json written on disk before AgentManager's poll
+    // settles the run (for example during a retry, worktree capture, or fast exit).
+    const statusFile = path.join(manager.runDirectory(handle.id)!, "status.json");
+    const existing = JSON.parse(fs.readFileSync(statusFile, "utf8")) as Record<string, unknown>;
+    fs.writeFileSync(statusFile, JSON.stringify({
+      ...existing,
+      status: "stopped",
+      finishedAt: 123,
+      error: "transient worker stop",
+      outcome: "indeterminate",
+    }));
+
+    // Time out before the 250ms AgentManager status poll runs.
+    const bounded = provider.invoke("wait", { id: handle.id, timeoutMs: 100 }, invocationContext()) as Promise<AgentWaitResult>;
+    await vi.advanceTimersByTimeAsync(100);
+    const snapshot = await settledNow(bounded);
+
+    expect(snapshot).toMatchObject({ id: handle.id, status: "running", timedOut: true });
+    expect(snapshot).not.toBe("still-pending");
+    if (snapshot !== "still-pending") {
+      expect("finishedAt" in snapshot).toBe(false);
+      expect("error" in snapshot).toBe(false);
+      expect("outcome" in snapshot).toBe(false);
+    }
+
+    // Restore live status and settle cleanly to confirm normal completion afterwards.
+    runner.run(handle.id).reporter.finish({ status: "completed", output: "settled cleanly" });
+    await vi.advanceTimersByTimeAsync(AGENT_STATUS_POLL_INTERVAL_MS);
+    const finalResult = await provider.invoke("wait", { id: handle.id }, invocationContext()) as AgentWaitResult;
+    expect(finalResult).toMatchObject({ id: handle.id, status: "completed", text: "settled cleanly" });
+    expect("timedOut" in finalResult).toBe(false);
+  });
+
+  it("normalizes recoverable durable worker stops and avoids double-read terminal timeout races in waitProjectAgent", async () => {
+    vi.useFakeTimers();
+    const state = setupProvider();
+    const meshRoot = path.join(state.root, "mesh");
+    const ownResidencyRoot = residentRoot(meshRoot, state.identity.id);
+    const otherRootId = "session:other-race";
+    const otherResidencyRoot = residentRoot(meshRoot, otherRootId);
+
+    const writeOwner = (dir: string, rootId: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "owner.json"), JSON.stringify({
+        format: RESIDENT_HOST_FORMAT,
+        hostId: residentHostId(rootId),
+        rootId,
+        pid: process.pid,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      }));
+    };
+
+    // 1. Recoverable pi-durable run whose worker wrote stopped while worker-recovery.json is still present.
+    const recoveryId = "c".repeat(32);
+    const recoveryRunDir = path.join(ownResidencyRoot, "runs", recoveryId);
+    fs.mkdirSync(recoveryRunDir, { recursive: true });
+    fs.mkdirSync(path.join(ownResidencyRoot, "agents"), { recursive: true });
+    writeOwner(ownResidencyRoot, state.identity.id);
+    const recoveryRecord = {
+      id: recoveryId,
+      name: "recoverable-worker",
+      status: "stopped",
+      task: "recoverable work",
+      runner: "pi-durable",
+      transport: "process",
+      cwd: process.cwd(),
+      startedAt: 1,
+      updatedAt: 2,
+      finishedAt: 10,
+      error: "worker exited before host recovery",
+      outcome: "indeterminate",
+      turns: 1,
+      toolCalls: 1,
+      text: "partial",
+      usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    };
+    fs.writeFileSync(path.join(recoveryRunDir, "status.json"), JSON.stringify(recoveryRecord));
+    fs.writeFileSync(path.join(recoveryRunDir, WORKER_RECOVERY_FILE), JSON.stringify({ format: 1, id: recoveryId }));
+    fs.writeFileSync(path.join(ownResidencyRoot, "agents", `${recoveryId}.json`), JSON.stringify({
+      format: RESIDENT_HOST_FORMAT,
+      rootId: state.identity.id,
+      id: recoveryId,
+      runDirectory: recoveryRunDir,
+      handle: { ...recoveryRecord, status: "running" },
+      createdAt: 1,
+      updatedAt: 2,
+    }));
+
+    // 2. Cross-session durable run that transitions to completed right after status is checked at deadline.
+    const projectId = "d".repeat(32);
+    const projectRunDir = path.join(otherResidencyRoot, "runs", projectId);
+    fs.mkdirSync(projectRunDir, { recursive: true });
+    fs.mkdirSync(path.join(otherResidencyRoot, "agents"), { recursive: true });
+    writeOwner(otherResidencyRoot, otherRootId);
+    const projectStatusFile = path.join(projectRunDir, "status.json");
+    const projectOwnerFile = path.join(otherResidencyRoot, "owner.json");
+    const projectRecord = {
+      id: projectId,
+      name: "project-race",
+      status: "running",
+      task: "cross-session work",
+      runner: "pi",
+      transport: "process",
+      cwd: process.cwd(),
+      startedAt: 1,
+      updatedAt: 2,
+      turns: 1,
+      toolCalls: 1,
+      text: "running",
+      usage: { input: 5, output: 3, cacheRead: 0, cacheWrite: 0, cost: 0 },
+    };
+    fs.writeFileSync(projectStatusFile, JSON.stringify(projectRecord));
+    fs.writeFileSync(path.join(otherResidencyRoot, "agents", `${projectId}.json`), JSON.stringify({
+      format: RESIDENT_HOST_FORMAT,
+      rootId: otherRootId,
+      id: projectId,
+      runDirectory: projectRunDir,
+      handle: projectRecord,
+      createdAt: 1,
+      updatedAt: 2,
+    }));
+
+    const residency = new ResidencyClient({
+      config: {
+        format: RESIDENT_HOST_FORMAT,
+        rootId: state.identity.id,
+        sessionId: "test",
+        cwd: process.cwd(),
+        projectRoot: process.cwd(),
+        meshRoot,
+        actorRoot: path.join(state.root, "actors"),
+        residencyRoot: ownResidencyRoot,
+        fullCodeMode: true,
+        agents: DEFAULT_FABRIC_CONFIG.agents,
+        mesh: DEFAULT_FABRIC_CONFIG.mesh,
+        retention: DEFAULT_FABRIC_CONFIG.retention,
+        workerPath: path.resolve("tests/fixtures/fake-worker.mjs"),
+        fabricExtensionPath: path.resolve("dist/index.js"),
+        piBinary: "pi",
+        claudeBinary: "claude",
+        vedaBinary: "veda",
+      },
+      mesh: state.mesh,
+      participants: state.participants,
+      mainAgent: state.mainAgent,
+      callerScope: () => undefined,
+    });
+    cleanups.push(() => residency.close());
+
+    const recoveryWait = residency.waitAgent(recoveryId, undefined, 150);
+    await vi.advanceTimersByTimeAsync(150);
+    const recoverySnapshot = await settledNow(recoveryWait);
+    expect(recoverySnapshot).toMatchObject({
+      id: recoveryId,
+      status: "running",
+      residency: "durable",
+      timedOut: true,
+    });
+    if (recoverySnapshot !== "still-pending") {
+      expect("finishedAt" in recoverySnapshot).toBe(false);
+      expect("error" in recoverySnapshot).toBe(false);
+      expect("outcome" in recoverySnapshot).toBe(false);
+    }
+
+    // Flip projectStatusFile to completed during the deadline iteration's owner.json
+    // liveness check: waitProjectAgent must reuse the iteration's already-checked
+    // live snapshot rather than re-reading a terminal record with timedOut: true.
+    const realReadFileSync = fs.readFileSync;
+    const deadlineAt = Date.now() + 150;
+    let flipped = false;
+    const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (!flipped && file === projectOwnerFile && Date.now() >= deadlineAt) {
+        flipped = true;
+        fs.writeFileSync(projectStatusFile, JSON.stringify({
+          ...projectRecord,
+          status: "completed",
+          text: "settled concurrently",
+          finishedAt: Date.now(),
+        }));
+      }
+      return (realReadFileSync as (...args: unknown[]) => unknown).call(fs, file, ...rest);
+    }) as typeof fs.readFileSync);
+
+    try {
+      const projectWait = residency.waitProjectAgent(projectId, undefined, 150);
+      await vi.advanceTimersByTimeAsync(150);
+      const projectSnapshot = await settledNow(projectWait);
+      expect(flipped).toBe(true);
+      expect(projectSnapshot).toMatchObject({
+        id: projectId,
+        status: "running",
+        residency: "durable",
+        timedOut: true,
+      });
+      if (projectSnapshot !== "still-pending") {
+        expect("finishedAt" in projectSnapshot).toBe(false);
+      }
+    } finally {
+      readSpy.mockRestore();
+    }
   });
 });
 

@@ -248,7 +248,10 @@ export interface AgentWaitOptions {
   signal?: AbortSignal | undefined;
 }
 
-export type AgentWaitTimeoutSnapshot = (AgentRunRecord | AgentHandleInfo) & {
+export type AgentWaitTimeoutSnapshot = (
+  | (Omit<AgentRunRecord, "status"> & { status: "queued" | "running" })
+  | (Omit<AgentHandleInfo, "status"> & { status: "queued" | "running" })
+) & {
   timedOut: true;
 };
 

@@ -24,7 +24,7 @@ You can give `fabric_exec` optional `agentBudget` and `tokenBudget` limits. Conf
 
 ## Agents
 
-`agents.wait({id, timeoutMs?})` waits for a spawned agent; `agents.join({id, timeoutMs?})` is an alias with identical arguments, result, progress, and notification behavior. Use `wait` as the canonical spelling. Pass an integer `timeoutMs` (1 ms to 24 hours) to bound only this wait: if the agent is still running or queued when `timeoutMs` elapses, `wait` returns its current live status snapshot with `timedOut: true` without stopping the agent or acknowledging its future completion. If the agent settles before `timeoutMs` (or when `timeoutMs` is omitted), `wait` returns the normal terminal result without `timedOut`. The hosted `AgentService` and `AgentServiceClient` expose both methods too. [Jev programs](jev.md) follow the same `wait`/`join` naming.
+`agents.wait({id, timeoutMs?})` waits for a spawned agent; `agents.join({id, timeoutMs?})` is an alias with identical arguments, result, progress, and notification behavior. Use `wait` as the canonical spelling. The hosted `AgentService` and `AgentServiceClient` expose both methods too, accepting `{id}` only. Pass an integer `timeoutMs` (1 ms to 24 hours) on local or durable `agents.wait`/`join` to bound only this wait: if the agent is still running or queued when `timeoutMs` elapses, `wait` returns its current live status snapshot with `timedOut: true` without stopping the agent or acknowledging its future completion. If the agent settles before `timeoutMs` (or when `timeoutMs` is omitted), `wait` returns the normal terminal result without `timedOut`. [Jev programs](jev.md) follow the same `wait`/`join` naming.
 
 ### Background completion inbox
 
