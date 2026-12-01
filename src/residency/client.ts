@@ -7,7 +7,8 @@ import {
   recordOwnerLiveness,
 } from "../core/atomic-write.js";
 import type { FabricActorInfo, FabricActorRequest } from "../actors/types.js";
-import type { FabricAgentLog, AgentHandleInfo, AgentRunRecord, AgentRunRequest, AgentRunResult } from "../agents/types.js";
+import type { FabricAgentLog, AgentHandleInfo, AgentRunRecord, AgentRunRequest, AgentRunResult, AgentWaitResult } from "../agents/types.js";
+import { assertAgentWaitTimeoutMs } from "../agents/constants.js";
 import { constrainChildToolSelection, readChildToolAllowlist } from "../core/child-tool-allowlist.js";
 import { resolveAgentCwd } from "../agents/manager.js";
 import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
@@ -71,6 +72,62 @@ const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal | undefined, a
     if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+};
+
+const untilAbortedOrDeadline = <T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  deadline: number | undefined,
+  aborted: () => Error,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> => {
+  if (deadline === undefined) {
+    return untilAborted(promise, signal, aborted).then((value) => ({ timedOut: false as const, value }));
+  }
+  promise.catch(() => undefined);
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(aborted());
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const remaining = Math.max(0, deadline - Date.now());
+    timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve({ timedOut: true });
+    }, remaining);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve({ timedOut: false, value });
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(error);
+      },
+    );
   });
 };
 
@@ -387,7 +444,12 @@ export class ResidencyClient {
       typeof directory === "string" && hasWorkerRecovery(directory);
   }
 
-  async waitAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult> {
+  async waitAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult>;
+  async waitAgent(id: string, signal: AbortSignal | undefined, timeoutMs: number): Promise<AgentWaitResult>;
+  async waitAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult>;
+  async waitAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult> {
+    const validatedTimeoutMs = assertAgentWaitTimeoutMs(timeoutMs);
+    const deadline = validatedTimeoutMs !== undefined ? Date.now() + validatedTimeoutMs : undefined;
     const aborted = (): Error => new Error(`Waiting for durable Fabric agent ${id} was aborted`);
     let hostStarts = 0;
     while (true) {
@@ -420,10 +482,24 @@ export class ResidencyClient {
         hostStarts += 1;
         // A start failure rejects the wait. An aborted wait stops waiting; the
         // host start itself runs on and the next host idles out if unused.
-        await untilAborted(this.ensureHost(), signal, aborted);
+        const ensured = await untilAbortedOrDeadline(this.ensureHost(), signal, deadline, aborted);
+        if (ensured.timedOut) {
+          const latest = this.statusAgent(id);
+          if (terminal(latest.status) && "startedAt" in latest && !this.#workerStopNeedsRecovery(id, latest)) {
+            this.acknowledgeCompletion(id);
+            return latest as AgentRunResult;
+          }
+          return { ...latest, timedOut: true };
+        }
         continue;
       }
-      await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return { ...status, timedOut: true };
+        await sleepUnlessAborted(Math.min(STATUS_POLL_MS, remaining), signal).catch(() => undefined);
+      } else {
+        await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      }
     }
   }
 
@@ -449,7 +525,12 @@ export class ResidencyClient {
    * host is not running. It reads only: the completion receipt stays with the
    * owning session.
    */
-  async waitProjectAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult> {
+  async waitProjectAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult>;
+  async waitProjectAgent(id: string, signal: AbortSignal | undefined, timeoutMs: number): Promise<AgentWaitResult>;
+  async waitProjectAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult>;
+  async waitProjectAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult> {
+    const validatedTimeoutMs = assertAgentWaitTimeoutMs(timeoutMs);
+    const deadline = validatedTimeoutMs !== undefined ? Date.now() + validatedTimeoutMs : undefined;
     const settled = (metadata: ResidentAgentMetadata): AgentRunResult | undefined => {
       const status = this.#statusFrom(metadata);
       return terminal(status.status) && "startedAt" in status ? status as AgentRunResult : undefined;
@@ -472,7 +553,13 @@ export class ResidencyClient {
           ? `Durable Fabric agent ${id} is unfinished and the resident host of the session that started it is not running; resume that session to re-attach it`
           : `Durable Fabric agent ${id} is unfinished and the resident host of the session that started it is not running, so it cannot finish`);
       }
-      await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return { ...this.#statusFrom(project.metadata), timedOut: true };
+        await sleepUnlessAborted(Math.min(STATUS_POLL_MS, remaining), signal).catch(() => undefined);
+      } else {
+        await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      }
     }
   }
 

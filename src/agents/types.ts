@@ -243,6 +243,19 @@ export interface AgentRunResult extends AgentRunRecord {
   status: "completed" | "failed" | "stopped" | "timed_out";
 }
 
+export interface AgentWaitOptions {
+  timeoutMs?: number | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+export type AgentWaitTimeoutSnapshot = (AgentRunRecord | AgentHandleInfo) & {
+  timedOut: true;
+};
+
+export type AgentWaitResult =
+  | (AgentRunResult & { timedOut?: undefined })
+  | AgentWaitTimeoutSnapshot;
+
 export interface AgentHandleInfo {
   id: string;
   name: string;
