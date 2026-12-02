@@ -6,7 +6,7 @@ import { runAbortable, throwIfAborted } from "../async-settlement.js";
 import type { AgentToolResult, SourceInfo } from "@earendil-works/pi-coding-agent";
 import { CapturedToolCatalog, type CapturedToolEntry } from "../capture/catalog.js";
 import { classifyPiBashError, classifyPiBashResult, piBashResultError } from "../core/pi-bash-error.js";
-import { isPiShellToolName } from "../core/pi-tools.js";
+import { isPiShellToolName, normalizePromptGuidelines } from "../core/pi-tools.js";
 import type {
   FabricActionDescriptor,
   FabricInvocationContext,
@@ -216,7 +216,12 @@ export class CapturedToolsProvider implements FabricProvider {
   ): Promise<FabricActionDescriptor | undefined> {
     if (this.#allowedTools && !this.#allowedTools.has(actionName)) return undefined;
     const entry = this.catalog.get(actionName);
-    return entry ? descriptorFrom(entry) : undefined;
+    if (!entry) return undefined;
+    const promptGuidelines = normalizePromptGuidelines(entry.definition.promptGuidelines);
+    return {
+      ...descriptorFrom(entry),
+      ...(promptGuidelines ? { promptGuidelines } : {}),
+    };
   }
 
   prepareArguments(actionName: string, args: Record<string, unknown>): Record<string, unknown> {
