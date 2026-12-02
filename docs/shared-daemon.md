@@ -123,6 +123,44 @@ pi-fabric daemon logs [--lines 100]
 pi-fabric daemon stop
 ```
 
+### Per-window identity in the shared UI host
+
+One host process runs every window's session, but each window keeps the
+terminal identity and command line of the terminal it was opened in. Each
+client sends its own values when it attaches, and the host scopes
+`process.env` and `process.argv` to the window for everything that window's
+session runs: extension handlers, tools, timers they start, and child
+processes. A `node:child_process` call that passes no `env` gets the window's
+environment too.
+
+- **Environment.** The client forwards `TERM`, `TERM_PROGRAM`,
+  `TERM_PROGRAM_VERSION`, `COLORTERM`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`,
+  `WINDOWID`, `WT_SESSION`, `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, `ZELLIJ`,
+  `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`,
+  `WEZTERM_UNIX_SOCKET`, `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`,
+  `SSH_CONNECTION`, `SSH_CLIENT`, and `SSH_TTY`. Add names with
+  `PI_FABRIC_WINDOW_ENV`, separated by commas or spaces; `PREFIX*` forwards
+  every variable that starts with `PREFIX` (for example
+  `PI_FABRIC_WINDOW_ENV="MY_MUX_*,SSH_AUTH_SOCK"`). Set it in the shell that
+  starts `pi-fabric`. Inside a window, a forwarded variable the client does not
+  have is unset, so a window never sees another window's value. Every other
+  variable keeps the host's value. Names starting with `PI_FABRIC_` or
+  `PI_CODING_AGENT` are never forwarded. The host strips control characters
+  and drops values longer than 4096 characters.
+- **Command line.** Inside a window, `process.argv` is the client's own
+  `process.argv`: the runtime, the `pi-fabric` entry script, then the
+  arguments the user typed. That is what `--isolated` shows, so an extension
+  that rebuilds a relaunch command from `process.argv.slice(2)` works in both
+  modes. The host's own bootstrap flags are never visible to a window.
+- **Limits.** The host may evaluate an extension module once and reuse it for
+  later windows, so a value read at module load can belong to another window.
+  Read identity variables in the extension factory or its handlers. `process.cwd()`, `process.pid`, and
+  `process.title` remain the host's; use the session's `cwd`.
+
+The interactive client and the `--isolated` host set `process.title` to `pi`,
+as Pi's own CLI does, so tools that detect agents by the foreground process
+name recognise a `pi-fabric` window.
+
 ### Thin TUI (`--thin-tui` / `attach`) shortcuts & commands
 
 - **Shortcuts**: `Enter` send/steer, `Alt+Enter` queue follow-up, `Esc` abort,
