@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
 import { promisify } from "node:util";
 import type { InteractiveHostWindowIdentity } from "./protocol.js";
 
@@ -152,6 +153,20 @@ export function collectWindowIdentity(
     count += 1;
   }
   return { env: values, envNames: parseNames(extra).listed, argv: [...argv] };
+}
+
+/**
+ * The argv a window sees when its client sent none (the native proxy, older
+ * clients): the runtime, Pi-Fabric's CLI entry (`cli/index.js` beside the host's
+ * `cli/host/bootstrap.js`), then the window's own arguments. This is what the
+ * Node client and `--isolated` show.
+ */
+export function hostedWindowArgv(userArgs: readonly string[], hostArgv: readonly string[] = process.argv): string[] {
+  const entry = hostArgv[1];
+  const isHostBootstrap =
+    entry !== undefined && /^bootstrap\.[cm]?[jt]s$/.test(path.basename(entry)) && path.basename(path.dirname(entry)) === "host";
+  const cliEntry = isHostBootstrap ? path.join(path.dirname(path.dirname(entry)), `index${path.extname(entry)}`) : entry;
+  return [hostArgv[0] ?? process.execPath, ...(cliEntry === undefined ? [] : [cliEntry]), ...userArgs];
 }
 
 /** One window's identity, resolved by the host-wide `process.env` and `process.argv` views. */

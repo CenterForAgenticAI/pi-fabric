@@ -150,7 +150,8 @@ session runs: extension handlers, tools, timers they start, and child
 processes. A `node:child_process` call that passes no `env` gets the window's
 environment too.
 
-- **Environment.** The client forwards `TERM`, `TERM_PROGRAM`,
+- **Environment.** The client (the native terminal proxy on macOS and Linux,
+  or the Node client) forwards `TERM`, `TERM_PROGRAM`,
   `TERM_PROGRAM_VERSION`, `COLORTERM`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`,
   `WINDOWID`, `WT_SESSION`, `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, `ZELLIJ`,
   `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`,
@@ -164,9 +165,10 @@ environment too.
   variable keeps the host's value. Names starting with `PI_FABRIC_` or
   `PI_CODING_AGENT` are never forwarded. The host strips control characters
   and drops values longer than 4096 characters.
-- **Command line.** Inside a window, `process.argv` is the client's own
-  `process.argv`: the runtime, the `pi-fabric` entry script, then the
-  arguments the user typed. That is what `--isolated` shows, so an extension
+- **Command line.** Inside a window, `process.argv` is the runtime, the
+  `pi-fabric` entry script, then the arguments the user typed. The Node client
+  sends its own `process.argv`; for the native proxy the host builds
+  `[node, <package>/dist/cli/index.js, ...args]`. That is what `--isolated` shows, so an extension
   that rebuilds a relaunch command from `process.argv.slice(2)` works in both
   modes. The host's own bootstrap flags are never visible to a window.
 - **Limits.** The host may evaluate an extension module once and reuse it for

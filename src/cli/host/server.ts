@@ -42,7 +42,7 @@ import {
   type InteractiveHostWindowSummary,
 } from "./protocol.js";
 import { SocketTerminal } from "./socket-terminal.js";
-import { installWindowScopes, runInWindowScope, WindowScope } from "./window-scope.js";
+import { hostedWindowArgv, installWindowScopes, runInWindowScope, WindowScope } from "./window-scope.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -521,10 +521,10 @@ export class InteractiveHostServer {
           this.#clearIdleTimer();
           // Everything the new window's session does (extension load, input handling,
           // tools, child processes) runs inside this window's identity scope.
-          const scope = WindowScope.fromIdentity(msg.windowIdentity, [
-            ...process.argv.slice(0, 2),
-            ...(Array.isArray(msg.argv) ? msg.argv : []),
-          ]);
+          const scope = WindowScope.fromIdentity(
+            msg.windowIdentity,
+            hostedWindowArgv(Array.isArray(msg.argv) ? msg.argv : []),
+          );
           pendingScope = scope;
           void runInWindowScope(scope, () =>
             this.#handleAttach(socket, msg, scope, {
