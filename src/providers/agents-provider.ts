@@ -983,6 +983,17 @@ export class AgentsProvider implements FabricProvider {
             ...model,
           })));
         }
+        if (runner === "agy") {
+          const models = await this.manager.agyModels(args.refresh === true);
+          return matching(models.map((model) => ({
+            runner: "agy",
+            provider: "agy",
+            id: model.value,
+            name: model.displayName,
+            key: `agy/${model.value}`,
+            ...model,
+          })));
+        }
         // A registry failure rejects: an empty list would read as "no models".
         const available = context.extensionContext.modelRegistry.getAvailable();
         return matching(available.map((model) => ({

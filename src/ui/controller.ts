@@ -540,7 +540,7 @@ export class FabricUiController {
     // from full activity runs rather than stripped summaries.
     this.#dashboardOpen = true;
     this.#refresh();
-    const [{ FabricDashboard }, { buildClaudeModelSource, buildModelSource }, { imageSafeCustom }] =
+    const [{ FabricDashboard }, { buildAgyModelSource, buildClaudeModelSource, buildModelSource }, { imageSafeCustom }] =
       await Promise.all([import("./dashboard.js"), import("./model-picker.js"), import("./image-overlays.js")]);
     const modelSource = buildModelSource(context.modelRegistry, resolveAgentDir());
     let claudeModelSource: ModelSource | undefined;
@@ -550,6 +550,17 @@ export class FabricUiController {
       } catch (error) {
         context.ui.notify(
           `Claude model discovery failed: ${error instanceof Error ? error.message : String(error)}`,
+          "warning",
+        );
+      }
+    }
+    let agyModelSource: ModelSource | undefined;
+    if (this.#snapshot.actors.some((actor) => actor.runner === "agy")) {
+      try {
+        agyModelSource = buildAgyModelSource(await this.state.agents.agyModels());
+      } catch (error) {
+        context.ui.notify(
+          `Agy model discovery failed: ${error instanceof Error ? error.message : String(error)}`,
           "warning",
         );
       }
@@ -712,6 +723,7 @@ export class FabricUiController {
               ? { codePreviewSettings: this.codePreviewSettings }
               : {}),
             ...(claudeModelSource ? { claudeModelSource } : {}),
+            ...(agyModelSource ? { agyModelSource } : {}),
             onTargetMessage,
             onAgentStop,
             onConversation: (id) => {

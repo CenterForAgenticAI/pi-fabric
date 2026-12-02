@@ -300,6 +300,7 @@ export interface AgentWorkerOptions {
   cwd: string;
   piBinary: string;
   claudeBinary: string;
+  agyBinary: string;
   vedaBinary: string;
   vedaBackend: string;
   vedaPersona: string;
@@ -383,6 +384,8 @@ export interface AgentLaunchWrapper {
   writePolicy?: FabricWritePolicy;
   /** Recursion depth of the child being launched (the root is 0). */
   depth: number;
+  /** Effective runner id (e.g. "pi", "pi-durable", "claude", "agy", "veda"). */
+  runner?: string;
 }
 
 export interface AgentTransportLaunch {

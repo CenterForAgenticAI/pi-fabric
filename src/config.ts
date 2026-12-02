@@ -47,7 +47,7 @@ export type FabricAgentTransport =
   | "herdr"
   | "herdr-core";
 /** Built-in runner ids, or a runner registered through pi-fabric/runners. */
-export type FabricAgentRunner = "pi-durable" | "pi" | "claude" | "veda" | (string & {});
+export type FabricAgentRunner = "pi-durable" | "pi" | "claude" | "veda" | "agy" | (string & {});
 
 /** How a child run's reported model is checked against the requested key.
  * Strict fails the run on a mismatch. Permissive records the reported
@@ -205,6 +205,11 @@ interface FabricClaudeRunnerConfig {
   model?: string;
 }
 
+interface FabricAgyRunnerConfig {
+  binary: string;
+  model?: string;
+}
+
 /** Veda CLI options for the `veda` agent runner. The Veda CLI wraps external
  * backends (agy, codex, claude-code, droid, pi, and any backend registered by
  * the installed Veda build); the backend is selected here and the persona
@@ -268,6 +273,7 @@ export interface FabricAgentConfig {
   transport: FabricAgentTransport;
   model?: string;
   claude: FabricClaudeRunnerConfig;
+  agy: FabricAgyRunnerConfig;
   veda: FabricVedaRunnerConfig;
   thinking: FabricThinking;
   maxConcurrent: number;
@@ -648,6 +654,7 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     runner: "pi-durable",
     transport: "process",
     claude: { binary: "claude" },
+    agy: { binary: "agy" },
     veda: { binary: "veda", backend: "agy", persona: "navigator-chat" },
     thinking: DEFAULT_FABRIC_THINKING,
     maxConcurrent: 4,
@@ -1070,6 +1077,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
   const prewalk = objectValue(input.prewalk);
   const agents = objectValue(input.agents);
   const claude = objectValue(agents.claude);
+  const agy = objectValue(agents.agy);
   const veda = objectValue(agents.veda);
   const capture = objectValue(input.capture);
   const ui = objectValue(input.ui);
@@ -1133,6 +1141,8 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
   const agentModel = stringValue(agents.model);
   const claudeBinary = stringValue(claude.binary);
   const claudeModel = stringValue(claude.model);
+  const agyBinary = stringValue(agy.binary);
+  const agyModel = stringValue(agy.model);
   const vedaBinary = stringValue(veda.binary);
   const vedaBackend = stringValue(veda.backend);
   const vedaModel = stringValue(veda.model);
@@ -1374,6 +1384,10 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       claude: {
         binary: claudeBinary ?? DEFAULT_FABRIC_CONFIG.agents.claude.binary,
         ...(claudeModel ? { model: claudeModel } : {}),
+      },
+      agy: {
+        binary: agyBinary ?? DEFAULT_FABRIC_CONFIG.agents.agy.binary,
+        ...(agyModel ? { model: agyModel } : {}),
       },
       veda: {
         binary: vedaBinary ?? DEFAULT_FABRIC_CONFIG.agents.veda.binary,

@@ -6,7 +6,7 @@ import type { FabricAgentLineage, FabricWritePolicy } from "./child-env.js";
 import type { FabricTraceContextV1 } from "./trace-context.js";
 import type { AgentChildQuestionResponse, AgentUsage } from "./types.js";
 
-export type BuiltInFabricAgentRunner = "pi" | "pi-durable" | "claude" | "veda";
+export type BuiltInFabricAgentRunner = "pi" | "pi-durable" | "claude" | "veda" | "agy";
 
 /**
  * What a runner honors. Fabric refuses a request that needs an undeclared
@@ -230,7 +230,7 @@ export interface FabricHostedRunner extends FabricRunnerBase {
 export type FabricRunnerAdapter = FabricWorkerRunner | FabricHostedRunner;
 
 /** Canonical built-in runner ids; src/config.ts inlines the same set. */
-export const BUILT_IN_RUNNER_IDS: ReadonlySet<string> = new Set(["pi", "pi-durable", "claude", "veda"]);
+export const BUILT_IN_RUNNER_IDS: ReadonlySet<string> = new Set(["pi", "pi-durable", "claude", "veda", "agy"]);
 /** Canonical runner id syntax; eager modules inline an identical copy. */
 export const RUNNER_ID_PATTERN = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
 const MAX_RUNNER_ID_CHARS = 64;
@@ -305,6 +305,20 @@ for (const adapter of [
     // Veda has always accepted (and dropped) image blocks; refusing them now
     // would change built-in behavior.
     imageInput: true,
+    compaction: false,
+    questions: false,
+    sleep: false,
+    writePolicy: false,
+  }),
+  builtIn("agy", "Agy", {
+    recursiveFabric: false,
+    steer: true,
+    followUp: true,
+    persistentSessions: true,
+    kernels: false,
+    handoff: false,
+    modelDiscovery: true,
+    imageInput: false,
     compaction: false,
     questions: false,
     sleep: false,

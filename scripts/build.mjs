@@ -115,6 +115,7 @@ const lazyEntryPoints = [
   "src/decisions/events.ts",
   "src/programs/host.ts",
   "src/core/provider-operations.ts",
+  "src/agents/agy-cli.ts",
   "src/agents/claude-cli.ts",
   "src/agents/compact-control.ts",
   "src/agents/result.ts",

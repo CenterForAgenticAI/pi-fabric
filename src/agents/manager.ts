@@ -29,6 +29,12 @@ import {
   normalizeClaudeModel,
   type ClaudeModelInfo,
 } from "./claude-cli.js";
+import {
+  discoverAgyModels,
+  mapAgyTools,
+  normalizeAgyModel,
+  type AgyModelInfo,
+} from "./agy-cli.js";
 import { mapVedaTools, normalizeVedaModel } from "./veda-cli.js";
 import {
   BUILT_IN_RUNNER_IDS,
@@ -690,6 +696,7 @@ export class AgentManager {
   readonly #fabricExtensionPath: string;
   readonly #piBinary: string;
   readonly #claudeBinary: string;
+  readonly #agyBinary: string;
   readonly #vedaBinary: string;
   readonly #currentDepth: number;
   readonly #fullCodeMode: boolean;
@@ -740,6 +747,7 @@ export class AgentManager {
   #retentionSweep: Promise<void> | undefined;
   #budgetSummaryCache: { at: number; value: FabricBudgetSummary } | undefined;
   #claudeModelsCache: { at: number; value: ClaudeModelInfo[] } | undefined;
+  #agyModelsCache: { at: number; value: AgyModelInfo[] } | undefined;
   #uiListRevision = 0;
   #uiListCache:
     | { revision: number; value: Array<AgentRunRecord | AgentHandleInfo> }
@@ -761,6 +769,7 @@ export class AgentManager {
       fabricExtensionPath?: string;
       piBinary?: string;
       claudeBinary?: string;
+      agyBinary?: string;
       vedaBinary?: string;
       runRoot?: string;
       fullCodeMode?: boolean;
@@ -821,6 +830,8 @@ export class AgentManager {
     this.#piBinary = resolvePiBinary(options.piBinary);
     this.#claudeBinary =
       options.claudeBinary ?? process.env.PI_FABRIC_CLAUDE_BINARY ?? config.claude.binary;
+    this.#agyBinary =
+      options.agyBinary ?? process.env.PI_FABRIC_AGY_BINARY ?? config.agy.binary;
     this.#vedaBinary =
       options.vedaBinary ?? process.env.PI_FABRIC_VEDA_BINARY ?? config.veda.binary;
     this.#onBackgroundComplete = options.onBackgroundComplete;
@@ -1141,16 +1152,18 @@ export class AgentManager {
     if (request.childSkills && runner !== "pi" && runner !== "pi-durable") {
       throw new Error(`The skills option is supported only by the Pi runners, not ${runner}`);
     }
-    if (request.persistSession === true && runner !== "claude") {
-      throw new Error("persistSession is only supported by the Claude runner");
+    if (request.persistSession === true && runner !== "claude" && runner !== "agy") {
+      throw new Error("persistSession is only supported by the Claude and Agy runners");
     }
     if (request.recursive && !capabilities.recursiveFabric) {
       throw new Error(
         runner === "claude"
           ? "Claude runner does not support recursive Fabric. Use a Pi runner for recursive: true, or omit recursive for Claude Code tools."
-          : runner === "veda"
-            ? "Veda runner does not support recursive Fabric. Use a Pi runner for recursive: true — Veda executes one headless prompt per invocation."
-            : `${runnerAdapter.label} runner does not declare the recursiveFabric capability; omit recursive: true`,
+          : runner === "agy"
+            ? "Agy runner does not support recursive Fabric. Use a Pi runner for recursive: true, or omit recursive for Agy leaf workers."
+            : runner === "veda"
+              ? "Veda runner does not support recursive Fabric. Use a Pi runner for recursive: true — Veda executes one headless prompt per invocation."
+              : `${runnerAdapter.label} runner does not declare the recursiveFabric capability; omit recursive: true`,
       );
     }
     if (request.images?.length && !capabilities.imageInput) {
@@ -1210,17 +1223,21 @@ export class AgentManager {
     const requiresFabricKernel = kernel === "python" || request.kernel === "typescript";
     let tools = this.#childTools(request, runnerAdapter, requiresFabricKernel);
     if (runner === "claude") mapClaudeTools(tools);
+    if (runner === "agy") mapAgyTools(tools);
     if (runner === "veda") mapVedaTools(tools);
     let model =
       request.model ??
       (runner === "claude"
         ? this.config.claude.model
-        : runner === "veda"
-          ? this.config.veda.model
-          : (runner === "pi" || runner === "pi-durable")
-            ? this.config.model
-            : runnerAdapter.defaultModel?.());
+        : runner === "agy"
+          ? this.config.agy.model
+          : runner === "veda"
+            ? this.config.veda.model
+            : (runner === "pi" || runner === "pi-durable")
+              ? this.config.model
+              : runnerAdapter.defaultModel?.());
     if (runner === "claude" && model) normalizeClaudeModel(model);
+    if (runner === "agy" && model) normalizeAgyModel(model);
     if (runner === "veda" && model) normalizeVedaModel(model);
     if (!BUILT_IN_RUNNER_IDS.has(runner)) {
       if (runnerAdapter.mapTools) {
@@ -1493,6 +1510,8 @@ export class AgentManager {
         this.#piBinary,
         "--claude-binary",
         this.#claudeBinary,
+        "--agy-binary",
+        this.#agyBinary,
         "--veda-binary",
         this.#vedaBinary,
         "--veda-backend",
@@ -1616,6 +1635,7 @@ export class AgentManager {
                 runDirectory,
                 ...(writePolicy ? { writePolicy } : {}),
                 depth: this.#currentDepth + 1,
+                runner,
               },
             }
           : {}),
@@ -1959,7 +1979,7 @@ export class AgentManager {
     // Pin binaries and all agent limits, including tools, depth and token caps.
     return JSON.stringify({
       config: this.config, worker: this.#workerPath, pi: this.#piBinary,
-      claude: this.#claudeBinary, veda: this.#vedaBinary, extension: this.#fabricExtensionPath,
+      claude: this.#claudeBinary, agy: this.#agyBinary, veda: this.#vedaBinary, extension: this.#fabricExtensionPath,
       project: this.#projectRoot, mesh: this.#meshRoot, host: this.#hostId, identity: this.#identityId,
       depth: this.#currentDepth, fullCodeMode: this.#fullCodeMode,
       writePolicy: this.#parentWritePolicy, lineage: this.#parentLineage,
@@ -2548,6 +2568,16 @@ export class AgentManager {
     }
     const value = await discoverClaudeModels(this.#claudeBinary, this.cwd);
     this.#claudeModelsCache = { at: now, value };
+    return structuredClone(value);
+  }
+
+  async agyModels(refresh = false): Promise<AgyModelInfo[]> {
+    const now = Date.now();
+    if (!refresh && this.#agyModelsCache && now - this.#agyModelsCache.at < 60_000) {
+      return structuredClone(this.#agyModelsCache.value);
+    }
+    const value = await discoverAgyModels(this.#agyBinary, this.cwd);
+    this.#agyModelsCache = { at: now, value };
     return structuredClone(value);
   }
 

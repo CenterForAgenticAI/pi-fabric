@@ -1044,6 +1044,8 @@ export class FabricRuntimeState {
             piBinary: resolvePiBinary(),
             claudeBinary:
               process.env.PI_FABRIC_CLAUDE_BINARY ?? this.#config.agents.claude.binary,
+            agyBinary:
+              process.env.PI_FABRIC_AGY_BINARY ?? this.#config.agents.agy.binary,
             vedaBinary:
               process.env.PI_FABRIC_VEDA_BINARY ?? this.#config.agents.veda.binary,
             piModels: piModelState(),
