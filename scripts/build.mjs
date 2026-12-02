@@ -83,6 +83,7 @@ const lazyEntryPoints = [
   "src/cli/decisions.ts",
   "src/cli/args.ts",
   "src/cli/daemon.ts",
+  "src/cli/delegate-mcp.ts",
   "src/cli/headless.ts",
   "src/cli/tui.ts",
   "src/cli/compat-pi.ts",
