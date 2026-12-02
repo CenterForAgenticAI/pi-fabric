@@ -108,8 +108,8 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
         rows: 24,
         terminalEnv: {},
         windowIdentity: {
-          env: { TMUX_PANE: "%3", HERDR_PANE_ID: "w1:p2 🚀" },
-          envNames: ["HERDR_*"],
+          env: { TMUX_PANE: "%3", MY_MUX_PANE_ID: "w1:p2 🚀" },
+          envNames: ["MY_MUX_*"],
           argv: ["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"],
         },
       },
@@ -171,11 +171,11 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
           PI_FABRIC_SCOPE: "{}",
           PI_CODING_AGENT_DIR: "/attacker",
           PATH: "/attacker/bin",
-          HERDR_PANE_ID: "p1",
+          MY_MUX_PANE_ID: "p1",
           KITTY_WINDOW_ID: "k".repeat(4097),
         },
         // PATH is sent but not listed, so the host keeps its own.
-        envNames: ["PI_*", "PI_FABRIC_SCOPE", "HERDR_*"],
+        envNames: ["PI_*", "PI_FABRIC_SCOPE", "MY_MUX_*"],
         argv: [],
       },
     });
@@ -186,7 +186,7 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
       attach.windowIdentity,
       hostedWindowArgv(attach.argv, ["/usr/bin/node", "/pkg/dist/cli/host/bootstrap.js", "--agent-dir", "/a"]),
     );
-    expect(scope.envSnapshot()).toEqual({ TMUX_PANE: "%9]0;x", HERDR_PANE_ID: "p1" });
+    expect(scope.envSnapshot()).toEqual({ TMUX_PANE: "%9]0;x", MY_MUX_PANE_ID: "p1" });
     expect(scope.covers("PI_FABRIC_SCOPE")).toBe(false);
     expect(scope.covers("PI_CODING_AGENT_DIR")).toBe(false);
     expect(scope.covers("PATH")).toBe(false);
@@ -580,7 +580,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
     // Start from an environment with no terminal identity of the test runner's own.
     const baseEnv: NodeJS.ProcessEnv = {};
     for (const [name, value] of Object.entries(process.env)) {
-      if (WINDOW_ENV_NAMES.includes(name) || name.startsWith("PI_FABRIC_") || name.startsWith("HERDR_")) continue;
+      if (WINDOW_ENV_NAMES.includes(name) || name.startsWith("PI_FABRIC_") || name.startsWith("MY_MUX_")) continue;
       baseEnv[name] = value;
     }
     const wide = "\u00e9".repeat(4096);
@@ -589,13 +589,13 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         ...baseEnv,
         TERM: "xterm-256color",
         TMUX_PANE: "%42",
-        HERDR_PANE_ID: "w1:p7",
-        HERDR_ENV: "1",
+        MY_MUX_PANE_ID: "w1:p7",
+        MY_MUX_ENV: "1",
         MY_SOCK: "a\u0001b\u001bc\u0085d",
         UNLISTED_VAR: "not forwarded",
         KITTY_WINDOW_ID: "k".repeat(4097),
         WEZTERM_PANE: wide,
-        PI_FABRIC_WINDOW_ENV: "HERDR_*, PI_FABRIC_TOKEN_X PI_* MY_SOCK,1BAD",
+        PI_FABRIC_WINDOW_ENV: "MY_MUX_*, PI_FABRIC_TOKEN_X PI_* MY_SOCK,1BAD",
         PI_FABRIC_TOKEN_X: "secret",
         PI_FABRIC_DIST_DIR: fakeDist,
         PI_FABRIC_UI_HOST_DIR: runtimeBase,
@@ -626,12 +626,12 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
       env: {
         TERM: "xterm-256color",
         TMUX_PANE: "%42",
-        HERDR_PANE_ID: "w1:p7",
-        HERDR_ENV: "1",
+        MY_MUX_PANE_ID: "w1:p7",
+        MY_MUX_ENV: "1",
         MY_SOCK: "abcd",
         WEZTERM_PANE: wide,
       },
-      envNames: ["HERDR_*", "MY_SOCK"],
+      envNames: ["MY_MUX_*", "MY_SOCK"],
       argv: [],
     });
 
@@ -639,7 +639,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
       attach?.windowIdentity,
       hostedWindowArgv(attach?.argv ?? [], ["/usr/bin/node", "/pkg/dist/cli/host/bootstrap.js"]),
     );
-    expect(scope.getEnv("HERDR_PANE_ID")).toBe("w1:p7");
+    expect(scope.getEnv("MY_MUX_PANE_ID")).toBe("w1:p7");
     expect(scope.argv).toEqual(["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"]);
   }, 30_000);
 
