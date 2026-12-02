@@ -289,6 +289,14 @@ describe("pi-fabric delegate-mcp", () => {
         });
       });
 
+    child.stdin.write("null\n");
+    const nullRes = await nextMessage();
+    expect((nullRes.error as { code?: number }).code).toBe(-32600);
+
+    child.stdin.write("[]\n");
+    const arrRes = await nextMessage();
+    expect((arrRes.error as { code?: number }).code).toBe(-32600);
+
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
     const init = await nextMessage();
     expect(init.id).toBe(1);
@@ -305,6 +313,42 @@ describe("pi-fabric delegate-mcp", () => {
     expect(waitObj.summary).toContain("Stdio MCP OK");
 
     child.stdin.end();
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => rejectExit(new Error("Timed out waiting for delegate-mcp exit")), 5_000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+    });
+    expect(exitCode).toBe(0);
     rl.close();
+  });
+
+  it("aborts an in-flight wait on notifications/cancelled and rejects non-object JSON cleanly", async () => {
+    let waitRejected = false;
+    const fakeClient = {
+      wait: () => new Promise<never>(() => {}),
+    } as unknown as FabricDaemonClient;
+    const handler = createDelegateMcpHandler({
+      getClient: async () => fakeClient,
+      defaultCwd: "/tmp",
+    });
+
+    const nullRes = await handler(null);
+    expect(nullRes?.error?.code).toBe(-32600);
+
+    const waitPromise = handler({
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: { name: "wait", arguments: { runId: "conv-1", timeoutMs: 30_000 } },
+    }).catch(() => {
+      waitRejected = true;
+      return null;
+    });
+    await handler({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 99 } });
+    const waitRes = await waitPromise;
+    expect(waitRejected).toBe(false);
+    expect(waitRes).toBeNull();
   });
 });
