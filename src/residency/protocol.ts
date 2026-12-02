@@ -93,6 +93,7 @@ export interface ResidentHostConfig {
   fabricExtensionPath: string;
   piBinary: string;
   claudeBinary: string;
+  agyBinary?: string;
   vedaBinary: string;
   piModels?: ResidentPiModelState;
   modelGuidance?: FabricOwnedModelGuidance[];

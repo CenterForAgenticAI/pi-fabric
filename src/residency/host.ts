@@ -139,6 +139,7 @@ const validateResidentHostConfig = (value: unknown, configPath: string): Residen
     typeof config.fabricExtensionPath !== "string" ||
     typeof config.piBinary !== "string" ||
     typeof config.claudeBinary !== "string" ||
+    (config.agyBinary !== undefined && typeof config.agyBinary !== "string") ||
     typeof config.vedaBinary !== "string"
   ) {
     throw new Error("Fabric resident host config is incomplete");
@@ -284,6 +285,7 @@ class ResidentHost {
       fabricExtensionPath: config.fabricExtensionPath,
       piBinary: config.piBinary,
       claudeBinary: config.claudeBinary,
+      ...(config.agyBinary ? { agyBinary: config.agyBinary } : {}),
       vedaBinary: config.vedaBinary,
       runRoot: path.join(config.residencyRoot, "runs"),
       fullCodeMode: config.fullCodeMode,

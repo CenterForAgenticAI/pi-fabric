@@ -306,7 +306,7 @@ export class GlobalActorRegistry {
       throw new Error(`Invalid global actor residency: ${String(def.residency)}`);
     }
     const runner = def.runner ?? "pi-durable";
-    if (runner !== "pi" && runner !== "pi-durable" && runner !== "claude") {
+    if (runner !== "pi" && runner !== "pi-durable" && runner !== "claude" && runner !== "agy") {
       throw new Error(`Invalid global actor runner: ${String(def.runner)}`);
     }
     if (def.kernel !== undefined && def.kernel !== "inherit" && def.kernel !== "typescript" && def.kernel !== "python") {
@@ -424,7 +424,10 @@ export class GlobalActorRegistry {
       (delivery === "steer" || delivery === "followUp") && record.triggerTurn === true;
     const coalesce = record.coalesce !== false;
     const residency = record.residency === "durable" ? "durable" : "session";
-    const runner = record.runner === "claude" || record.runner === "pi-durable" ? record.runner : "pi";
+    const runner =
+      record.runner === "claude" || record.runner === "agy" || record.runner === "pi-durable"
+        ? record.runner
+        : "pi";
     if (record.kernel !== undefined && record.kernel !== "inherit" && record.kernel !== "typescript" && record.kernel !== "python") return false;
     if (record.kernel && record.kernel !== "inherit" && ((runner !== "pi" && runner !== "pi-durable") || record.extensions === false)) return false;
     const thinking: FabricThinking | undefined = isFabricThinking(record.thinking)

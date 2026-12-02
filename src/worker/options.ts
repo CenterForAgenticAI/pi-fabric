@@ -176,11 +176,11 @@ export const parseWorkerOptions = (
   const fabricSessionId = optional(args, "fabric-session-id");
   const runner = required(args, "runner");
   const isPi = runner === "pi" || runner === "pi-durable";
-  if (!isPi && runner !== "claude" && runner !== "veda") {
+  if (!isPi && runner !== "claude" && runner !== "veda" && runner !== "agy") {
     throw new Error(`Unsupported Fabric agent runner: ${runner}`);
   }
-  if (persistSession && runner !== "claude") {
-    throw new Error("Worker persist-session requires the Claude runner");
+  if (persistSession && runner !== "claude" && runner !== "agy") {
+    throw new Error("Worker persist-session requires the Claude or Agy runner");
   }
   if (durableSessionSource !== undefined && runner !== "pi-durable") {
     throw new Error("Worker durable-session requires the pi-durable runner");
@@ -213,6 +213,7 @@ export const parseWorkerOptions = (
     cwd: required(args, "cwd"),
     piBinary: required(args, "pi-binary"),
     claudeBinary: required(args, "claude-binary"),
+    agyBinary: optional(args, "agy-binary") ?? "agy",
     vedaBinary: required(args, "veda-binary"),
     vedaBackend: required(args, "veda-backend"),
     vedaPersona: required(args, "veda-persona"),

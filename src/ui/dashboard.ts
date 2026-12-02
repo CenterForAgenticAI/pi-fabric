@@ -114,6 +114,7 @@ export class FabricDashboard implements Component, Focusable {
   private pendingStop: { id: string; expiresAt: number } | undefined;
   private readonly modelSource: ModelSource | undefined;
   private readonly claudeModelSource: ModelSource | undefined;
+  private readonly agyModelSource: ModelSource | undefined;
   private readonly onAgentSteer: ((agentId: string, message: string) => void) | undefined;
   private readonly onAgentFollowUp: ((agentId: string, message: string) => void) | undefined;
   private readonly onAgentStop: ((agentId: string) => void) | undefined;
@@ -185,6 +186,7 @@ export class FabricDashboard implements Component, Focusable {
       codePreviewSettings?: CodePreviewSettings;
       keybindings?: FabricDashboardKeybindings;
       claudeModelSource?: ModelSource;
+      agyModelSource?: ModelSource;
       onAgentSteer?: (agentId: string, message: string) => void;
       onAgentFollowUp?: (agentId: string, message: string) => void;
       onAgentStop?: (agentId: string) => void;
@@ -243,6 +245,7 @@ export class FabricDashboard implements Component, Focusable {
     this.codePreviewSettings = options.codePreviewSettings;
     this.keybindings = options.keybindings;
     this.claudeModelSource = options.claudeModelSource;
+    this.agyModelSource = options.agyModelSource;
     this.onAgentSteer = options.onAgentSteer;
     this.onAgentFollowUp = options.onAgentFollowUp;
     this.onAgentStop = options.onAgentStop;
@@ -973,7 +976,7 @@ export class FabricDashboard implements Component, Focusable {
     const actorActions = [
       this.actorTranscript ? "space transcript peek" : undefined,
       this.onTargetMessage ? "s queue message" : undefined,
-      (this.modelSource || this.claudeModelSource) && this.onActorModel ? "m session model · M pin model" : undefined,
+      (this.modelSource || this.claudeModelSource || this.agyModelSource) && this.onActorModel ? "m session model · M pin model" : undefined,
       this.onActorThinking ? "e session thinking · E pin thinking" : undefined,
       this.onActorDeliveryPolicy ? "y delivery policy" : undefined,
       this.onActorEvents ? "v events" : undefined,
@@ -1019,7 +1022,11 @@ export class FabricDashboard implements Component, Focusable {
   }
 
   private modelSourceForActor(actor: FabricUiActor): ModelSource | undefined {
-    return actor.runner === "claude" ? this.claudeModelSource : this.modelSource;
+    return actor.runner === "claude"
+      ? this.claudeModelSource
+      : actor.runner === "agy"
+        ? this.agyModelSource
+        : this.modelSource;
   }
 
   private openModelPicker(
@@ -1035,7 +1042,9 @@ export class FabricDashboard implements Component, Focusable {
     const currentValue = scope === "session" ? actor.binding?.model : projectModel;
     const runtimeDefault = actor.runner === "claude"
       ? "Fabric Claude model (or Claude Code runtime default)"
-      : "Fabric Pi model (or host default)";
+      : actor.runner === "agy"
+        ? "Fabric Agy model (or Agy runtime default)"
+        : "Fabric Pi model (or host default)";
     this.modal.openPicker("model", actor.name, (close) => new FabricModelSelector({
       theme: this.theme,
       source,
@@ -1043,7 +1052,9 @@ export class FabricDashboard implements Component, Focusable {
       headerText: scope === "session"
         ? actor.runner === "claude"
           ? `Model for Claude actor "${actor.name}" · session binding. Inherit uses the project default.`
-          : `Model for actor "${actor.name}" · session binding. Inherit uses the project default.`
+          : actor.runner === "agy"
+            ? `Model for Agy actor "${actor.name}" · session binding. Inherit uses the project default.`
+            : `Model for actor "${actor.name}" · session binding. Inherit uses the project default.`
         : `Project model default for actor "${actor.name}". This pin is shared by every session.`,
       inheritName: scope === "session"
         ? `Use project default (${projectModel ?? runtimeDefault})`

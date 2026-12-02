@@ -1,4 +1,4 @@
-import { type ModelSource, buildClaudeModelSource } from "./model-picker.js";
+import { type ModelSource, buildAgyModelSource, buildClaudeModelSource } from "./model-picker.js";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { FabricConfig } from "../config.js";
 import { coerceValue } from "./settings-values.js";
@@ -34,6 +34,15 @@ export const populateClaudeModelSource = async (
   source.lastUsed = loaded.lastUsed;
 };
 
+export const populateAgyModelSource = async (
+  source: ModelSource,
+  load: () => Promise<Parameters<typeof buildAgyModelSource>[0]>,
+): Promise<void> => {
+  const loaded = buildAgyModelSource(await load());
+  source.models.splice(0, source.models.length, ...loaded.models);
+  source.lastUsed = loaded.lastUsed;
+};
+
 export const buildFabricSettingsItems = (
   theme: Theme,
   config: FabricConfig,
@@ -42,6 +51,7 @@ export const buildFabricSettingsItems = (
     keepVisibleCandidates: readonly string[];
     modelSource: ModelSource;
     claudeModelSource?: ModelSource;
+    agyModelSource?: ModelSource;
     classifierModels?: readonly string[];
     availableClassifierModels?: readonly string[] | undefined;
     activeModelKey?: string;

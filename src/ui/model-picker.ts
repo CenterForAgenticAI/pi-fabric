@@ -96,5 +96,16 @@ export function buildClaudeModelSource(models: readonly ClaudeModelLike[]): Mode
   };
 }
 
+export function buildAgyModelSource(models: readonly ClaudeModelLike[]): ModelSource {
+  return {
+    models: models.map((model) => ({
+      provider: "agy",
+      id: model.value,
+      name: model.displayName ?? model.resolvedModel ?? model.value,
+    })),
+    lastUsed: {},
+  };
+}
+
 /** Build the canonical `provider/id` key used on disk and by `pi --model`. */
 export const modelKey = buildModelKey;

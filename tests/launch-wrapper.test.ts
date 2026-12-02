@@ -174,6 +174,7 @@ describe.skipIf(process.platform === "win32")("agents.launchWrapper process tran
       PI_FABRIC_LAUNCH_RUN_DIRECTORY: path.join(root, "runs", result.id),
       PI_FABRIC_LAUNCH_WRITE_POLICY: JSON.stringify({ readOnly: true, writableRoots: [], shell: "deny" }),
       PI_FABRIC_LAUNCH_DEPTH: "1",
+      PI_FABRIC_LAUNCH_RUNNER: "pi-durable",
     });
 
     // Unconfined launches clear any inherited PI_FABRIC_LAUNCH_WRITE_POLICY.
@@ -206,7 +207,7 @@ describe.skipIf(process.platform === "win32")("agents.launchWrapper process tran
     expect(result.status).toBe("completed");
     const seen = JSON.parse(fs.readFileSync(record, "utf8")) as { env: Record<string, string> };
     expect(Object.keys(seen.env).sort()).toEqual([
-      "PI_FABRIC_LAUNCH_CWD", "PI_FABRIC_LAUNCH_DEPTH", "PI_FABRIC_LAUNCH_RUN_DIRECTORY", "PI_FABRIC_LAUNCH_RUN_ID",
+      "PI_FABRIC_LAUNCH_CWD", "PI_FABRIC_LAUNCH_DEPTH", "PI_FABRIC_LAUNCH_RUNNER", "PI_FABRIC_LAUNCH_RUN_DIRECTORY", "PI_FABRIC_LAUNCH_RUN_ID",
     ]);
   });
 

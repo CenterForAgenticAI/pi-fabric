@@ -15,7 +15,7 @@ import {
 
 export const BOOLEANS = ["true", "false"] as const;
 export const APPROVAL_MODES = ["allow", "ask", "auto", "deny"] as const;
-export const RUNNERS = ["pi-durable", "pi", "claude", "veda"] as const;
+export const RUNNERS = ["pi-durable", "pi", "claude", "agy", "veda"] as const;
 export const TRANSPORTS = ["auto", "process", "tmux", "screen", "localterm", "herdr", "herdr-core"] as const;
 export const WIDGET_MODES = ["auto", "always", "hidden"] as const;
 export const TOOL_DISPLAY_MODES = ["full", "compact"] as const;
@@ -239,6 +239,7 @@ export const coerceValue = (id: string, value: string, config: FabricConfig): un
     id === "prewalk.model" ||
     id === "agents.model" ||
     id === "agents.claude.model" ||
+    id === "agents.agy.model" ||
     id === "agents.veda.model"
   ) {
     return value === INHERIT_VALUE || value === PREWALK_MODEL_UNSET_LABEL ? "" : value;

@@ -37,6 +37,7 @@ const spawnCli = (
   : crossSpawn(command, [...args], options);
 
 type ClaudeCliModule = typeof import("./agents/claude-cli.js");
+type AgyCliModule = typeof import("./agents/agy-cli.js");
 type VedaCliModule = typeof import("./agents/veda-cli.js");
 type CompactControlModule = typeof import("./agents/compact-control.js");
 type WorkerOptionsModule = typeof import("./worker/options.js");
@@ -117,6 +118,12 @@ const loadClaudeCli = async (): Promise<ClaudeCliModule> => {
   if (!import.meta.url.endsWith(".ts")) return import("./agents/claude-cli.js");
   const sourceModulePath = "./agents/claude-cli.ts";
   return import(sourceModulePath) as Promise<ClaudeCliModule>;
+};
+
+const loadAgyCli = async (): Promise<AgyCliModule> => {
+  if (!import.meta.url.endsWith(".ts")) return import("./agents/agy-cli.js");
+  const sourceModulePath = "./agents/agy-cli.ts";
+  return import(sourceModulePath) as Promise<AgyCliModule>;
 };
 
 const loadVedaCli = async (): Promise<VedaCliModule> => {
@@ -236,7 +243,7 @@ const assistantError = (message: Record<string, unknown>): string => {
 };
 
 const runnerLabel = (runner: string): string =>
-  runner === "claude" ? "Claude" : runner === "veda" ? "Veda" : "Pi";
+  runner === "claude" ? "Claude" : runner === "agy" ? "Agy" : runner === "veda" ? "Veda" : "Pi";
 
 const terminateChild = (child: ChildProcess, signal: NodeJS.Signals): void => {
   if (!child.pid) return;
@@ -360,7 +367,7 @@ const main = async (): Promise<void> => {
     }
   };
   const sessionStream =
-    options.runner === "claude" && options.sessionFile
+    (options.runner === "claude" || options.runner === "agy") && options.sessionFile
       ? fs.createWriteStream(options.sessionFile, { flags: "a", mode: 0o600 })
       : undefined;
   sessionStream?.on("error", () => {});
@@ -433,6 +440,7 @@ const main = async (): Promise<void> => {
     );
   }
   const claudeCli = options.runner === "claude" ? await loadClaudeCli() : undefined;
+  const agyCli = options.runner === "agy" ? await loadAgyCli() : undefined;
   const vedaCli = options.runner === "veda" ? await loadVedaCli() : undefined;
   const childArguments =
     options.runner === "claude"
@@ -448,29 +456,39 @@ const main = async (): Promise<void> => {
           ...(options.runnerSessionId ? { runnerSessionId: options.runnerSessionId } : {}),
           name: options.name,
         })
-      : options.runner === "veda"
-        ? vedaCli!.buildVedaArguments({
-            backend: options.vedaBackend,
-            persona: options.vedaPersona,
+      : options.runner === "agy"
+        ? agyCli!.buildAgyArguments({
+            tools: options.tools,
             ...(options.model ? { model: options.model } : {}),
             ...(thinking ? { thinking } : {}),
-            tools: options.tools,
-            // Isolate selection and conversation state per child run so
-            // parallel Fabric agents never share Veda session state.
-            session: `fabric-${options.id}`,
+            ...(schema ? { schema } : {}),
+            ...(options.runnerSessionId ? { runnerSessionId: options.runnerSessionId } : {}),
           })
-        : piArguments;
+        : options.runner === "veda"
+          ? vedaCli!.buildVedaArguments({
+              backend: options.vedaBackend,
+              persona: options.vedaPersona,
+              ...(options.model ? { model: options.model } : {}),
+              ...(thinking ? { thinking } : {}),
+              tools: options.tools,
+              // Isolate selection and conversation state per child run so
+              // parallel Fabric agents never share Veda session state.
+              session: `fabric-${options.id}`,
+            })
+          : piArguments;
   const childBinary =
     options.runner === "claude"
       ? options.claudeBinary
-      : options.runner === "veda"
-        ? options.vedaBinary
-        : options.runner === "pi-durable"
-          ? fileURLToPath(new URL(
-              import.meta.url.endsWith(".ts") ? "./durable/worker.ts" : "./durable/worker.js",
-              import.meta.url,
-            ))
-          : options.piBinary;
+      : options.runner === "agy"
+        ? options.agyBinary
+        : options.runner === "veda"
+          ? options.vedaBinary
+          : options.runner === "pi-durable"
+            ? fileURLToPath(new URL(
+                import.meta.url.endsWith(".ts") ? "./durable/worker.ts" : "./durable/worker.js",
+                import.meta.url,
+              ))
+            : options.piBinary;
 
   const interpreterArgs = options.runner === "pi-durable" && options.extensions && options.fabricExtensionPath && !process.versions.bun
     ? durableTypeScriptNodeArgs(options.kernel)
@@ -1053,6 +1071,239 @@ const main = async (): Promise<void> => {
     }
   };
 
+  const agyTools = new Map<number, string>();
+  const agySeenTools = new Set<number>();
+  const agyStepText = new Map<number, string>();
+  const agyReportedUsage = emptyUsage();
+  const agyCurrentUsage = emptyUsage();
+  const syncAgyUsage = (): void => {
+    record.usage = {
+      input: agyReportedUsage.input + agyCurrentUsage.input,
+      output: agyReportedUsage.output + agyCurrentUsage.output,
+      cacheRead: agyReportedUsage.cacheRead + agyCurrentUsage.cacheRead,
+      cacheWrite: agyReportedUsage.cacheWrite + agyCurrentUsage.cacheWrite,
+      cost: agyReportedUsage.cost,
+    };
+  };
+
+  const writeAgyInput = (kind: ClaudeInputKind, message: string, systemPrompt?: string): void => {
+    if (claudeCloseTimer) clearTimeout(claudeCloseTimer);
+    claudeCloseTimer = undefined;
+    if (!child.stdin || child.stdin.writableEnded || child.stdin.destroyed) return;
+    claudeSentInputs.push({ kind, message });
+    if (kind === "follow_up") claudeCanFollowUp = false;
+    child.stdin.write(`${JSON.stringify(agyCli!.agyUserMessage(message, systemPrompt))}\n`);
+    updateClaudeQueue();
+  };
+
+  const flushAgySteering = (): void => {
+    if (claudeSteering.length === 0) return;
+    const alreadySent = claudeSentInputs.some((entry) => entry.kind === "steer");
+    if (claudeSteeringMode === "one-at-a-time" && alreadySent) return;
+    const count = claudeSteeringMode === "all" ? claudeSteering.length : 1;
+    for (const message of claudeSteering.splice(0, count)) {
+      writeAgyInput("steer", message);
+    }
+  };
+
+  const flushAgyFollowUps = (): void => {
+    if (claudeFollowUps.length === 0 || claudeSteering.length > 0) return;
+    if (claudeSentInputs.some((entry) => entry.kind === "steer")) return;
+    const alreadySent = claudeSentInputs.some((entry) => entry.kind === "follow_up");
+    if (claudeFollowUpMode === "one-at-a-time" && alreadySent) return;
+    const count = claudeFollowUpMode === "all" ? claudeFollowUps.length : 1;
+    for (const message of claudeFollowUps.splice(0, count)) {
+      writeAgyInput("follow_up", message);
+    }
+  };
+
+  const processAgyEvent = (event: Record<string, unknown>): void => {
+    const kind = stringField(event.event);
+    if (kind === "init") {
+      const conversationId = stringField(event.conversation_id);
+      if (conversationId) record.runnerSessionId = conversationId;
+      const init =
+        typeof event.init === "object" && event.init !== null && !Array.isArray(event.init)
+          ? (event.init as Record<string, unknown>)
+          : undefined;
+      const model = init ? stringField(init.model) : undefined;
+      if (model && !record.model) record.model = model;
+      update();
+      return;
+    }
+    if (kind === "step_update") {
+      const step =
+        typeof event.step_update === "object" &&
+        event.step_update !== null &&
+        !Array.isArray(event.step_update)
+          ? (event.step_update as Record<string, unknown>)
+          : undefined;
+      if (!step) return;
+      const conversationId = stringField(step.conversation_id);
+      if (conversationId) record.runnerSessionId = conversationId;
+      const stepIndex = Math.floor(numberField(step.step_index));
+      const stepType = stringField(step.step_type);
+      const state = stringField(step.state);
+      if (stepType === "tool") {
+        const toolName =
+          stringField(step.tool_name) ??
+          (typeof step.tool_info === "object" &&
+          step.tool_info !== null &&
+          !Array.isArray(step.tool_info)
+            ? stringField((step.tool_info as Record<string, unknown>).name)
+            : undefined);
+        if (state === "ACTIVE" && toolName) {
+          if (!agySeenTools.has(stepIndex)) {
+            agySeenTools.add(stepIndex);
+            record.toolCalls++;
+            process.stdout.write(`→ ${toolName}\n`);
+          }
+          agyTools.set(stepIndex, toolName);
+          while (agyTools.size > MAX_CLAUDE_PENDING_TOOLS) {
+            const oldest = agyTools.keys().next().value;
+            if (oldest === undefined) break;
+            agyTools.delete(oldest);
+          }
+          record.currentTool = toolName;
+        } else if (state === "DONE") {
+          if (!agySeenTools.has(stepIndex) && toolName) {
+            agySeenTools.add(stepIndex);
+            record.toolCalls++;
+          }
+          agyTools.delete(stepIndex);
+          const current = [...agyTools.values()].at(-1);
+          if (current) record.currentTool = current;
+          else delete record.currentTool;
+        }
+      } else if (stepType === "agent_response") {
+        const textDelta = typeof step.text_delta === "string" ? step.text_delta : "";
+        if (textDelta) {
+          const accumulated = (agyStepText.get(stepIndex) ?? "") + textDelta;
+          agyStepText.set(stepIndex, accumulated);
+          record.text = latestRunText(accumulated);
+          process.stdout.write(textDelta);
+        }
+        const usage =
+          typeof step.usage === "object" && step.usage !== null && !Array.isArray(step.usage)
+            ? (step.usage as Record<string, unknown>)
+            : undefined;
+        if (usage) {
+          const delta = {
+            input: numberField(usage.input_tokens),
+            output: numberField(usage.output_tokens) + numberField(usage.thinking_tokens),
+            cacheRead: numberField(usage.cache_read_tokens),
+            cacheWrite: 0,
+            cost: 0,
+          };
+          agyCurrentUsage.input += delta.input;
+          agyCurrentUsage.output += delta.output;
+          agyCurrentUsage.cacheRead += delta.cacheRead;
+          syncAgyUsage();
+          emitTokenUsage(delta, { model: record.model });
+        }
+      }
+      enforceTokenLimit();
+      update();
+      return;
+    }
+    if (kind !== "result") return;
+    const res =
+      typeof event.result === "object" && event.result !== null && !Array.isArray(event.result)
+        ? (event.result as Record<string, unknown>)
+        : undefined;
+    if (!res) return;
+    claudeResultSeen = true;
+    const conversationId = stringField(res.conversation_id) ?? stringField(event.conversation_id);
+    if (conversationId) record.runnerSessionId = conversationId;
+    const responseText = typeof res.response === "string" ? res.response : "";
+    if (responseText) record.text = latestRunText(responseText);
+    const numTurns = Math.max(0, Math.floor(numberField(res.num_turns)));
+    record.turns = Math.max(record.turns, numTurns);
+
+    const resultUsage =
+      typeof res.usage === "object" && res.usage !== null && !Array.isArray(res.usage)
+        ? (res.usage as Record<string, unknown>)
+        : undefined;
+    if (resultUsage) {
+      // agy result.usage is cumulative across turns in the process.
+      const totalInput = Math.max(agyReportedUsage.input, numberField(resultUsage.input_tokens));
+      const totalOutput = Math.max(
+        agyReportedUsage.output,
+        numberField(resultUsage.output_tokens) + numberField(resultUsage.thinking_tokens),
+      );
+      const totalCacheRead = Math.max(
+        agyReportedUsage.cacheRead,
+        numberField(resultUsage.cache_read_tokens),
+      );
+      const turnInput = totalInput - agyReportedUsage.input;
+      const turnOutput = totalOutput - agyReportedUsage.output;
+      const turnCacheRead = totalCacheRead - agyReportedUsage.cacheRead;
+      const residualDelta = {
+        input: turnInput - agyCurrentUsage.input,
+        output: turnOutput - agyCurrentUsage.output,
+        cacheRead: turnCacheRead - agyCurrentUsage.cacheRead,
+        cacheWrite: 0,
+        cost: 0,
+      };
+      agyReportedUsage.input = totalInput;
+      agyReportedUsage.output = totalOutput;
+      agyReportedUsage.cacheRead = totalCacheRead;
+      agyCurrentUsage.input = 0;
+      agyCurrentUsage.output = 0;
+      agyCurrentUsage.cacheRead = 0;
+      syncAgyUsage();
+      if (residualDelta.input !== 0 || residualDelta.output !== 0 || residualDelta.cacheRead !== 0) {
+        emitTokenUsage(residualDelta, { model: record.model });
+      }
+    } else {
+      agyReportedUsage.input += agyCurrentUsage.input;
+      agyReportedUsage.output += agyCurrentUsage.output;
+      agyReportedUsage.cacheRead += agyCurrentUsage.cacheRead;
+      agyCurrentUsage.input = 0;
+      agyCurrentUsage.output = 0;
+      agyCurrentUsage.cacheRead = 0;
+      syncAgyUsage();
+    }
+    enforceTokenLimit();
+
+    const status = stringField(res.status) ?? "";
+    const failed = status !== "SUCCESS";
+    if (failed) {
+      sawAgentError = true;
+      terminalError =
+        stringField(res.error) ||
+        responseText ||
+        `Agy returned ${status || "an error"}`;
+      claudeSteering.splice(0);
+      claudeFollowUps.splice(0);
+    } else {
+      sawAgentError = false;
+      if (!terminalStatus) terminalError = undefined;
+    }
+    if (failed || terminalStatus) claudeSentInputs.splice(0);
+    else claudeSentInputs.shift();
+    claudeCanFollowUp = !failed && !terminalStatus;
+    agyTools.clear();
+    agyStepText.clear();
+    delete record.currentTool;
+    updateClaudeQueue();
+    if (failed || terminalStatus) {
+      child.stdin?.end();
+      return;
+    }
+    flushAgySteering();
+    if (claudeSentInputs.length === 0 && claudeSteering.length === 0) {
+      flushAgyFollowUps();
+    }
+    if (
+      claudeSentInputs.length === 0 &&
+      claudeSteering.length === 0 &&
+      claudeFollowUps.length === 0
+    ) {
+      scheduleClaudeClose();
+    }
+  };
+
   const processEvent = (line: string): void => {
     if (process.env.PI_FABRIC_INJECT_CRASH === "stream") throw new Error("simulated stream crash");
     if (!line.trim()) return;
@@ -1068,6 +1319,10 @@ const main = async (): Promise<void> => {
     }
     if (options.runner === "claude") {
       processClaudeEvent(event);
+      return;
+    }
+    if (options.runner === "agy") {
+      processAgyEvent(event);
       return;
     }
     if (isPi && !terminalStatus) stallWatchdog.observe(event);
@@ -1325,6 +1580,8 @@ const main = async (): Promise<void> => {
   child.stdin?.on("error", () => {});
   if (options.runner === "claude") {
     writeClaudeInput("initial", task, images);
+  } else if (options.runner === "agy") {
+    writeAgyInput("initial", task, options.systemPrompt);
   } else if (options.runner === "veda") {
     // Veda reads the prompt from stdin when no positional prompt is given.
     // Mirror its <system_instructions> wrapping so systemPrompt and schema
@@ -1425,27 +1682,29 @@ const main = async (): Promise<void> => {
           continue;
         }
         try {
-          if (options.runner === "claude") {
+          if (options.runner === "claude" || options.runner === "agy") {
+            const flushSteer = options.runner === "agy" ? flushAgySteering : flushClaudeSteering;
+            const flushFollow = options.runner === "agy" ? flushAgyFollowUps : flushClaudeFollowUps;
             if (claudeCloseTimer) clearTimeout(claudeCloseTimer);
             claudeCloseTimer = undefined;
             if (command.type === "steer" && typeof command.message === "string") {
               enqueueClaudeControl(claudeSteering, command.message);
-              flushClaudeSteering();
+              flushSteer();
             } else if (command.type === "follow_up" && typeof command.message === "string") {
               enqueueClaudeControl(claudeFollowUps, command.message);
-              if (claudeCanFollowUp && claudeSentInputs.length === 0) flushClaudeFollowUps();
+              if (claudeCanFollowUp && claudeSentInputs.length === 0) flushFollow();
             } else if (
               command.type === "set_steering_mode" &&
               (command.mode === "all" || command.mode === "one-at-a-time")
             ) {
               claudeSteeringMode = command.mode;
-              flushClaudeSteering();
+              flushSteer();
             } else if (
               command.type === "set_follow_up_mode" &&
               (command.mode === "all" || command.mode === "one-at-a-time")
             ) {
               claudeFollowUpMode = command.mode;
-              if (claudeCanFollowUp && claudeSentInputs.length === 0) flushClaudeFollowUps();
+              if (claudeCanFollowUp && claudeSentInputs.length === 0) flushFollow();
             }
             updateClaudeQueue();
           } else if (options.runner === "veda") {
@@ -1687,7 +1946,7 @@ const main = async (): Promise<void> => {
     exitCode === 0 &&
     !sawAgentError &&
     (isPi ||
-      (options.runner === "claude" &&
+      ((options.runner === "claude" || options.runner === "agy") &&
         claudeResultSeen &&
         claudeSentInputs.length === 0 &&
         claudeSteering.length === 0 &&

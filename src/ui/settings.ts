@@ -25,6 +25,7 @@ import {
   unique,
 } from "./settings-values.js";
 import {
+  populateAgyModelSource,
   populateClaudeModelSource,
   buildFabricSettingsItems,
 } from "./settings-sections.js";
@@ -169,6 +170,25 @@ export async function openFabricSettings(
     }
     return claudeModelSource;
   };
+  const configuredAgyModel = deps.state.config.agents.agy.model;
+  const agyModelSource: ModelSource = {
+    models: configuredAgyModel
+      ? [{ provider: "agy", id: configuredAgyModel.replace(/^agy\//, "") }]
+      : [],
+    lastUsed: {},
+  };
+  let agyDiscoveryStarted = false;
+  const discoverAgyModels = (): ModelSource => {
+    if (!agyDiscoveryStarted) {
+      agyDiscoveryStarted = true;
+      void populateAgyModelSource(agyModelSource, () => deps.state.agents.agyModels()).catch((error: unknown) => {
+        if (deps.state.config.agents.runner === "agy") {
+          context.ui.notify(`Agy model discovery failed: ${error instanceof Error ? error.message : String(error)}`, "warning");
+        }
+      });
+    }
+    return agyModelSource;
+  };
 
   const itemsForScope = (scope: FabricConfigScope, theme: Theme): SettingItem[] => {
     settingsConfig = loadFabricConfigForScope(configLocation, scope);
@@ -176,6 +196,7 @@ export async function openFabricSettings(
       keepVisibleCandidates,
       get modelSource() { return modelSource ??= buildModelSource(context.modelRegistry, agentDir); },
       get claudeModelSource() { return discoverClaudeModels(); },
+      get agyModelSource() { return discoverAgyModels(); },
       get classifierModels() {
         return typeof context.modelRegistry.getModelsOfType === "function"
           ? context.modelRegistry.getModelsOfType("classifier").map(m => `${m.provider}/${m.id}`) : [];

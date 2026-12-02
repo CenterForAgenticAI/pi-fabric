@@ -135,7 +135,7 @@ export const buildPrewalkSection = (
 };
 
 export const buildAgentsSection = (
-  { config, theme, apply, options, persist }: Pick<SettingsSectionContext<"modelSource" | "claudeModelSource">, "config" | "theme" | "apply" | "options" | "persist">,
+  { config, theme, apply, options, persist }: Pick<SettingsSectionContext<"modelSource" | "claudeModelSource" | "agyModelSource">, "config" | "theme" | "apply" | "options" | "persist">,
 ): SettingItem => {
   const defaultToolsItem = setting(
     "agents.defaultTools",
@@ -198,6 +198,24 @@ export const buildAgentsSection = (
                 headerText:
                   "Default model for Claude-backed Fabric agents and actors. Pick Inherit to use Claude Code's runtime default.",
                 inheritName: "Use Claude Code's runtime default model",
+              },
+            ),
+          },
+        ),
+        setting(
+          "agents.agy.model",
+          "Agy model",
+          config.agents.agy.model || INHERIT_VALUE,
+          {
+            description:
+              "Antigravity CLI model used by Agy-backed agents and actors. Models are enumerated via agy acp; Inherit uses Agy's default.",
+            submenu: modelPickerSubmenu(
+              theme,
+              options.agyModelSource ?? { models: [], lastUsed: {} },
+              {
+                headerText:
+                  "Default model for Agy-backed Fabric agents and actors. Pick Inherit to use Agy's runtime default.",
+                inheritName: "Use Agy's runtime default model",
               },
             ),
           },

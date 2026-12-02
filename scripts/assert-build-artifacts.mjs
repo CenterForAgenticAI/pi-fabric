@@ -73,6 +73,7 @@ const lazy = [
   "commands/fabric-handler.js",
   "topology/peer-settle.js",
   "core/prompt-guidance.js",
+  "agents/agy-cli.js",
   "agents/claude-cli.js",
   "agents/compact-control.js",
   "agents/result.js",

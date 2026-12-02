@@ -404,7 +404,7 @@ export class ActorManager {
     }
     await validateActorValidWhile(request.validWhile);
     const runner = request.runner ?? this.agents.config.runner;
-    if (runner !== "pi" && runner !== "pi-durable" && runner !== "claude") {
+    if (runner !== "pi" && runner !== "pi-durable" && runner !== "claude" && runner !== "agy") {
       throw new Error(`Invalid Fabric actor runner: ${String(request.runner)}`);
     }
     const kernel = this.agents.resolveKernel({
@@ -1369,7 +1369,7 @@ export class ActorManager {
             throw new Error(`Fabric actor ownership moved during run: ${actor.id}`);
           }
           actor.lastRunId = result.id;
-          if (actor.runner === "claude" && result.runnerSessionId) {
+          if ((actor.runner === "claude" || actor.runner === "agy") && result.runnerSessionId) {
             actor.runnerSessionId = result.runnerSessionId;
             await this.#saveActors().catch(() => undefined);
           }
@@ -1986,10 +1986,13 @@ export class ActorManager {
         triggerTurn,
         coalesce: record.coalesce !== false,
         residency: record.residency === "durable" ? "durable" : "session",
-        runner: record.runner === "claude" || record.runner === "pi-durable" ? record.runner : "pi",
+        runner:
+          record.runner === "claude" || record.runner === "agy" || record.runner === "pi-durable"
+            ? record.runner
+            : "pi",
         // Legacy Pi sessions were TypeScript-only. Do not change their language
         // when the current host happens to select Python after a restart.
-        ...(record.runner !== "claude" && record.extensions !== false
+        ...(record.runner !== "claude" && record.runner !== "agy" && record.extensions !== false
           ? {
               kernel: record.kernel === "python" ? "python" as const : "typescript" as const,
               pythonRuntime: record.pythonRuntime === "cpython" ? "cpython" as const : "monty" as const,

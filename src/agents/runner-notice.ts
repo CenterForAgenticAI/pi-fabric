@@ -1,4 +1,4 @@
-const BUILT_IN_RUNNERS = ["pi", "pi-durable", "claude", "veda"];
+const BUILT_IN_RUNNERS = ["pi", "pi-durable", "claude", "veda", "agy"];
 
 import { editDistance } from "../util.js";
 
