@@ -55,6 +55,7 @@ const lazy = [
   "cli/decisions.js",
   "cli/args.js",
   "cli/daemon.js",
+  "cli/delegate-mcp.js",
   "cli/headless.js",
   "cli/tui.js",
   "cli/compat-pi.js",

@@ -22,6 +22,7 @@ const commands: Record<string, () => Promise<FabricCliCommand>> = {
   mesh: async () => (await import("./mesh.js")).runMeshCli,
   decisions: async () => (await import("./decisions.js")).runDecisionsCli,
   daemon: async () => (await import("./daemon.js")).runDaemonCli,
+  "delegate-mcp": async () => (await import("./delegate-mcp.js")).runDelegateMcpCli,
 };
 
 const PI_PASSTHROUGH_COMMANDS = new Set(["auth", "config", "install", "remove", "update", "list", "mcp"]);
@@ -60,7 +61,7 @@ export async function runFabricCli(argv: string[]): Promise<number> {
     process.stdout.write(`${formatCliUsage()}\n`);
     return 0;
   }
-  if (first === "mesh" || first === "decisions" || first === "daemon") {
+  if (first === "mesh" || first === "decisions" || first === "daemon" || first === "delegate-mcp") {
     const load = commands[first]!;
     return (await load())(argv.slice(1));
   }
