@@ -61,9 +61,10 @@ describe("getWindowEnv", () => {
     });
   });
 
-  it("sees the host's window from a separately loaded copy of the module", async () => {
+  it("sees the host's window from a separately loaded copy of the public pi-fabric/window entry", async () => {
     vi.resetModules();
-    const copy = await import("../src/cli/host/window-scope.js");
+    // An extension imports `pi-fabric/window` from its own install: a different module instance.
+    const copy = await import("../src/window.js");
     expect(copy.getWindowEnv).not.toBe(getWindowEnv);
     const scope = windowWith({ WEZTERM_PANE: "7" });
     await runInWindowScope(scope, async () => {

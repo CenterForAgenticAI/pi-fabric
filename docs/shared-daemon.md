@@ -175,6 +175,18 @@ environment too.
   later windows, so a value read at module load can belong to another window.
   Read identity variables in the extension factory or its handlers. `process.cwd()`, `process.pid`, and
   `process.title` remain the host's; use the session's `cwd`.
+- **Reading identity explicitly.** `getWindowEnv()` from `pi-fabric/window`
+  returns a frozen copy of the forwarded variables the calling window's
+  terminal set, `{}` in a window whose terminal set none, and `undefined`
+  outside every shared-host window (`--isolated` or plain Pi). Unlike
+  `process.env`, it tells "this window has no `TMUX_PANE`" apart from "not in
+  a shared window". Call it in the factory or a handler, not at module load.
+
+  ```ts
+  import { getWindowEnv } from "pi-fabric/window";
+
+  const pane = getWindowEnv()?.TMUX_PANE ?? process.env.TMUX_PANE;
+  ```
 
 The interactive client and the `--isolated` host set `process.title` to `pi`,
 as Pi's own CLI does, so tools that detect agents by the foreground process
