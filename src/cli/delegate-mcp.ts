@@ -55,6 +55,42 @@ export interface DelegateMcpOptions {
   getClient: () => Promise<FabricDaemonClient>;
   defaultCwd?: string;
   version?: string;
+  signal?: AbortSignal;
+}
+
+class RequestAbortedError extends Error {
+  constructor(message = "request aborted") {
+    super(message);
+    this.name = "RequestAbortedError";
+  }
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new RequestAbortedError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new RequestAbortedError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function combineSignals(signals: ReadonlyArray<AbortSignal | undefined>): AbortSignal {
+  const active = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (active.length === 0) return new AbortController().signal;
+  return active.length === 1 ? active[0]! : AbortSignal.any(active);
+}
+
+function requestKey(id: string | number): string {
+  return `${typeof id}:${String(id)}`;
 }
 
 function readPackageVersion(): string {
@@ -338,8 +374,9 @@ export const DELEGATE_MCP_TOOLS = [
 export function createDelegateMcpHandler(options: DelegateMcpOptions) {
   const defaultCwd = options.defaultCwd ?? process.cwd();
   const version = options.version ?? readPackageVersion();
+  const inflight = new Map<string, AbortController>();
 
-  async function callTool(name: string, rawArgs: unknown) {
+  async function callTool(name: string, rawArgs: unknown, callerSignal: AbortSignal) {
     const args = rawArgs === undefined ? {} : rawArgs;
     if (!isRecord(args)) return toolError("arguments must be a JSON object");
 
@@ -459,9 +496,11 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
           const timeoutMs =
             parseOptionalInt(args.timeoutMs, "timeoutMs", MIN_WAIT_MS, MAX_WAIT_MS) ?? DEFAULT_WAIT_MS;
           const client = await options.getClient();
+          if (callerSignal.aborted) throw new RequestAbortedError();
 
           try {
-            const settlement = await client.wait(runId, timeoutMs);
+            const settlement = await raceWithAbort(client.wait(runId, timeoutMs), callerSignal);
+            if (callerSignal.aborted) throw new RequestAbortedError();
             const summary = await client.getConversation(runId);
             return toolOk({
               ...formatConversation(summary),
@@ -473,6 +512,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
               ...(settlement.error ? { error: sanitizeLine(settlement.error, 500) } : {}),
             });
           } catch (error) {
+            if (error instanceof RequestAbortedError || callerSignal.aborted) throw new RequestAbortedError();
             const message = error instanceof Error ? error.message : String(error);
             if (message.includes("Timed out waiting")) {
               const summary = await client.getConversation(runId);
@@ -530,11 +570,19 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
           return toolError(`Unknown tool: ${sanitizeLine(name, 80)}`);
       }
     } catch (error) {
+      if (error instanceof RequestAbortedError || callerSignal.aborted) throw new RequestAbortedError();
       return toolError(error instanceof Error ? error.message : String(error));
     }
   }
 
-  return async function handleMessage(msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  return async function handleMessage(msg: unknown, requestSignal?: AbortSignal): Promise<JsonRpcResponse | null> {
+    if (!isRecord(msg)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid JSON-RPC request: expected object" },
+      };
+    }
     const hasId = msg.id !== undefined;
     const id = (typeof msg.id === "string" || typeof msg.id === "number" || msg.id === null) ? msg.id : null;
     const method = typeof msg.method === "string" ? msg.method : "";
@@ -549,7 +597,15 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
     }
 
     // Notifications carry no id and expect no response.
-    if (!hasId) return null;
+    if (!hasId) {
+      if (method === "notifications/cancelled" && isRecord(msg.params)) {
+        const reqId = msg.params.requestId;
+        if (typeof reqId === "string" || typeof reqId === "number") {
+          inflight.get(requestKey(reqId))?.abort(new RequestAbortedError("cancelled"));
+        }
+      }
+      return null;
+    }
 
     switch (method) {
       case "initialize":
@@ -576,8 +632,20 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
             error: { code: -32602, message: "Missing params.name for tools/call" },
           };
         }
-        const result = await callTool(toolName, params.arguments);
-        return { jsonrpc: "2.0", id, result };
+        const reqController = new AbortController();
+        const key = id !== null ? requestKey(id) : undefined;
+        if (key !== undefined) inflight.set(key, reqController);
+        const callerSignal = combineSignals([options.signal, requestSignal, reqController.signal]);
+        try {
+          const result = await callTool(toolName, params.arguments, callerSignal);
+          if (callerSignal.aborted) return null;
+          return { jsonrpc: "2.0", id, result };
+        } catch (error) {
+          if (error instanceof RequestAbortedError || callerSignal.aborted) return null;
+          throw error;
+        } finally {
+          if (key !== undefined) inflight.delete(key);
+        }
       }
       default:
         return {
@@ -667,26 +735,49 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
     return await connecting;
   };
 
+  const shutdown = new AbortController();
+  let outputClosed = false;
+  const stopTransport = (reason: string, closeOutput = false): void => {
+    if (closeOutput) outputClosed = true;
+    if (!shutdown.signal.aborted) shutdown.abort(new Error(reason));
+  };
+  const onStdoutBroken = (): void => stopTransport("stdout_closed", true);
+  process.stdout.on("error", onStdoutBroken);
+  process.stdout.on("close", onStdoutBroken);
+
   const handleMessage = createDelegateMcpHandler({
     getClient,
     defaultCwd: process.cwd(),
+    signal: shutdown.signal,
   });
 
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const onSignal = (): void => {
+    stopTransport("signal", true);
+    rl.close();
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+
   const writeResponse = (response: JsonRpcResponse): void => {
-    process.stdout.write(`${JSON.stringify(response)}\n`);
+    if (outputClosed || process.stdout.destroyed) return;
+    try {
+      process.stdout.write(`${JSON.stringify(response)}\n`);
+    } catch {
+      onStdoutBroken();
+    }
   };
 
-  let inFlight = Promise.resolve();
   const pending = new Set<Promise<void>>();
 
   await new Promise<void>((resolve) => {
     rl.on("line", (rawLine) => {
+      if (shutdown.signal.aborted) return;
       const line = rawLine.trim();
       if (!line) return;
-      let parsedMsg: JsonRpcRequest;
+      let parsedMsg: unknown;
       try {
-        parsedMsg = JSON.parse(line) as JsonRpcRequest;
+        parsedMsg = JSON.parse(line);
       } catch {
         writeResponse({
           jsonrpc: "2.0",
@@ -695,16 +786,26 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
         });
         return;
       }
-      const task = handleMessage(parsedMsg)
+      if (!isRecord(parsedMsg)) {
+        writeResponse({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid JSON-RPC request: expected object" },
+        });
+        return;
+      }
+      const message = parsedMsg;
+      const task = handleMessage(message, shutdown.signal)
         .then((res) => {
           if (res) writeResponse(res);
         })
         .catch((error) => {
+          if (shutdown.signal.aborted) return;
           const id =
-            typeof parsedMsg.id === "string" || typeof parsedMsg.id === "number" || parsedMsg.id === null
-              ? parsedMsg.id
+            typeof message.id === "string" || typeof message.id === "number" || message.id === null
+              ? message.id
               : null;
-          if (parsedMsg.id !== undefined) {
+          if (message.id !== undefined) {
             writeResponse({
               jsonrpc: "2.0",
               id,
@@ -719,14 +820,18 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
           pending.delete(task);
         });
       pending.add(task);
-      inFlight = inFlight.then(() => task);
     });
 
     rl.once("close", () => {
+      stopTransport("stdin_eof");
       void Promise.allSettled([...pending]).then(() => resolve());
     });
   });
 
+  process.off("SIGINT", onSignal);
+  process.off("SIGTERM", onSignal);
+  process.stdout.off("error", onStdoutBroken);
+  process.stdout.off("close", onStdoutBroken);
   client?.close();
   return 0;
 }
