@@ -53,7 +53,7 @@ const registry = (
   return { renderers, seen };
 };
 
-describe("F-097: held child question withdrawal and external-record routing", () => {
+describe("held child question withdrawal and external-record routing", () => {
   it("clears manager.activity(), blockedOn, the Fabric decision, and herdr:blocked when a child withdraws a held dialog", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-f097-"));
     roots.push(root);
@@ -250,7 +250,7 @@ describe("F-097: held child question withdrawal and external-record routing", ()
   }, 20_000);
 });
 
-describe("F-097: ChildQuestionRelay structured control frames and withdrawal", () => {
+describe("ChildQuestionRelay structured control frames and withdrawal", () => {
   it("handles open/withdraw controlStatus frames, ignores malformed/hostile payloads, and sends no stdin response for external records", () => {
     const io = { emit: vi.fn(), cancel: vi.fn(), send: vi.fn(), blocked: vi.fn() };
     const relay = new ChildQuestionRelay(60_000, io, () => 100);
@@ -326,7 +326,7 @@ describe("F-097: ChildQuestionRelay structured control frames and withdrawal", (
   });
 });
 
-describe("F-097: child-side pi-fabric:child-question:route:v1 extension event", () => {
+describe("child-side pi-fabric:child-question:route:v1 extension event", () => {
   const load = async () => {
     const events = createEventBus();
     const shutdown: Array<() => unknown> = [];

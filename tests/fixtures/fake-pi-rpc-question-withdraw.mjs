@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// RPC fake pi for F-097 withdrawal and structured external-record tests.
+// RPC fake pi for held-child question withdrawal and structured external-record tests.
 // Modes via FAKE_PI_MODE:
 // - "dialog" (default): raises extension_ui_request ui-1; steer "WITHDRAW" emits extension_ui_cancel ui-1.
 // - "external": emits structured setStatus open with externalRecord; steer "WITHDRAW" emits structured withdraw.
