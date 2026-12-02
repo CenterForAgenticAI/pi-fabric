@@ -99,10 +99,10 @@ function capText(value: string, maxChars: number): string {
 
 function assertSingleLineToken(value: unknown, field: string, maxChars = 160): string {
   if (typeof value !== "string") throw new Error(`${field} must be a string`);
+  if (CONTROL_CHAR_RE.test(value)) throw new Error(`${field} must not contain control characters`);
   const trimmed = value.trim();
   if (!trimmed) throw new Error(`${field} must be non-empty`);
   if (trimmed.length > maxChars) throw new Error(`${field} exceeds ${maxChars} chars`);
-  if (CONTROL_CHAR_RE.test(trimmed)) throw new Error(`${field} must not contain control characters`);
   return trimmed;
 }
 
