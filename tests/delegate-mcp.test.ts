@@ -138,12 +138,12 @@ describe("pi-fabric delegate-mcp", () => {
     });
     expect((badCwd!.result as { isError?: boolean }).isError).toBe(true);
 
-    // Control characters in runId rejected
+    // Control characters (including trailing newlines) in runId rejected
     const badRunId = await handler({
       jsonrpc: "2.0",
       id: 4,
       method: "tools/call",
-      params: { name: "status", arguments: { runId: "abc\n\r\x1b[31m" } },
+      params: { name: "status", arguments: { runId: "abc\n\r" } },
     });
     expect((badRunId!.result as { isError?: boolean }).isError).toBe(true);
 
