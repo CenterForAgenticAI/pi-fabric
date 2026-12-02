@@ -643,6 +643,130 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
     expect(scope.argv).toEqual(["/usr/bin/node", "/pkg/dist/cli/index.js", "--offline"]);
   }, 30_000);
 
+  it("forwards all 8 HERDR_* and HC_* variables in the ASan+UBSan ATTACH frame without PI_FABRIC_WINDOW_ENV", async () => {
+    const tempDir = makeTempDir("pf-native-herdr-ident-");
+    const asanBin = compileSanitizedBinary(tempDir);
+    expect(asanBin).toBeDefined();
+
+    const fakeDist = path.join(tempDir, "dist");
+    fs.mkdirSync(path.join(fakeDist, "cli", "host"), { recursive: true });
+    const buildHash = "cafe87654322";
+    fs.writeFileSync(path.join(fakeDist, "cli", "host", "build-hash.txt"), `${buildHash}\n`, "utf8");
+    const agentDir = path.join(tempDir, "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const runtimeBase = path.join(tempDir, "rt");
+    const paths0 = resolveInteractiveHostPaths({ agentDir, runtimeDir: runtimeBase, buildHash, shardIndex: 0 });
+    fs.mkdirSync(paths0.runtimeDir, { recursive: true, mode: 0o700 });
+    const token = "d".repeat(64);
+
+    let attach: Extract<ClientToHostMessage, { type: "attach" }> | undefined;
+    const srv = net.createServer((socket) => {
+      let magicChecked = false;
+      const dec = createBinaryClientFrameDecoder();
+      socket.on("data", (chunk: Buffer | string) => {
+        let data = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        if (!magicChecked) {
+          magicChecked = true;
+          data = data.subarray(4);
+        }
+        for (const msg of dec.push(data)) {
+          if (msg.type === "auth") {
+            socket.write(encodeBinaryHostMessage({ type: "auth_ok", pid: process.pid, buildHash, startedAt: 0 }));
+          } else if (msg.type === "attach") {
+            attach = msg;
+            socket.write(encodeBinaryHostMessage({ type: "exit", code: 0 }));
+            socket.end();
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(paths0.socketPath, resolve));
+    cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
+    fs.writeFileSync(
+      paths0.ownerEnvPath,
+      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
+      { mode: 0o600 },
+    );
+
+    const baseEnv: NodeJS.ProcessEnv = {};
+    for (const [name, value] of Object.entries(process.env)) {
+      if (WINDOW_ENV_NAMES.includes(name) || name.startsWith("PI_FABRIC_") || name.startsWith("HERDR_") || name.startsWith("HC_")) {
+        continue;
+      }
+      baseEnv[name] = value;
+    }
+    const child = spawn(asanBin!, ["--offline"], {
+      env: {
+        ...baseEnv,
+        HERDR_ENV: "1",
+        HERDR_PANE_ID: "pane-77",
+        HERDR_TAB_ID: "tab-8",
+        HERDR_WORKSPACE_ID: "ws-4",
+        HERDR_SOCKET_PATH: "/tmp/herdr.sock",
+        HERDR_CLIENT_SOCKET_PATH: "/tmp/herdr-client.sock",
+        HC_TERMINAL_ID: "hc-term-77",
+        HC_TERMINAL_SOCKET: "/tmp/hc.sock",
+        PI_HERDR_HANDOFF: "handoff-should-not-forward",
+        PI_HERDR_HANDOFF_FILE: "/tmp/handoff-should-not-forward",
+        HERDR_BIN_PATH: "/usr/local/bin/herdr",
+        PI_FABRIC_DIST_DIR: fakeDist,
+        PI_FABRIC_UI_HOST_DIR: runtimeBase,
+        PI_CODING_AGENT_DIR: agentDir,
+        PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
+        ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
+        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderrText = "";
+    child.stderr.on("data", (buf: Buffer) => {
+      stderrText += buf.toString("utf8");
+    });
+    child.stdout.resume();
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`native proxy timed out; stderr=${stderrText}`)), 15_000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    expect(stderrText).toBe("");
+    expect(exitCode).toBe(0);
+    expect(attach?.windowIdentity?.env).toEqual({
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "pane-77",
+      HERDR_TAB_ID: "tab-8",
+      HERDR_WORKSPACE_ID: "ws-4",
+      HERDR_SOCKET_PATH: "/tmp/herdr.sock",
+      HERDR_CLIENT_SOCKET_PATH: "/tmp/herdr-client.sock",
+      HC_TERMINAL_ID: "hc-term-77",
+      HC_TERMINAL_SOCKET: "/tmp/hc.sock",
+    });
+    expect(attach?.windowIdentity?.envNames).toEqual([]);
+  }, 30_000);
+
+  it("keeps TS WINDOW_ENV_NAMES and C WINDOW_ENV_NAMES[] strictly aligned including all 8 HERDR_*/HC_* vars", () => {
+    const cSource = fs.readFileSync(path.join(repoRoot, "native", "pi-fabric-tty.c"), "utf8");
+    const match = cSource.match(/static const char \*const WINDOW_ENV_NAMES\[\]\s*=\s*\{([\s\S]*?)\};/);
+    expect(match).not.toBeNull();
+    const cNames = [...match![1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+    expect(cNames).toEqual([...WINDOW_ENV_NAMES]);
+    expect(WINDOW_ENV_NAMES).toHaveLength(30);
+    for (const required of [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+    ]) {
+      expect(WINDOW_ENV_NAMES).toContain(required);
+    }
+  });
+
   it("connects the compiled native proxy end-to-end against a real InteractiveHostServer and exec-falls-back for --version", async () => {
     const osTag = process.platform === "darwin" ? "darwin" : "linux";
     const archTag = process.arch === "arm64" ? "arm64" : "x64";
