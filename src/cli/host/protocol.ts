@@ -48,6 +48,19 @@ export interface InteractiveHostTerminalEnv {
   escapeTimeoutMs?: number;
 }
 
+/**
+ * Per-window identity a client sends on attach. The host makes it the window's
+ * view of `process.env` and `process.argv` (see `window-scope.ts`).
+ */
+export interface InteractiveHostWindowIdentity {
+  /** Values of the forwarded variables that are set in the client. */
+  env: Record<string, string>;
+  /** Extra names and `PREFIX*` patterns the client forwards beyond the built-in list, set or not. */
+  envNames: string[];
+  /** The client's full `process.argv`. */
+  argv: string[];
+}
+
 export interface InteractiveHostWindowSummary {
   windowId: string;
   sessionId: string;
@@ -88,6 +101,7 @@ export type ClientToHostMessage =
       columns: number;
       rows: number;
       terminalEnv?: InteractiveHostTerminalEnv;
+      windowIdentity?: InteractiveHostWindowIdentity;
       programResumeToken?: string;
       /** Reattach to a previously detached window by id. */
       windowId?: string;
