@@ -226,6 +226,13 @@ export class WindowScope {
     return [...this.#values.values()].map((entry) => entry.name);
   }
 
+  /** A frozen copy of the per-window variables this window has set, by their client names. */
+  envSnapshot(): Readonly<Record<string, string>> {
+    const snapshot: Record<string, string> = {};
+    for (const { name, value } of this.#values.values()) snapshot[name] = value;
+    return Object.freeze(snapshot);
+  }
+
   get argv(): string[] {
     return this.#argv;
   }
@@ -250,6 +257,21 @@ function state(): WindowScopeState {
 /** The window scope the current async context runs in, if any. */
 export function currentWindowScope(): WindowScope | undefined {
   return state().storage.getStore();
+}
+
+/**
+ * The per-window variables of the shared-host window the calling code acts for:
+ * the built-in names and the client's `PI_FABRIC_WINDOW_ENV` names that the
+ * window's terminal set, by name, as a frozen snapshot. Returns `{}` in a window
+ * whose terminal set none of them, and `undefined` outside every shared-host
+ * window (host boot, `--isolated`, plain Pi).
+ *
+ * This reads the window scope directly, not the scoped `process.env` view, so an
+ * extension can tell "this window has no `TMUX_PANE`" from "not in a shared
+ * window" and does not depend on the host's `process.env` replacement.
+ */
+export function getWindowEnv(): Readonly<Record<string, string>> | undefined {
+  return currentWindowScope()?.envSnapshot();
 }
 
 /** Run `fn` (and every async continuation it starts) as code acting for `scope`'s window. */
