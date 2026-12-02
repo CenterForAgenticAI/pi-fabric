@@ -394,4 +394,142 @@ describe("shared InteractiveHostServer + SocketTerminal", () => {
     await client.shutdownHost();
     client.close();
   });
+
+  it("strips pane-attachment environment variables from the cold-started interactive host daemon root env", async () => {
+    const root = makeTempDir("pf-ui-host-strip-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "rt");
+    const workDir = path.join(root, "work");
+    const probeJsonPath = path.join(root, "host-env-probe.json");
+    const probeExtPath = path.join(root, "probe-ext.mjs");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const paneVars = [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "PI_HERDR_HANDOFF",
+      "PI_HERDR_HANDOFF_FILE",
+      "TMUX_PANE",
+    ] as const;
+    const keepKey = "PF_TEST_HOST_NON_PANE_KEEP";
+    const allVars = [...paneVars, keepKey];
+
+    fs.writeFileSync(
+      probeExtPath,
+      [
+        'import fs from "node:fs";',
+        `const keys = ${JSON.stringify(allVars)};`,
+        `const outPath = ${JSON.stringify(probeJsonPath)};`,
+        "export default function (pi) {",
+        '  pi.on("session_start", async () => {',
+        '    const ws = globalThis[Symbol.for("pi-fabric.host-window-scope.v1")];',
+        "    const readRoot = () => Object.fromEntries(keys.map((k) => [k, process.env[k] ?? null]));",
+        "    const snapshot = ws?.storage ? ws.storage.exit(readRoot) : readRoot();",
+        "    fs.writeFileSync(outPath, JSON.stringify(snapshot), 'utf8');",
+        "  });",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const saved = new Map<string, string | undefined>(allVars.map((name) => [name, process.env[name]]));
+    for (const name of paneVars) process.env[name] = `parent-${name}`;
+    process.env[keepKey] = "keep-host-sentinel";
+
+    let client: InteractiveHostClient | undefined;
+    let control: InteractiveHostClient | undefined;
+    try {
+      client = await InteractiveHostClient.ensureConnected({
+        agentDir,
+        runtimeDir,
+        buildHash: "test-strip-host-env",
+        idleExitMs: 30_000,
+      });
+      cleanup.push(async () => {
+        client?.close();
+        try {
+          const fallback = control ?? await InteractiveHostClient.connectExisting({
+            agentDir,
+            runtimeDir,
+            buildHash: "test-strip-host-env",
+          });
+          if (fallback) {
+            await fallback.shutdownHost();
+            fallback.close();
+          }
+        } catch {
+          // Already shut down.
+        }
+      });
+
+      const messages: HostToClientMessage[] = [];
+      const waiters: Array<(msg: HostToClientMessage) => boolean> = [];
+      client.onMessage((msg) => {
+        messages.push(msg);
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (waiters[i]!(msg)) waiters.splice(i, 1);
+        }
+      });
+      const waitFor = <T extends HostToClientMessage["type"]>(type: T, timeoutMs = 15_000) => {
+        const existing = messages.find((m): m is Extract<HostToClientMessage, { type: T }> => m.type === type);
+        if (existing) return Promise.resolve(existing);
+        return new Promise<Extract<HostToClientMessage, { type: T }>>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${type}`)), timeoutMs);
+          waiters.push((msg) => {
+            if (msg.type === type) {
+              clearTimeout(timer);
+              resolve(msg as Extract<HostToClientMessage, { type: T }>);
+              return true;
+            }
+            return false;
+          });
+        });
+      };
+
+      const readyPromise = waitFor("ready");
+      client.send({
+        type: "attach",
+        argv: ["--no-extensions", "--no-mcp", "--no-skills", "--no-themes", "--offline", "--no-session", "-e", probeExtPath],
+        cwd: workDir,
+        columns: 80,
+        rows: 24,
+      });
+      setTimeout(() => client?.send({ type: "input", data: "\x1b[?62;c" }), 10);
+      await readyPromise;
+
+      const exitPromise = waitFor("exit");
+      client.send({ type: "input", data: "/quit\r" });
+      await exitPromise;
+      client.close();
+      client = undefined;
+
+      const observed = JSON.parse(fs.readFileSync(probeJsonPath, "utf8")) as Record<string, string | null>;
+      for (const name of paneVars) {
+        expect(observed[name], `interactive host daemon inherited ${name}`).toBeNull();
+      }
+      expect(observed[keepKey]).toBe("keep-host-sentinel");
+
+      control = await InteractiveHostClient.connectExisting({
+        agentDir,
+        runtimeDir,
+        buildHash: "test-strip-host-env",
+      });
+      expect(control).toBeDefined();
+      await control!.shutdownHost();
+      control!.close();
+      control = undefined;
+    } finally {
+      for (const [name, prev] of saved) {
+        if (prev === undefined) delete process.env[name];
+        else process.env[name] = prev;
+      }
+    }
+  }, 30_000);
 });

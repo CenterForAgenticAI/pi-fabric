@@ -10,6 +10,7 @@ import {
   releaseShortLock,
   tryAcquireShortLock,
 } from "../../core/atomic-write.js";
+import { stripPaneAttachmentEnv } from "../../core/pane-env.js";
 import { resolveScriptRuntime } from "../../agents/transports/process-utils.js";
 import {
   encodeHostWireMessage,
@@ -386,7 +387,7 @@ export class InteractiveHostClient {
                 stdio: ["ignore", logFd, logFd],
                 windowsHide: true,
                 env: {
-                  ...process.env,
+                  ...stripPaneAttachmentEnv(process.env),
                   // Detached host stdout is a log file, not a TTY; keep full ANSI color output for SocketTerminal clients.
                   FORCE_COLOR: "3",
                   ...(resolvedOptions.idleExitMs !== undefined
