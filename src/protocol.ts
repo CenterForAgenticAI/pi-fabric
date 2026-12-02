@@ -1159,6 +1159,7 @@ export interface FabricActionDescriptor {
   description: string;
   inputSchema: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
+  promptGuidelines?: string[];
   risk: FabricRisk;
   namespace?: string;
   effect?: FabricActionEffect;
