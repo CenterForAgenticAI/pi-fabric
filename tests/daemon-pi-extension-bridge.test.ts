@@ -1387,17 +1387,20 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
           name: "refresh-probe",
           factory: (pi) => {
             pi.on("session_start", async (_event, ctx) => {
-              const reg = ctx.modelRegistry as {
-                refresh?: (opts?: { allowNetwork?: boolean }) => Promise<unknown>;
-                getProvider?: (id: string) => unknown;
-                getRegisteredProviderConfig?: (id: string) => unknown;
-              };
+              const reg = ctx.modelRegistry;
               expect(typeof reg.refresh).toBe("function");
               expect(typeof reg.getProvider).toBe("function");
               expect(typeof reg.getRegisteredProviderConfig).toBe("function");
-              await reg.refresh!({ allowNetwork: false });
-              reg.getProvider!("offline");
-              reg.getRegisteredProviderConfig!("offline");
+              expect(typeof reg.getApiKeyForProvider).toBe("function");
+              expect(typeof reg.getApiKeyAndHeaders).toBe("function");
+              await reg.refresh({ allowNetwork: false });
+              reg.getProvider("offline");
+              reg.getRegisteredProviderConfig("offline");
+              await reg.getApiKeyForProvider("offline");
+              const model = reg.find("offline", "fast");
+              expect(model).toBeDefined();
+              const auth = await reg.getApiKeyAndHeaders(model!);
+              expect(typeof auth.ok).toBe("boolean");
               observed.push("session_start_ok");
             });
           },
