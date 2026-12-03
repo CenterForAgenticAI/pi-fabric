@@ -78,8 +78,13 @@ export const normalizeAgyModel = (model: string): string => {
   return normalized;
 };
 
+const AGY_MODEL_EFFORT_SUFFIX_RE = /-(?:low|medium|high|xhigh|max)$/i;
+
 export const agyEffort = (thinking: FabricThinking): string =>
   thinking === "off" || thinking === "minimal" ? "low" : thinking;
+
+export const agyModelHasEffortSuffix = (model: string): boolean =>
+  AGY_MODEL_EFFORT_SUFFIX_RE.test(normalizeAgyModel(model));
 
 /**
  * Build headless `agy` stream-json CLI arguments.
@@ -87,6 +92,9 @@ export const agyEffort = (thinking: FabricThinking): string =>
  * - Never emits `--agent` (avoids agy 1.5.17+'s 4x custom-agent quota tax).
  * - Always passes `--settings` with `enableTerminalSandbox: false` so `agy`
  *   does not try to nest macOS `sandbox-exec` under `nono` or outer Seatbelt.
+ * - Omits `--effort` when `--model` already carries an effort suffix
+ *   (`-low`, `-medium`, `-high`, `-xhigh`, `-max`), because `agy` exits with
+ *   `--model <id> conflicts with --effort=<level>` on any mismatch.
  * - Always places `-p ""` last: `agy` consumes the argument right after `-p`
  *   as the prompt text.
  */
@@ -124,8 +132,11 @@ export const buildAgyArguments = (options: AgyRunArguments): string[] => {
   }
 
   if (options.runnerSessionId) args.push("--conversation", options.runnerSessionId);
-  if (options.model) args.push("--model", normalizeAgyModel(options.model));
-  if (options.thinking) args.push("--effort", agyEffort(options.thinking));
+  const normalizedModel = options.model ? normalizeAgyModel(options.model) : undefined;
+  if (normalizedModel) args.push("--model", normalizedModel);
+  if (options.thinking && (!normalizedModel || !AGY_MODEL_EFFORT_SUFFIX_RE.test(normalizedModel))) {
+    args.push("--effort", agyEffort(options.thinking));
+  }
   if (options.schema) args.push("--json-schema", options.schema);
 
   // Must remain last so `-p` never swallows another flag as prompt text.
