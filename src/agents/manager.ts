@@ -3307,6 +3307,7 @@ export class AgentManager {
       const beforeStatus = result.status;
       const hadValue = result.value !== undefined;
       validateAgentResult(result, managed.schema);
+      if (result.status !== beforeStatus) delete result.value;
       if (result.status !== beforeStatus || (!hadValue && result.value !== undefined)) {
         try {
           writeRecord(managed.statusFile, result);

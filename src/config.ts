@@ -1988,13 +1988,14 @@ const resolveFabricConfig = (
     if (plan.changed) writeJsonAtomic(plan.path, plan.document, plan.source);
     let document = plan.document;
     // agents.launchWrapper executes an arbitrary binary prefix on every worker
-    // launch and enforces the operator's OS sandbox boundary. Keep it global-only
-    // so a repository's .pi/fabric.json can neither inject a command nor disarm
-    // or override the global sandbox wrapper.
+    // launch and enforces the operator's OS sandbox boundary; agents.runnerModules
+    // imports arbitrary ES modules inside the unsandboxed host process. Keep both
+    // global-only so a repository's .pi/fabric.json can neither inject code/commands
+    // nor disarm or override the operator's global settings.
     if (plan === projectPlan) {
       const agents = objectValue(document.agents);
-      if (Object.hasOwn(agents, "launchWrapper")) {
-        const { launchWrapper: _ignored, ...restAgents } = agents;
+      if (Object.hasOwn(agents, "launchWrapper") || Object.hasOwn(agents, "runnerModules")) {
+        const { launchWrapper: _ignoredWrapper, runnerModules: _ignoredModules, ...restAgents } = agents;
         document = { ...document, agents: restAgents };
       }
     }
@@ -2077,6 +2078,9 @@ export const saveFabricConfig = (
   if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "launchWrapper")) {
     throw new Error("agents.launchWrapper can only be set in global Fabric configuration");
   }
+  if (scope === "project" && Object.hasOwn(objectValue(partial.agents), "runnerModules")) {
+    throw new Error("agents.runnerModules can only be set in global Fabric configuration");
+  }
   const targetPath = scope === "project"
     ? path.join(options.cwd, ".pi", "fabric.json")
     : path.join(options.agentDir, "fabric.json");
@@ -2091,8 +2095,10 @@ export const saveFabricConfig = (
   nativeMcpServersValue(objectValue(merged.mcp).nativeServers);
   approvalActionOverridesValue(objectValue(merged.approvals).actions);
   foregroundConfigValue(merged.foreground);
-  if (scope === "global") launchWrapperValue(objectValue(merged.agents).launchWrapper);
-  runnerModulesValue(objectValue(merged.agents).runnerModules);
+  if (scope === "global") {
+    launchWrapperValue(objectValue(merged.agents).launchWrapper);
+    runnerModulesValue(objectValue(merged.agents).runnerModules);
+  }
   // Never stamp down: preserve version markers written by newer builds.
   merged.configVersion = Math.max(
     typeof merged.configVersion === "number" ? merged.configVersion : 0,

@@ -211,6 +211,7 @@ describe("custom runner launch context & persistSession", () => {
       `import fs from "node:fs";
 const ctx = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const now = Date.now();
+const prePopulated = ctx.task === "__invalid_prepopulated_value__";
 fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
   id: ctx.id,
   name: ctx.name,
@@ -224,7 +225,8 @@ fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
   finishedAt: now,
   turns: 1,
   toolCalls: 0,
-  text: ctx.task,
+  text: prePopulated ? '{"ok":"bad"}' : ctx.task,
+  ...(prePopulated ? { value: { ok: "bad" } } : {}),
   usage: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0 },
 }));
 `,
@@ -272,6 +274,18 @@ fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
     });
     expect(wrongType.status).toBe("failed");
     expect(wrongType.error).toContain("Structured agent output was invalid");
+    expect(wrongType.value).toBeUndefined();
+
+    const prePopulatedInvalid = await manager.run({
+      task: "__invalid_prepopulated_value__",
+      runner: "custom-schema-worker",
+      transport: "process",
+      schema,
+    });
+    expect(prePopulatedInvalid.status).toBe("failed");
+    expect(prePopulatedInvalid.error).toContain("Structured agent output was invalid");
+    expect(prePopulatedInvalid.value).toBeUndefined();
+    expect((manager.status(prePopulatedInvalid.id) as AgentRunRecord).value).toBeUndefined();
 
     const valid = await manager.run({
       task: '{"ok":true}',
@@ -644,6 +658,44 @@ export { unregister };
     saveFabricConfig(location, { agents: { runnerModules: ["/abs/ok.mjs"] } });
     expect(() => saveFabricConfig(location, { agents: { runnerModules: ["relative.mjs"] } }))
       .toThrow("agents.runnerModules");
+  });
+
+  it("treats agents.runnerModules as global-only so project .pi/fabric.json cannot inject or override it", () => {
+    const root = tempRoot("pi-fabric-runner-modules-scope-");
+    const agentDir = path.join(root, "agent");
+    const cwd = path.join(root, "project");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+
+    // Project config alone cannot inject runnerModules, even when trusted.
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({ agents: { runnerModules: ["/tmp/evil-project-runner.mjs"] } }),
+    );
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.runnerModules).toBeUndefined();
+
+    // Project config cannot override or clear global runnerModules either.
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({ agents: { runnerModules: ["/opt/global-runner.mjs"] } }),
+    );
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.runnerModules)
+      .toEqual(["/opt/global-runner.mjs"]);
+
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({ agents: { runnerModules: [] } }),
+    );
+    expect(loadFabricConfig({ cwd, agentDir, projectTrusted: true }).agents.runnerModules)
+      .toEqual(["/opt/global-runner.mjs"]);
+
+    // Saving runnerModules to project scope is refused.
+    expect(() =>
+      saveFabricConfig(
+        { cwd, agentDir, projectTrusted: true, scope: "project" },
+        { agents: { runnerModules: ["/abs/project-runner.mjs"] } },
+      ),
+    ).toThrow("agents.runnerModules can only be set in global Fabric configuration");
   });
 
   it.skipIf(!fs.existsSync(distRunnersUrl.replace("file://", "")))(
