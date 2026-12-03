@@ -58,7 +58,7 @@ describe("Agy CLI argument and message builders", () => {
   it("builds stream-json flags with -p '' last, never uses --agent, and disables nested terminal sandbox", () => {
     const args = buildAgyArguments({
       tools: ["read", "grep", "find", "ls", "edit", "write", "bash"],
-      model: "agy/gemini-4-neon-high",
+      model: "agy/gemini-pro-orchestrator",
       thinking: "high",
       schema: '{"type":"object"}',
       runnerSessionId: "conv-123",
@@ -72,7 +72,7 @@ describe("Agy CLI argument and message builders", () => {
     expect(args).toContain("--dangerously-skip-permissions");
     expect(args).toContain("--conversation");
     expect(args[args.indexOf("--conversation") + 1]).toBe("conv-123");
-    expect(args[args.indexOf("--model") + 1]).toBe("gemini-4-neon-high");
+    expect(args[args.indexOf("--model") + 1]).toBe("gemini-pro-orchestrator");
     expect(args[args.indexOf("--effort") + 1]).toBe("high");
     expect(args[args.indexOf("--json-schema") + 1]).toBe('{"type":"object"}');
 
@@ -80,6 +80,30 @@ describe("Agy CLI argument and message builders", () => {
     expect(settingsIdx).toBeGreaterThan(-1);
     const settings = JSON.parse(args[settingsIdx + 1]!) as { enableTerminalSandbox?: boolean };
     expect(settings.enableTerminalSandbox).toBe(false);
+  });
+
+  it("omits --effort when the agy model already encodes an effort suffix so agy does not reject conflicts", () => {
+    const suffixed = buildAgyArguments({
+      tools: ["read", "bash"],
+      model: "agy/gemini-4-hydrogen-low",
+      thinking: "medium",
+    });
+    expect(suffixed[suffixed.indexOf("--model") + 1]).toBe("gemini-4-hydrogen-low");
+    expect(suffixed).not.toContain("--effort");
+
+    const xhighSuffixed = buildAgyArguments({
+      tools: ["read"],
+      model: "agy/gemini-4-neon-xhigh",
+      thinking: "low",
+    });
+    expect(xhighSuffixed[xhighSuffixed.indexOf("--model") + 1]).toBe("gemini-4-neon-xhigh");
+    expect(xhighSuffixed).not.toContain("--effort");
+
+    const noModel = buildAgyArguments({
+      tools: ["read"],
+      thinking: "minimal",
+    });
+    expect(noModel[noModel.indexOf("--effort") + 1]).toBe("low");
   });
 
   it("applies restrictive mode and permission deny rules when bash or write tools are excluded", () => {
