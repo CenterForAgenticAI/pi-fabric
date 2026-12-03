@@ -575,7 +575,7 @@ static bool is_passthrough_first_arg(const char *arg) {
     if (!arg) return false;
     static const char *const COMMANDS[] = {
         "-v", "--version", "-h", "--help", "help",
-        "mesh", "decisions", "daemon", "attach",
+        "mesh", "decisions", "daemon", "delegate-mcp", "attach",
         "auth", "config", "install", "remove", "update", "list", "mcp"
     };
     for (size_t i = 0u; i < sizeof(COMMANDS) / sizeof(COMMANDS[0]); i++) {
