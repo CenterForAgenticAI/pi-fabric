@@ -1,9 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
+import {
+  DEFAULT_FABRIC_CONFIG,
+  loadFabricConfig,
+  normalizeFabricConfig,
+  saveFabricConfig,
+} from "../src/config.js";
 import { AgentManager } from "../src/agents/manager.js";
+import { getAgentRunner } from "../src/agents/runner-registry.js";
+import { resolveScriptRuntimeSync } from "../src/agents/transports/process-utils.js";
 import { ActorManager } from "../src/actors/manager.js";
 import { GlobalActorRegistry } from "../src/actors/global-registry.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
@@ -16,7 +24,10 @@ import {
 } from "../src/runners.js";
 import { collectAgentToolPreviewNodes } from "../src/providers/agents-progress.js";
 import { ResidencyClient } from "../src/residency/client.js";
+import { ResidentActorClient } from "../src/residency/actor-client.js";
+import { residentRoot } from "../src/residency/protocol.js";
 import { ParticipantDirectory } from "../src/topology/participant-directory.js";
+import { FabricDaemonServer } from "../src/daemon/server.js";
 import type { AgentRunRecord } from "../src/agents/types.js";
 
 const NONE: FabricRunnerCapabilities = {
@@ -167,6 +178,158 @@ describe("custom runner launch context & persistSession", () => {
     await expect(
       manager.run({ task: "hello", runner: "stateless-ext", persistSession: true, transport: "process" }),
     ).rejects.toThrow(/persistentSessions/);
+  });
+
+  it("rejects explicit runnerSessionId when the runner lacks persistentSessions", async () => {
+    const root = tempRoot();
+    register({
+      kind: "worker",
+      id: "stateless-resume",
+      label: "Stateless Resume",
+      capabilities: { ...NONE, persistentSessions: false },
+      launch: () => ({ workerPath: "/bin/true", workerArguments: [] }),
+    });
+    const manager = new AgentManager(process.cwd(), DEFAULT_FABRIC_CONFIG.agents, {
+      runRoot: path.join(root, "runs"),
+      fullCodeMode: false,
+    });
+    cleanups.push(() => manager.close());
+
+    await expect(
+      manager.run({ task: "hello", runner: "stateless-resume", runnerSessionId: "sess-1", transport: "process" }),
+    ).rejects.toThrow(/persistentSessions/);
+    await expect(
+      manager.run({ task: "hello", runner: "veda", runnerSessionId: "sess-1", transport: "process" }),
+    ).rejects.toThrow(/persistentSessions/);
+  });
+
+  it("validates structured schema output on custom worker runner settlement", async () => {
+    const root = tempRoot();
+    const scriptPath = path.join(root, "schema-worker.mjs");
+    fs.writeFileSync(
+      scriptPath,
+      `import fs from "node:fs";
+const ctx = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const now = Date.now();
+fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
+  id: ctx.id,
+  name: ctx.name,
+  task: ctx.task,
+  status: "completed",
+  runner: "custom-schema-worker",
+  transport: "process",
+  cwd: ctx.cwd,
+  startedAt: now,
+  updatedAt: now,
+  finishedAt: now,
+  turns: 1,
+  toolCalls: 0,
+  text: ctx.task,
+  usage: { input: 4, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0 },
+}));
+`,
+      "utf8",
+    );
+    register({
+      kind: "worker",
+      id: "custom-schema-worker",
+      label: "Custom Schema Worker",
+      capabilities: { ...NONE },
+      launch: (context) => {
+        const ctxFile = path.join(context.runDirectory, "ctx.json");
+        fs.writeFileSync(ctxFile, JSON.stringify(context));
+        return { workerPath: scriptPath, workerArguments: [ctxFile] };
+      },
+    });
+    const manager = new AgentManager(process.cwd(), DEFAULT_FABRIC_CONFIG.agents, {
+      runRoot: path.join(root, "runs"),
+      fullCodeMode: false,
+    });
+    cleanups.push(() => manager.close());
+
+    const schema = {
+      type: "object",
+      properties: { ok: { type: "boolean" } },
+      required: ["ok"],
+      additionalProperties: false,
+    };
+
+    const nonJson = await manager.run({
+      task: "not valid json at all",
+      runner: "custom-schema-worker",
+      transport: "process",
+      schema,
+    });
+    expect(nonJson.status).toBe("failed");
+    expect(nonJson.error).toContain("Structured agent output was invalid");
+    expect(manager.status(nonJson.id).status).toBe("failed");
+
+    const wrongType = await manager.run({
+      task: '{"ok":"nope"}',
+      runner: "custom-schema-worker",
+      transport: "process",
+      schema,
+    });
+    expect(wrongType.status).toBe("failed");
+    expect(wrongType.error).toContain("Structured agent output was invalid");
+
+    const valid = await manager.run({
+      task: '{"ok":true}',
+      runner: "custom-schema-worker",
+      transport: "process",
+      schema,
+    });
+    expect(valid.status).toBe("completed");
+    expect(valid.error).toBeUndefined();
+    expect(valid.value).toEqual({ ok: true });
+    expect((manager.status(valid.id) as AgentRunRecord).value).toEqual({ ok: true });
+  });
+
+  it.skipIf(process.platform === "win32")("sets PI_FABRIC_LAUNCH_RUNNER for custom worker runners under launchWrapper", async () => {
+    const root = tempRoot();
+    const workerPath = writeEchoWorker(root, "custom-agy");
+    const record = path.join(root, "wrapper-env.json");
+    const wrapper = path.join(root, "wrapper.mjs");
+    fs.writeFileSync(
+      wrapper,
+      `#!${resolveScriptRuntimeSync()}
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("PI_FABRIC_LAUNCH_")));
+fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify(env));
+const argv = process.argv.slice(2);
+const [command, ...args] = argv.slice(argv.indexOf("--") + 1);
+process.exit(spawnSync(command, args, { stdio: "inherit" }).status ?? 1);
+`,
+      { mode: 0o755 },
+    );
+    register({
+      kind: "worker",
+      id: "custom-agy",
+      label: "Custom Agy",
+      capabilities: { ...NONE, persistentSessions: true },
+      launch: (context) => {
+        const ctxFile = path.join(context.runDirectory, "ctx.json");
+        fs.writeFileSync(ctxFile, JSON.stringify(context));
+        return { workerPath, workerArguments: [ctxFile] };
+      },
+    });
+    const manager = new AgentManager(
+      root,
+      { ...DEFAULT_FABRIC_CONFIG.agents, launchWrapper: [wrapper, "--"], sessionExport: false },
+      { runRoot: path.join(root, "runs"), fullCodeMode: false },
+    );
+    cleanups.push(() => manager.close());
+
+    const result = await manager.run({
+      task: "hello",
+      runner: "custom-agy",
+      transport: "process",
+      extensions: false,
+    });
+    expect(result.status).toBe("completed");
+    const seenEnv = JSON.parse(fs.readFileSync(record, "utf8")) as Record<string, string>;
+    expect(seenEnv.PI_FABRIC_LAUNCH_RUNNER).toBe("custom-agy");
   });
 });
 
@@ -400,5 +563,263 @@ describe("custom worker runners backing persistent actors", () => {
         runner: "custom-no-resident",
       }),
     ).rejects.toThrow(/residentModule/);
+
+    // ResidentActorClient.createActor also falls back to configured default runner
+    // when request.runner is omitted, and refuses a custom runner with no residentModule.
+    const actorClient = new ResidentActorClient(path.join(root, "mesh"), "root-test", {
+      defaultRunner: "custom-no-resident",
+    });
+    await expect(
+      actorClient.createActor({
+        name: "durable-custom-default",
+        instructions: "Persist.",
+        residency: "durable",
+      }),
+    ).rejects.toThrow(/residentModule/);
   });
+});
+
+describe("agents.runnerModules config & preloading", () => {
+  const distRunnersUrl = pathToFileURL(path.resolve("dist/runners.js")).href;
+  const distLauncherPath = path.resolve("dist/residency/launcher.js");
+
+  const writeResidentRunnerModule = (root: string, runnerId: string): string => {
+    const workerPath = writeEchoWorker(root, runnerId);
+    const modulePath = path.join(root, `${runnerId}-resident.mjs`);
+    fs.writeFileSync(
+      modulePath,
+      `import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { registerAgentRunner } from ${JSON.stringify(distRunnersUrl)};
+const unregister = registerAgentRunner({
+  kind: "worker",
+  id: ${JSON.stringify(runnerId)},
+  label: "Preloaded " + ${JSON.stringify(runnerId)},
+  residentModule: fileURLToPath(import.meta.url),
+  capabilities: {
+    recursiveFabric: false, steer: true, followUp: true, persistentSessions: true,
+    kernels: false, handoff: false, modelDiscovery: false, imageInput: false,
+    compaction: false, questions: false, sleep: false, writePolicy: false,
+  },
+  launch: (context) => {
+    const ctxFile = path.join(context.runDirectory, "ctx.json");
+    fs.writeFileSync(ctxFile, JSON.stringify(context));
+    return { workerPath: ${JSON.stringify(workerPath)}, workerArguments: [ctxFile] };
+  },
+});
+export { unregister };
+`,
+      "utf8",
+    );
+    return modulePath;
+  };
+
+  it("validates agents.runnerModules in normalizeFabricConfig and saveFabricConfig", () => {
+    expect(normalizeFabricConfig({}).agents.runnerModules).toBeUndefined();
+    expect(normalizeFabricConfig({ agents: { runnerModules: [] } }).agents.runnerModules).toBeUndefined();
+    const valid = ["/abs/path/runner-a.mjs", "file:///abs/path/runner-b.mjs", "/abs/path/runner-a.mjs"];
+    expect(normalizeFabricConfig({ agents: { runnerModules: valid } }).agents.runnerModules).toEqual([
+      "/abs/path/runner-a.mjs",
+      "file:///abs/path/runner-b.mjs",
+    ]);
+
+    for (const bad of [
+      null,
+      "/abs/path/runner.mjs",
+      {},
+      [""],
+      ["relative/runner.mjs"],
+      ["./runner.mjs"],
+      ["/abs/nul\0.mjs"],
+      [123],
+      Array.from({ length: 65 }, (_, i) => `/abs/r-${i}.mjs`),
+    ]) {
+      expect(() => normalizeFabricConfig({ agents: { runnerModules: bad } }), JSON.stringify(bad))
+        .toThrow("agents.runnerModules");
+    }
+
+    const root = tempRoot("pi-fabric-runner-modules-save-");
+    const location = { cwd: root, agentDir: root, projectTrusted: false };
+    saveFabricConfig(location, { agents: { runnerModules: ["/abs/ok.mjs"] } });
+    expect(() => saveFabricConfig(location, { agents: { runnerModules: ["relative.mjs"] } }))
+      .toThrow("agents.runnerModules");
+  });
+
+  it.skipIf(!fs.existsSync(distRunnersUrl.replace("file://", "")))(
+    "preloads agents.runnerModules from fabric.json across AgentManager, ActorManager, ResidentHost, ResidentActorClient, and FabricDaemonServer without manual registerAgentRunner()",
+    { timeout: 45_000 },
+    async () => {
+      const root = tempRoot("pi-fabric-runner-modules-e2e-");
+      const suffix = Math.random().toString(36).slice(2, 8);
+      const agentRunnerId = `preloaded-run-${suffix}`;
+      const actorRunnerId = `preloaded-actor-${suffix}`;
+      const daemonRunnerId = `preloaded-daemon-${suffix}`;
+      cleanups.push(() => {
+        const reg = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
+          Symbol.for("pi-fabric.runnerRegistry.v1")
+        ];
+        reg?.delete(agentRunnerId);
+        reg?.delete(actorRunnerId);
+        reg?.delete(daemonRunnerId);
+      });
+
+      const agentMod = writeResidentRunnerModule(root, agentRunnerId);
+      const actorMod = writeResidentRunnerModule(root, actorRunnerId);
+      const daemonMod = writeResidentRunnerModule(root, daemonRunnerId);
+
+      // 1. AgentManager.run preloads from fabric.json without manual registration.
+      const agentDir1 = path.join(root, "agent-dir-1");
+      fs.mkdirSync(agentDir1, { recursive: true });
+      fs.writeFileSync(
+        path.join(agentDir1, "fabric.json"),
+        JSON.stringify({ agents: { runner: agentRunnerId, runnerModules: [agentMod] } }),
+      );
+      const cfg1 = loadFabricConfig({ cwd: root, agentDir: agentDir1, projectTrusted: false });
+      expect(getAgentRunner(agentRunnerId)).toBeUndefined();
+      const mgr1 = new AgentManager(root, { ...cfg1.agents, sessionExport: false }, {
+        runRoot: path.join(root, "runs-1"),
+        fullCodeMode: false,
+      });
+      cleanups.push(() => mgr1.close());
+      const runResult = await mgr1.run({ task: "hello from config", transport: "process", extensions: false });
+      expect(runResult.status).toBe("completed");
+      expect(runResult.runner).toBe(agentRunnerId);
+      expect(getAgentRunner(agentRunnerId)).toBeDefined();
+
+      // 2. ActorManager.create + ResidentHost + ResidentActorClient.createActor (with omitted runner)
+      //    preload from fabric.json without manual registration.
+      const agentDir2 = path.join(root, "agent-dir-2");
+      fs.mkdirSync(agentDir2, { recursive: true });
+      fs.writeFileSync(
+        path.join(agentDir2, "fabric.json"),
+        JSON.stringify({ agents: { runner: actorRunnerId, runnerModules: [actorMod] } }),
+      );
+      const cfg2 = loadFabricConfig({ cwd: root, agentDir: agentDir2, projectTrusted: false });
+      expect(getAgentRunner(actorRunnerId)).toBeUndefined();
+      const mesh = new MeshStore(path.join(root, "mesh"), 64 * 1024, 100);
+      const mgr2 = new AgentManager(root, { ...cfg2.agents, sessionExport: false }, {
+        runRoot: path.join(root, "runs-2"),
+        fullCodeMode: false,
+      });
+      cleanups.push(() => mgr2.close());
+      const identity: MeshIdentity = { id: "session:preload", name: "main", kind: "main", sessionId: "preload" };
+      const actors = new ActorManager("preload", identity, mesh, { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 }, mgr2, () => {}, {
+        actorRoot: path.join(root, "actors"),
+        persistent: false,
+      });
+      cleanups.push(() => actors.close());
+
+      const localActor = await actors.create({
+        name: "preloaded-local",
+        instructions: "Handle items.",
+      });
+      expect(localActor.runner).toBe(actorRunnerId);
+
+      // 2b. ResidentHost + ResidentActorClient.createActor with omitted request.runner.
+      if (fs.existsSync(distLauncherPath)) {
+        const meshRoot = path.join(root, "mesh");
+        const residencyRoot = residentRoot(meshRoot, identity.id);
+        const participants = new ParticipantDirectory(mesh, {
+          enabled: true,
+          hostId: identity.id,
+          rootId: identity.id,
+          identity,
+        });
+        cleanups.push(() => participants.close());
+        await participants.start();
+        const residency = new ResidencyClient({
+          mesh,
+          participants,
+          hostPath: distLauncherPath,
+          mainAgent: {
+            id: identity.id,
+            local: true,
+            matches: (id) => id === identity.id,
+            info: () => ({
+              id: identity.id,
+              name: "Main",
+              kind: "main",
+              status: "idle",
+              runner: "pi",
+              transport: "host",
+              updatedAt: Date.now(),
+              pendingMessages: false,
+              local: true,
+            }),
+            deliverAgent: () => ({ queued: true, messageId: "m1", routed: "local" }),
+          },
+          config: {
+            format: 1,
+            rootId: identity.id,
+            sessionId: "preload",
+            cwd: root,
+            projectRoot: root,
+            meshRoot: path.join(root, "mesh"),
+            actorRoot: path.join(root, "durable-actors"),
+            residencyRoot,
+            fullCodeMode: false,
+            agents: { ...cfg2.agents, sessionExport: false },
+            mesh: { ...DEFAULT_FABRIC_CONFIG.mesh, actorPollMs: 20 },
+            retention: DEFAULT_FABRIC_CONFIG.retention,
+            workerPath: path.resolve("dist/worker.js"),
+            piBinary: "pi",
+            claudeBinary: "claude",
+            vedaBinary: "veda",
+            fabricExtensionPath: path.resolve("dist/index.js"),
+          },
+        });
+        cleanups.push(async () => {
+          await residency.close();
+          try {
+            const owner = JSON.parse(
+              fs.readFileSync(path.join(residencyRoot, "owner.json"), "utf8"),
+            ) as { pid?: number };
+            if (typeof owner.pid === "number" && owner.pid > 0) {
+              try { process.kill(owner.pid, "SIGTERM"); } catch {}
+              const deadline = Date.now() + 5_000;
+              while (Date.now() < deadline) {
+                try {
+                  process.kill(owner.pid, 0);
+                  await new Promise((resolve) => setTimeout(resolve, 25));
+                } catch {
+                  break;
+                }
+              }
+            }
+          } catch {}
+        });
+        await residency.ensureHost();
+
+        // ResidentActorClient.createActor omits request.runner — must fall back to config.agents.runner
+        // and forward its residentModule to ResidentHost.
+        const actorClient = new ResidentActorClient(path.join(root, "mesh"), identity.id);
+        const durableActor = await actorClient.createActor({
+          name: "preloaded-durable",
+          instructions: "Survive restarts.",
+          residency: "durable",
+        });
+        expect(durableActor.runner).toBe(actorRunnerId);
+        expect(durableActor.residency).toBe("durable");
+        await actorClient.removeActor(durableActor.id);
+      }
+
+      // 3. FabricDaemonServer.start preloads global agents.runnerModules.
+      const agentDir3 = path.join(root, "agent-dir-3");
+      fs.mkdirSync(agentDir3, { recursive: true });
+      fs.writeFileSync(
+        path.join(agentDir3, "fabric.json"),
+        JSON.stringify({ agents: { runnerModules: [daemonMod] } }),
+      );
+      expect(getAgentRunner(daemonRunnerId)).toBeUndefined();
+      const daemon = await FabricDaemonServer.start({
+        agentDir: agentDir3,
+        runtimeDir: path.join(root, "daemon-runtime"),
+        stateDir: path.join(root, "daemon-state"),
+        idleExitMs: 0,
+      });
+      cleanups.push(() => daemon.close());
+      expect(getAgentRunner(daemonRunnerId)).toBeDefined();
+    },
+  );
 });

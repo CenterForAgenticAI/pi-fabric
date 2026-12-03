@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import {
   writeJsonAtomic,
   ownerHeartbeatFields,
@@ -24,6 +24,7 @@ import {
 import { ActorDirectory } from "../actors/directory.js";
 import type { FabricActorInfo } from "../actors/types.js";
 import { AgentManager } from "../agents/manager.js";
+import { loadRunnerModule, loadRunnerModules } from "../agents/runner-modules.js";
 import { cancelOrphanedChildQuestions, routeChildQuestion } from "../decisions/host.js";
 import { DecisionStore } from "../decisions/store.js";
 import { launchScope } from "../scope.js";
@@ -84,23 +85,6 @@ const processAlive = (pid: number): boolean => {
 // in another PID namespace is judged by its heartbeat, and "unknown" is not death.
 const ownerAlive = (record: unknown): boolean =>
   recordOwnerLiveness(record, { legacyAlive: processAlive }) !== "dead";
-
-// The resident host runs Pi with --no-extensions, so a custom runner is only
-// registered here when its residentModule is imported (once per process).
-const runnerModules = new Map<string, Promise<void>>();
-const loadRunnerModule = (specifier: string): Promise<void> => {
-  if (!/^(?:\/|[A-Za-z]:[\\/]|file:)/.test(specifier)) {
-    return Promise.reject(new Error(`Fabric runner module must be absolute: ${specifier}`));
-  }
-  const url = specifier.startsWith("file:") ? specifier : pathToFileURL(specifier).href;
-  let pending = runnerModules.get(url);
-  if (!pending) {
-    pending = import(url).then(() => undefined);
-    runnerModules.set(url, pending);
-    pending.catch(() => runnerModules.delete(url));
-  }
-  return pending;
-};
 
 class ResidentHostAlreadyRunning extends Error {}
 
@@ -404,6 +388,13 @@ class ResidentHost {
       );
       return [];
     });
+    if (this.config.agents.runnerModules?.length) {
+      await loadRunnerModules(this.config.agents.runnerModules).catch((error: unknown) => {
+        process.stderr.write(
+          `[pi-fabric] resident host ${this.hostId} failed to preload configured agents.runnerModules: ${errorMessage(error)}\n`,
+        );
+      });
+    }
     await this.#recoverHostedRuns();
     const firstSeenAgents = new Map<string, number>();
     this.participants.registerSource(() =>

@@ -188,6 +188,39 @@ export const launchWrapperValue = (value: unknown): string[] | undefined => {
   return [...(value as string[])];
 };
 
+const MAX_RUNNER_MODULE_ENTRIES = 64;
+const MAX_RUNNER_MODULE_SPECIFIER_CHARS = 4_096;
+// Inlined copy of RUNNER_MODULE_SPECIFIER_PATTERN (src/agents/runner-modules.ts)
+// so config stays out of the runner module chunk graph.
+const RUNNER_MODULE_SPECIFIER_PATTERN = /^(?:\/|[A-Za-z]:[\\/]|file:)/;
+
+/**
+ * Parse `agents.runnerModules`. Absent or empty stays absent; any invalid entry
+ * fails config loading/saving loudly so misconfigured custom runner modules are
+ * never silently skipped.
+ */
+export const runnerModulesValue = (value: unknown): string[] | undefined => {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length > MAX_RUNNER_MODULE_ENTRIES ||
+    value.some(
+      (entry) =>
+        typeof entry !== "string" ||
+        entry.length === 0 ||
+        entry.length > MAX_RUNNER_MODULE_SPECIFIER_CHARS ||
+        entry.includes("\0") ||
+        !RUNNER_MODULE_SPECIFIER_PATTERN.test(entry),
+    )
+  ) {
+    throw new Error(
+      `Invalid agents.runnerModules: expected an array of up to ${MAX_RUNNER_MODULE_ENTRIES} absolute paths or file: URLs`,
+    );
+  }
+  const unique = [...new Set(value as string[])];
+  return unique.length > 0 ? unique : undefined;
+};
+
 export interface FabricMcpConfig {
   enabled: boolean;
   /** Opt-in exact server names owned by Pi, never mcporter fallback targets. */
@@ -323,6 +356,8 @@ export interface FabricAgentConfig {
   childQuestionTools?: string[];
   /** Argv prefix every Fabric worker process launch runs under, such as an OS sandbox command. */
   launchWrapper?: string[];
+  /** Absolute paths or file: URLs of ES modules preloaded to register custom runners. */
+  runnerModules?: string[];
 }
 
 export interface FabricToolCaptureConfig {
@@ -1118,6 +1153,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
   const vedaPersona = stringValue(veda.persona);
   const agentThinking = thinkingValue(agents.thinking, DEFAULT_FABRIC_CONFIG.agents.thinking);
   const launchWrapper = launchWrapperValue(agents.launchWrapper);
+  const runnerModules = runnerModulesValue(agents.runnerModules);
   const configuredComponents: FabricComponentEntry[] = Array.isArray(input.components)
     ? input.components.flatMap((raw) => {
         const componentEntry = objectValue(raw);
@@ -1476,6 +1512,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         }))],
       } : {}),
       ...(launchWrapper ? { launchWrapper } : {}),
+      ...(runnerModules ? { runnerModules } : {}),
     },
     jev: normalizeJevConfig(input.jev),
     components: configuredComponents.map((entry) => structuredClone(entry)),
@@ -2055,6 +2092,7 @@ export const saveFabricConfig = (
   approvalActionOverridesValue(objectValue(merged.approvals).actions);
   foregroundConfigValue(merged.foreground);
   if (scope === "global") launchWrapperValue(objectValue(merged.agents).launchWrapper);
+  runnerModulesValue(objectValue(merged.agents).runnerModules);
   // Never stamp down: preserve version markers written by newer builds.
   merged.configVersion = Math.max(
     typeof merged.configVersion === "number" ? merged.configVersion : 0,

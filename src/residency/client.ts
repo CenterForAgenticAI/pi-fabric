@@ -13,6 +13,7 @@ import { toWaitTimeoutSnapshot } from "../agents/lifecycle.js";
 import { constrainChildToolSelection, readChildToolAllowlist } from "../core/child-tool-allowlist.js";
 import { resolveAgentCwd } from "../agents/manager.js";
 import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
+import { loadRunnerModules } from "../agents/runner-modules.js";
 import { assertWorktreeNotDockerMounted } from "../agents/worktree-mount-guard.js";
 import { assertWorktreePathSafe, isFabricWorktreePath } from "../agents/worktree-paths.js";
 import { isValidOvnfsCheckoutName, preserveOvnfsBranch, removeOvnfsWorktree } from "../agents/ovnfs-worktree.js";
@@ -324,6 +325,7 @@ export class ResidencyClient {
   }
 
   async createActor(request: FabricActorRequest): Promise<FabricActorInfo> {
+    await loadRunnerModules(this.options.config.agents.runnerModules);
     const runner = request.runner ?? this.options.config.agents.runner;
     const runnerModule = BUILT_IN_RUNNER_IDS.has(runner) ? undefined : requireAgentRunner(runner).residentModule;
     if (!BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
@@ -345,6 +347,7 @@ export class ResidencyClient {
   }
 
   async spawnAgent(request: AgentRunRequest, signal?: AbortSignal): Promise<AgentHandleInfo> {
+    await loadRunnerModules(this.options.config.agents.runnerModules);
     const resolvedRequest = request.cwd === undefined
       ? request
       : { ...request, cwd: resolveAgentCwd(this.options.config.cwd, request.cwd) };

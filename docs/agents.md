@@ -622,6 +622,7 @@ The wrapper receives these environment variables, so it can choose grants withou
 | `PI_FABRIC_LAUNCH_RUN_DIRECTORY` | The run directory, which holds the status, lifecycle, log and steer files the worker writes. |
 | `PI_FABRIC_LAUNCH_WRITE_POLICY` | JSON `{ readOnly, writableRoots, shell }`, the effective [write policy](#write-confinement). Present only for a confined run. |
 | `PI_FABRIC_LAUNCH_DEPTH` | Recursion depth of the child (the root is 0). |
+| `PI_FABRIC_LAUNCH_RUNNER` | Effective runner id (built-in or custom, such as `pi-durable`, `claude`, `veda`, or a registered custom runner). |
 
 The terminal transports set them through `/usr/bin/env`, with each value passed as one argument, so on Windows only the `process` transport supports a wrapper.
 

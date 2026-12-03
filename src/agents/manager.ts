@@ -39,6 +39,8 @@ import {
   type FabricRunnerAdapter,
   type FabricRunnerLaunchContext,
 } from "./runner-registry.js";
+import { loadRunnerModules } from "./runner-modules.js";
+import { validateAgentResult } from "./result.js";
 import {
   HOSTED_STATE_FILE,
   HostedRun,
@@ -317,6 +319,7 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   capabilityRequirements?: string[];
   capabilityDigest?: string;
   runnerSessionId?: string;
+  schema?: Record<string, unknown>;
   branch?: string;
   worktree?: string;
   worktreeResult?: AgentWorktreeResult;
@@ -918,6 +921,11 @@ export class AgentManager {
     return undefined;
   }
 
+  /** Preload any custom runner modules configured in `agents.runnerModules`. */
+  async ensureRunnerModules(): Promise<void> {
+    await loadRunnerModules(this.config.runnerModules);
+  }
+
   /** Resolve once at the caller boundary, before launch or resident/trajectory handoff. */
   resolveKernel(
     request: Pick<AgentRunRequest, "kernel" | "runner" | "extensions">,
@@ -1104,6 +1112,7 @@ export class AgentManager {
     if (this.#currentDepth >= this.config.maxDepth) {
       throw new Error(`Fabric agent depth limit reached (${this.config.maxDepth})`);
     }
+    await this.ensureRunnerModules();
     request = this.applyRecursiveDefault(request);
     assertAgentTask(request);
     const kernel = this.resolveKernel({
@@ -1147,6 +1156,9 @@ export class AgentManager {
       } else if (!capabilities.persistentSessions) {
         throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
       }
+    }
+    if (request.runnerSessionId !== undefined && !capabilities.persistentSessions) {
+      throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
     }
     if (request.recursive && !capabilities.recursiveFabric) {
       throw new Error(
@@ -1623,6 +1635,7 @@ export class AgentManager {
                 runDirectory,
                 ...(writePolicy ? { writePolicy } : {}),
                 depth: this.#currentDepth + 1,
+                runner,
               },
             }
           : {}),
@@ -1674,6 +1687,7 @@ export class AgentManager {
           : {}),
         ...(request.capabilityDigest ? { capabilityDigest: request.capabilityDigest } : {}),
         ...(request.runnerSessionId ? { runnerSessionId: request.runnerSessionId } : {}),
+        ...(request.schema ? { schema: request.schema } : {}),
         ...(request.traceOrigin ? { traceOrigin: request.traceOrigin } : {}),
         ...(branch ? { branch } : {}),
         ...(worktree ? { worktree } : {}),
@@ -1886,6 +1900,7 @@ export class AgentManager {
    * cannot vouch for settles failed with outcome "indeterminate".
    */
   async recoverHostedRuns(): Promise<string[]> {
+    await this.ensureRunnerModules().catch(() => undefined);
     let entries: string[];
     try {
       entries = fs.readdirSync(this.#runRoot);
@@ -3283,6 +3298,23 @@ export class AgentManager {
 
   #settle(managed: ManagedAgent, result: AgentRunResult): void {
     if (managed.settled) return;
+    if (
+      managed.schema &&
+      !managed.hosted &&
+      !BUILT_IN_RUNNER_IDS.has(managed.runner) &&
+      result.status === "completed"
+    ) {
+      const beforeStatus = result.status;
+      const hadValue = result.value !== undefined;
+      validateAgentResult(result, managed.schema);
+      if (result.status !== beforeStatus || (!hadValue && result.value !== undefined)) {
+        try {
+          writeRecord(managed.statusFile, result);
+        } catch {
+          managed.unpersistedResult = result;
+        }
+      }
+    }
     // Settled by this host: no later host may recover it. Removed before the
     // terminal record lands, so a recovery file never sits beside a host-written
     // terminal status.

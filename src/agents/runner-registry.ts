@@ -5,6 +5,7 @@ import type { FabricThinking } from "../thinking.js";
 import type { FabricAgentLineage, FabricWritePolicy } from "./child-env.js";
 import type { FabricTraceContextV1 } from "./trace-context.js";
 import type { AgentChildQuestionResponse, AgentUsage } from "./types.js";
+import { isValidRunnerModuleSpecifier } from "./runner-modules.js";
 
 export type BuiltInFabricAgentRunner = "pi" | "pi-durable" | "claude" | "veda";
 
@@ -361,11 +362,7 @@ const validateAdapter = (value: unknown): FabricRunnerAdapter => {
   }
   const caps = capabilities as unknown as FabricRunnerCapabilities;
   if (adapter.residentModule !== undefined) {
-    if (
-      typeof adapter.residentModule !== "string" ||
-      !/^(?:\/|[A-Za-z]:[\\/]|file:)/.test(adapter.residentModule) ||
-      adapter.residentModule.length > 4_096
-    ) {
+    if (!isValidRunnerModuleSpecifier(adapter.residentModule)) {
       throw new Error(`Fabric runner ${id}: residentModule must be an absolute path or file: URL`);
     }
   }

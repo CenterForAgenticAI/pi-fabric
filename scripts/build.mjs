@@ -66,6 +66,8 @@ const lazyEntryPoints = [
   "src/extension-copy.ts",
   // Herdr agent status; loaded at the first agent run inside Herdr.
   "src/agents/herdr-status.ts",
+  // Configured custom runner module preloader; loaded lazily when agents.runnerModules is non-empty.
+  "src/agents/runner-modules.ts",
   "src/durable/worker-host.ts",
   "src/type-error-guidance.ts",
   "src/native-discovery.ts",
