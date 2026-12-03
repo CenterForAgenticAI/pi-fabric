@@ -1000,6 +1000,7 @@ export async function createPiExtensionBridge(
     probeInstances.push(instance);
 
     const hasPerConvEvents = [
+      "session_start",
       "tool_call",
       "tool_result",
       "context",
@@ -1167,6 +1168,10 @@ export async function createPiExtensionBridge(
         options.modelRuntime ? options.modelRuntime.getAvailableSnapshot() : options.models.getModels?.() ?? [],
       find: (provider: string, id: string) =>
         options.modelRuntime ? options.modelRuntime.getModel(provider, id) : options.models.getModel?.(provider, id),
+      getProvider: (provider: string) => options.modelRuntime?.getProvider(provider),
+      getRegisteredProviderConfig: (provider: string) => options.modelRuntime?.getRegisteredProviderConfig(provider),
+      refresh: async (refreshOptions?: Parameters<ModelRuntime["refresh"]>[0]) =>
+        options.modelRuntime?.refresh(refreshOptions),
       getApiKey: async (m: Model<Api>) => {
         if (!options.modelRuntime) return undefined;
         const auth = await options.modelRuntime.getAuth(m);
