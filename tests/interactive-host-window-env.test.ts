@@ -4,10 +4,24 @@ import { getWindowEnv, runInWindowScope, WindowScope } from "../src/cli/host/win
 // This file never calls installWindowScopes(): getWindowEnv() must not depend on
 // the host's process.env replacement.
 
-const hostPane = process.env.TMUX_PANE;
+const herdrKeys = [
+  "HERDR_ENV",
+  "HERDR_PANE_ID",
+  "HERDR_TAB_ID",
+  "HERDR_WORKSPACE_ID",
+  "HERDR_SOCKET_PATH",
+  "HERDR_CLIENT_SOCKET_PATH",
+  "HC_TERMINAL_ID",
+  "HC_TERMINAL_SOCKET",
+] as const;
+const savedEnv = new Map<string, string | undefined>(
+  ["TMUX_PANE", ...herdrKeys].map((key) => [key, process.env[key]]),
+);
 afterEach(() => {
-  if (hostPane === undefined) delete process.env.TMUX_PANE;
-  else process.env.TMUX_PANE = hostPane;
+  for (const [key, prev] of savedEnv) {
+    if (prev === undefined) delete process.env[key];
+    else process.env[key] = prev;
+  }
 });
 
 const windowWith = (env: Record<string, string>, envNames: string[] = []): WindowScope =>
@@ -72,5 +86,27 @@ describe("getWindowEnv", () => {
       expect(copy.getWindowEnv()).toEqual({ WEZTERM_PANE: "7" });
     });
     expect(copy.getWindowEnv()).toBeUndefined();
+  });
+
+  it("exposes all 8 HERDR_* and HC_* variables per window via getWindowEnv and hides host values when unset", async () => {
+    const win1Env = Object.fromEntries(herdrKeys.map((key) => [key, `win1-${key}`]));
+    for (const key of herdrKeys) process.env[key] = `host-${key}`;
+
+    const first = windowWith(win1Env);
+    const second = windowWith({});
+    const [seen1, seen2] = await Promise.all([
+      runInWindowScope(first, async () => {
+        await Promise.resolve();
+        return getWindowEnv();
+      }),
+      runInWindowScope(second, async () => {
+        await Promise.resolve();
+        return getWindowEnv();
+      }),
+    ]);
+
+    expect(seen1).toEqual(win1Env);
+    expect(seen2).toEqual({});
+    expect(getWindowEnv()).toBeUndefined();
   });
 });
