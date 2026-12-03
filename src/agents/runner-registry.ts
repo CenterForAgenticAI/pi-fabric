@@ -89,6 +89,12 @@ export interface FabricRunnerLaunchContext {
   systemPrompt?: string;
   /** Pi session file seeding the run; present only for runners declaring `handoff`. */
   sessionFile?: string;
+  /** Whether the run allows extensions/customizations (defaults to true unless disabled). */
+  extensions?: boolean;
+  /** True when the caller asked a persistent-session runner to retain this one-shot session. */
+  persistSession?: boolean;
+  /** Runner-owned session id to resume (for persistent actors or explicit resume). */
+  runnerSessionId?: string;
   /** Effective confinement; present only for runners declaring `writePolicy`. */
   writePolicy?: FabricWritePolicy;
   actorId?: string;

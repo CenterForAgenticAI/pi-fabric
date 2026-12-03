@@ -804,6 +804,7 @@ class ResidentHost {
         if (command.request.residency !== "durable") {
           throw new Error("Resident host createActor only supports durable residency");
         }
+        if (command.runnerModule) await loadRunnerModule(command.runnerModule);
         // This handler already runs inside the authoritative durable host.
         // Keep the new actor locally owned; ceding it here created a needless
         // self-transfer window that blocked the next recruitment request.
@@ -860,6 +861,7 @@ class ResidentHost {
         modules.add(metadata.runnerModule);
       }
     }
+    for (const module of this.actors.runnerModules()) modules.add(module);
     for (const module of modules) await loadRunnerModule(module).catch(() => undefined);
     await this.agents.recoverHostedRuns().catch(() => []);
     // Opted-in pi-durable worker runs (agents.durableWorkerRecovery at launch).

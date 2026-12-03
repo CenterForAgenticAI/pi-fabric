@@ -1141,8 +1141,12 @@ export class AgentManager {
     if (request.childSkills && runner !== "pi" && runner !== "pi-durable") {
       throw new Error(`The skills option is supported only by the Pi runners, not ${runner}`);
     }
-    if (request.persistSession === true && runner !== "claude") {
-      throw new Error("persistSession is only supported by the Claude runner");
+    if (request.persistSession === true) {
+      if (BUILT_IN_RUNNER_IDS.has(runner)) {
+        if (runner !== "claude") throw new Error("persistSession is only supported by the Claude runner");
+      } else if (!capabilities.persistentSessions) {
+        throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
+      }
     }
     if (request.recursive && !capabilities.recursiveFabric) {
       throw new Error(
@@ -1425,6 +1429,9 @@ export class AgentManager {
         ...(request.schema ? { schema: request.schema } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         ...(sessionFile ? { sessionFile } : {}),
+        extensions,
+        ...(request.persistSession === true ? { persistSession: true } : {}),
+        ...(request.runnerSessionId ? { runnerSessionId: request.runnerSessionId } : {}),
         ...(writePolicy ? { writePolicy } : {}),
         ...(request.actorId ? { actorId: request.actorId } : {}),
         ...(request.actorName ? { actorName: request.actorName } : {}),

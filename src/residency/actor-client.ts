@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import type { FabricActorInfo, FabricActorRequest } from "../actors/types.js";
+import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
 import {
   abandonResidentRequest,
   RESIDENT_HOST_FORMAT,
@@ -50,12 +51,19 @@ export class ResidentActorClient {
   }
 
   async createActor(request: FabricActorRequest, signal?: AbortSignal): Promise<FabricActorInfo> {
+    const runner = request.runner;
+    const runnerModule =
+      runner && !BUILT_IN_RUNNER_IDS.has(runner) ? requireAgentRunner(runner).residentModule : undefined;
+    if (runner && !BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
+      throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
+    }
     const response = await this.#send({
       format: RESIDENT_HOST_FORMAT,
       operation: "createActor",
       requestId: randomUUID(),
       rootId: this.#rootId,
       request,
+      ...(runnerModule ? { runnerModule } : {}),
       createdAt: Date.now(),
     }, signal);
     if (!response.actor) throw new Error("Resident host returned no actor from createActor");

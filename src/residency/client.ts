@@ -324,6 +324,11 @@ export class ResidencyClient {
   }
 
   async createActor(request: FabricActorRequest): Promise<FabricActorInfo> {
+    const runner = request.runner ?? this.options.config.agents.runner;
+    const runnerModule = BUILT_IN_RUNNER_IDS.has(runner) ? undefined : requireAgentRunner(runner).residentModule;
+    if (!BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
+      throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
+    }
     await this.ensureHost();
     const response = await this.#command({
       format: RESIDENT_HOST_FORMAT,
@@ -331,6 +336,7 @@ export class ResidencyClient {
       requestId: randomUUID(),
       rootId: this.options.config.rootId,
       request,
+      ...(runnerModule ? { runnerModule } : {}),
       createdAt: Date.now(),
     });
     if (!response.actor) throw new Error("Fabric resident host returned no actor");
