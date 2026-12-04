@@ -1112,7 +1112,10 @@ export class AgentManager {
     if (this.#currentDepth >= this.config.maxDepth) {
       throw new Error(`Fabric agent depth limit reached (${this.config.maxDepth})`);
     }
-    await this.ensureRunnerModules();
+    if (this.config.runnerModules?.length) {
+      await this.ensureRunnerModules();
+      if (this.#closing) throw new Error("Fabric agent manager is closing");
+    }
     request = this.applyRecursiveDefault(request);
     assertAgentTask(request);
     const kernel = this.resolveKernel({
@@ -1900,7 +1903,9 @@ export class AgentManager {
    * cannot vouch for settles failed with outcome "indeterminate".
    */
   async recoverHostedRuns(): Promise<string[]> {
-    await this.ensureRunnerModules().catch(() => undefined);
+    if (this.config.runnerModules?.length) {
+      await this.ensureRunnerModules().catch(() => undefined);
+    }
     let entries: string[];
     try {
       entries = fs.readdirSync(this.#runRoot);

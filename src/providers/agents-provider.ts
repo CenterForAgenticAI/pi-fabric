@@ -724,7 +724,7 @@ export class AgentsProvider implements FabricProvider {
       case "observe":
         return observeExisting(this.observations?.(), "participant", args, context);
       case "run": {
-        await this.manager.ensureRunnerModules();
+        await this.manager.ensureRunnerModules?.();
         const runArgs = await this.#applyAgentFile(args, context);
         const handle = await this.manager.spawn(
           await this.#applyChildSkills(
@@ -757,7 +757,7 @@ export class AgentsProvider implements FabricProvider {
       case "handoff":
         return this.handoff(args, context);
       case "spawn": {
-        await this.manager.ensureRunnerModules();
+        await this.manager.ensureRunnerModules?.();
         const spawnArgs = await this.#applyAgentFile(args, context, args.residency);
         const request = await this.#applyChildSkills(
           spawnArgs,
@@ -956,7 +956,7 @@ export class AgentsProvider implements FabricProvider {
       case "unsubscribe":
         return this.lifecycle.unsubscribe(String(args.id));
       case "models": {
-        await this.manager.ensureRunnerModules();
+        await this.manager.ensureRunnerModules?.();
         const runner = checkedRunner(args.runner, this.manager.config.runner);
         const exactKey = checkedModelKey(args.model);
         const runnerAdapter = requireAgentRunner(runner);
@@ -1106,7 +1106,7 @@ export class AgentsProvider implements FabricProvider {
           : this.manager.cleanup(id, args.deleteBranch === true);
       }
       case "create": {
-        await this.manager.ensureRunnerModules();
+        await this.manager.ensureRunnerModules?.();
         const createArgs = this.#resolvePiModelArgs(args, context);
         if (createArgs.scope === "global") {
           return this.globalActors.create(actorRequest(createArgs, context, this.manager, false));
@@ -1299,7 +1299,7 @@ export class AgentsProvider implements FabricProvider {
         return this.actorManager.setInstructions(id, instructions);
       }
       case "import": {
-        await this.manager.ensureRunnerModules();
+        await this.manager.ensureRunnerModules?.();
         const key =
           typeof args.id === "string" && args.id.trim()
             ? args.id.trim()

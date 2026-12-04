@@ -405,7 +405,7 @@ export class ActorManager {
       throw new Error(`Invalid Fabric actor residency: ${String(request.residency)}`);
     }
     await validateActorValidWhile(request.validWhile);
-    await this.agents.ensureRunnerModules();
+    await this.agents.ensureRunnerModules?.();
     const runner = request.runner ?? this.agents.config.runner;
     const runnerAdapter = requireAgentRunner(runner);
     if (runnerAdapter.kind === "hosted") {
