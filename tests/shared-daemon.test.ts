@@ -350,4 +350,153 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(conversations.length).toBe(1);
     expect(conversations[0]!.name).toBe("helper");
   });
+
+  it("preserves actionable FabricDurableRefusal causes and persists cumulative turns and toolCalls across idle and restart", async () => {
+    const root = makeTempDir("pf-daemon-refusal-counters-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.writeFileSync(path.join(workDir, "note.txt"), "hello durable counters\n");
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "m1", reasoning: false, contextWindow: 100_000 }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+
+    let capturedRefusals = "";
+    faux.setResponses([
+      // Submission 1, Turn 1: 2 top-level tool calls (read + fabric_exec checking refusals)
+      () =>
+        fauxAssistantMessage(
+          [
+            fauxToolCall("read", { path: "note.txt" }),
+            fauxToolCall("fabric_exec", {
+              code: `
+                const errors = {};
+                try { await agents.spawn({ task: "   " }); } catch (e) { errors.emptyTask = e.message; }
+                try { await agents.steer({ id: "missing-conv-xyz", message: "ping" }); } catch (e) { errors.missingConv = e.message; }
+                try { await probe.boom({}); } catch (e) { errors.rawError = e.message; }
+                return errors;
+              `,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+      // Submission 1, Turn 2: final answer
+      (ctx) => {
+        const last = ctx.messages[ctx.messages.length - 1] as { content?: Array<{ text?: string }> };
+        capturedRefusals = last?.content?.map((c) => c.text ?? "").join("") ?? "";
+        return fauxAssistantMessage("submission 1 complete");
+      },
+      // Submission 2, Turn 3: 1 tool call (ls)
+      () => fauxAssistantMessage([fauxToolCall("ls", { path: "." })], { stopReason: "toolUse" }),
+      // Submission 2, Turn 4: final answer
+      () => fauxAssistantMessage("submission 2 complete"),
+    ]);
+
+    const startDaemon = async () =>
+      FabricDaemonServer.start({
+        agentDir,
+        runtimeDir,
+        stateDir,
+        buildHash: "test-refusal-counters",
+        maxShards: 1,
+        idleExitMs: 0,
+        inProcessShards: true,
+        models,
+        defaultModel: () => ({ provider: "offline", modelId: "m1" }),
+        providers: {
+          probe: {
+            description: "Test probe provider",
+            actions: {
+              boom: () => {
+                throw new Error("internal secret db_pass=hunter2");
+              },
+            },
+          },
+        },
+      });
+
+    let server = await startDaemon();
+    let activeServer: FabricDaemonServer | undefined = server;
+    cleanups.push(async () => {
+      if (activeServer) await activeServer.close();
+    });
+
+    const client1 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "test-refusal-counters",
+    });
+    expect(client1).toBeDefined();
+    cleanups.push(() => client1!.close());
+
+    const conv = await client1!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      name: "counters-session",
+      fullCodeMode: false,
+      tools: ["read", "ls", "fabric_exec"],
+    });
+
+    // Submission 1: 2 turns, 2 top-level tool calls (read + fabric_exec)
+    await client1!.submit({ conversationId: conv.id, content: "run turn 1" });
+    const settled1 = await client1!.wait(conv.id, 15_000);
+    expect(settled1.status).toBe("done");
+
+    // Verify actionable refusals survived while raw host error stayed masked.
+    expect(capturedRefusals).toContain("agents.spawn requires a non-empty task");
+    expect(capturedRefusals).toContain("Unknown daemon conversation: missing-conv-xyz");
+    expect(capturedRefusals).toContain("Fabric action probe.boom failed");
+    expect(capturedRefusals).not.toContain("hunter2");
+
+    // Verify durable turns & toolCalls survive after settling to idle (LiveDoc cleared).
+    const afterIdle1 = await client1!.getConversation(conv.id);
+    expect(afterIdle1.status).toBe("idle");
+    expect(afterIdle1.turns).toBe(2);
+    expect(afterIdle1.toolCalls).toBe(2);
+
+    const listed1 = await client1!.listConversations({});
+    const indexed1 = listed1.conversations.find((c) => c.id === conv.id);
+    expect(indexed1?.turns).toBe(2);
+    expect(indexed1?.toolCalls).toBe(2);
+
+    // Submission 2 (follow-up): +2 turns, +1 tool call -> cumulative turns=4, toolCalls=3
+    await client1!.submit({ conversationId: conv.id, content: "run follow-up" });
+    const settled2 = await client1!.wait(conv.id, 15_000);
+    expect(settled2.status).toBe("done");
+
+    const afterIdle2 = await client1!.getConversation(conv.id);
+    expect(afterIdle2.status).toBe("idle");
+    expect(afterIdle2.turns).toBe(4);
+    expect(afterIdle2.toolCalls).toBe(3);
+
+    // Restart daemon and verify cumulative turns & toolCalls persist from SQLite.
+    client1!.close();
+    await server.close();
+    activeServer = undefined;
+
+    server = await startDaemon();
+    activeServer = server;
+    const client2 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "test-refusal-counters",
+    });
+    expect(client2).toBeDefined();
+    cleanups.push(() => client2!.close());
+
+    const afterRestart = await client2!.getConversation(conv.id);
+    expect(afterRestart.status).toBe("idle");
+    expect(afterRestart.turns).toBe(4);
+    expect(afterRestart.toolCalls).toBe(3);
+  });
 });
