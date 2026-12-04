@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import { DEFAULT_AGENT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS } from "./agents/constants.js";
+export { MAX_AGENT_TIMEOUT_MS };
 import { DEFAULT_JEV_CONFIG, normalizeJevConfig, type FabricJevConfig } from "./jev/config.js";
 import { normalizeJevApprovalModel } from "./jev/model-key.js";
 export type { FabricJevConfig } from "./jev/config.js";
@@ -57,6 +59,7 @@ type FabricToolDisplayMode = "full" | "compact";
 export type FabricResultFormat = "auto" | "yaml" | "json" | "text";
 export type FabricPrewalkMode = "in-place" | "trajectory";
 export type FabricExecutorRuntime = "quickjs" | "node-process" | "bun-process";
+export type FabricExecutorTypeCheckMode = "full" | "fast";
 export type FabricConfigScope = "global" | "project";
 type FabricCompactionEngine = "pi" | "fabric";
 type FabricActorScope = "project" | "session";
@@ -77,6 +80,12 @@ interface FabricExecutorConfig {
   runtime: FabricExecutorRuntime;
   /** Add native tool aliases, or opt into Pi's script-level naming/result ergonomics. */
   codemodeProfile: "additive" | "native";
+  /** TypeScript pre-execution gate: "full" (default, incremental tsc) or "fast" (Node C++ stripTypeScriptTypes + lexical global guard with tsc fallback on error). */
+  typeCheck: FabricExecutorTypeCheckMode;
+  /** Bypass tsc + QuickJS for pure literal single-call or flat Promise.all forwarding programs while preserving the full registry/approval/audit pipeline. */
+  zeroVmBypass: boolean;
+  /** Use the zero-heap C11 posix_spawn forwarder for simple direct non-shell pi.bash commands on POSIX. */
+  nativeExecForwarder: boolean;
   timeoutMs: number;
   /** Policy maximum for any executor deadline, including per-invocation
    * requests and per-ref floors. Values above this are visibly normalized. */
@@ -298,8 +307,14 @@ export interface FabricAgentConfig {
   sessionExportDir: string;
   /** Admission policy for the model a child process actually reports. */
   modelAdmission: FabricModelAdmission;
-  /** Managed worktree directory, branch template, setup command, and backend ("git" | "ovnfs" | "auto"). */
-  worktree?: { root?: string; branch?: string; setup?: string; backend?: "auto" | "git" | "ovnfs" };
+  /** Managed worktree directory, branch template, setup command, backend ("git" | "ovnfs" | "auto"), and cleanup policy ("on-close" | "on-settle" | "manual"). */
+  worktree?: {
+    root?: string;
+    branch?: string;
+    setup?: string;
+    backend?: "auto" | "git" | "ovnfs";
+    cleanup?: "manual" | "on-close" | "on-settle";
+  };
   /** Child UI dialogs: "cancel" (absent) or "route" to the parent UI or a decision. */
   childQuestions?: "cancel" | "route";
   /** Routed child question deadline; absent means 10 minutes. */
@@ -505,6 +520,10 @@ export interface FabricSpeculationConfig {
    * annotations with destructiveHint=true always refuse.
    */
   mcpAllowlist: string[];
+  /** Allow strictly parsed read-only shell commands (`git status/diff/log/show/rev-parse/branch --list`, `wc`, `ls`, `pwd`, `uname`) to speculate with freshness checks when execute approval is allow. */
+  safeBash: boolean;
+  /** Pre-warm QuickJS/compiler/standby zygotes on `toolcall_start` and pre-compile on `toolcall_end`. */
+  prewarm: boolean;
 }
 
 
@@ -550,13 +569,6 @@ export interface FabricConfig {
 export const MAX_EXECUTOR_TIMEOUT_MS = 24 * 3_600_000;
 
 export const MIN_AGENT_TIMEOUT_MS = 1_000;
-export const MAX_AGENT_TIMEOUT_MS = 24 * 3_600_000;
-/** Default per-run wall-clock budget. It equals the policy ceiling on purpose:
- *  an orchestration program inherits agents.timeoutMs as its own whole-program
- *  deadline floor, so any lower default truncates long participants at a
- *  fraction of the maximum the policy already allows. Narrow one run by setting
- *  agents.timeoutMs explicitly; per-call values can only raise it. */
-const DEFAULT_AGENT_TIMEOUT_MS = MAX_AGENT_TIMEOUT_MS;
 export const QUICKJS_MAX_MEMORY_LIMIT_BYTES = 0xffff_ffff;
 export const MAX_EXECUTOR_MEMORY_LIMIT_BYTES = Math.max(
   8 * 1024 * 1024,
@@ -580,6 +592,9 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     jevFabric: { binary: "", home: "", timeoutMs: 3_600_000 },
     runtime: "quickjs",
     codemodeProfile: "additive",
+    typeCheck: "full",
+    zeroVmBypass: true,
+    nativeExecForwarder: true,
     timeoutMs: 120_000,
     maxTimeoutMs: 900_000,
     maxCpuSliceMs: 0,
@@ -762,6 +777,8 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     maxBufferBytes: 2 * 1024 * 1024,
     entryTtlMs: 180_000,
     mcpAllowlist: [],
+    safeBash: true,
+    prewarm: true,
   },
   thinking: { bounds: {} },
   foreground: { tools: [], maxTools: 4 },
@@ -1167,6 +1184,15 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
       },
       runtime: executorRuntime,
       codemodeProfile: executor.codemodeProfile === "native" ? "native" : "additive",
+      typeCheck: executor.typeCheck === "fast" ? "fast" : "full",
+      zeroVmBypass: booleanValue(
+        executor.zeroVmBypass,
+        DEFAULT_FABRIC_CONFIG.executor.zeroVmBypass,
+      ),
+      nativeExecForwarder: booleanValue(
+        executor.nativeExecForwarder,
+        DEFAULT_FABRIC_CONFIG.executor.nativeExecForwarder,
+      ),
       maxTimeoutMs: boundedInteger(
         executor.maxTimeoutMs,
         DEFAULT_FABRIC_CONFIG.executor.maxTimeoutMs,
@@ -1430,6 +1456,11 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
             objectValue(agents.worktree).backend === "git" ||
             objectValue(agents.worktree).backend === "ovnfs"
           ? { backend: objectValue(agents.worktree).backend as "auto" | "git" | "ovnfs" }
+          : {}),
+        ...(objectValue(agents.worktree).cleanup === "manual" ||
+            objectValue(agents.worktree).cleanup === "on-close" ||
+            objectValue(agents.worktree).cleanup === "on-settle"
+          ? { cleanup: objectValue(agents.worktree).cleanup as "manual" | "on-close" | "on-settle" }
           : {}),
       } } : {}),
       ...(agents.childQuestions === "route" ? { childQuestions: "route" as const } : {}),
@@ -1769,6 +1800,14 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
             .map((entry) => entry.trim().slice(0, 256)),
         ),
       ].slice(0, 256),
+      safeBash: booleanValue(
+        speculation.safeBash,
+        DEFAULT_FABRIC_CONFIG.speculation.safeBash,
+      ),
+      prewarm: booleanValue(
+        speculation.prewarm,
+        DEFAULT_FABRIC_CONFIG.speculation.prewarm,
+      ),
     },
     thinking: {
       // Bounds are a ceiling policy: malformed values fail closed.

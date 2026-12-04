@@ -1,3 +1,4 @@
+import os from "node:os";
 import { fabricToolLoadout } from "./core/tool-ownership.js";
 import { fabricExecutionGuidelines } from "./core/execution-guidelines.js";
 import { isRoutineInternalCall } from "./core/call-presentation.js";
@@ -25,7 +26,9 @@ import { Type } from "typebox";
 import {
   createFabricPartialExecutionDetails,
   createFabricPersistedExecutionDetails,
+  readFabricAuditSidecar,
   readFabricExecutionRenderDetails,
+  type FabricLegacyRenderAudit,
 } from "./audit/details.js";
 import { DEFAULT_FABRIC_CONFIG } from "./config.js";
 import type { FabricState } from "./fabric-state.js";
@@ -90,7 +93,7 @@ import {
 } from "./ui/row-balance.js";
 import { observeAnimationRows, type SpinnerTimerState, updateSpinner } from "./ui/spinner.js";
 import type { FabricToolDisplayController } from "./ui/tool-display.js";
-import { boundModelOutput, modelOutputBudget } from "./output-budget.js";
+import { boundModelOutput, modelOutputBudget, outputFormatBudget } from "./output-budget.js";
 import { formatFabricValue } from "./ui/structured.js";
 import { countNewlines } from "./util.js";
 
@@ -105,6 +108,7 @@ type FabricRendererState = {
   fabricCoreToolPreviews?: FabricCoreToolPreview[];
   fabricCallHeadlinePreviews?: FabricCallHeadlinePreview[];
   fabricAgentPreviews?: FabricAgentPreview[];
+  fabricAuditSidecar?: { path: string; audits: FabricLegacyRenderAudit[] | undefined };
   fabricResultRowBalance?: ResultRowBalance;
   fabricSpinner?: SpinnerTimerState;
 };
@@ -395,11 +399,27 @@ export const createFabricExecTool = (
     renderResult(result, { expanded, isPartial }, theme, context) {
       observePiTheme(theme);
       const details = readFabricExecutionRenderDetails(result.details);
+      const rendererState = context.state as FabricRendererState;
+      if (expanded && !isPartial && details.auditsPath) {
+        let sidecarAudits: FabricLegacyRenderAudit[] | undefined;
+        if (rendererState.fabricAuditSidecar?.path === details.auditsPath) {
+          sidecarAudits = rendererState.fabricAuditSidecar.audits;
+        } else {
+          sidecarAudits = readFabricAuditSidecar(details.auditsPath);
+          rendererState.fabricAuditSidecar = {
+            path: details.auditsPath,
+            audits: sidecarAudits,
+          };
+        }
+        if (sidecarAudits) {
+          details.audits = sidecarAudits.slice();
+          delete details.omittedCalls;
+        }
+      }
       let audits = restoreLegacyBashCommands(
         details.audits as FabricRenderAudit[],
         context.args,
       );
-      const rendererState = context.state as FabricRendererState;
       const recordedKernel = details.kernel ?? (isPartial ? undefined : "typescript");
       if (recordedKernel && rendererState.fabricKernel !== recordedKernel) {
         const renderedKernel = rendererState.fabricKernel ?? toolKernel(state);
@@ -979,11 +999,12 @@ export const createFabricExecTool = (
           result.success,
         );
         const outputWillTruncate = fullRawOutput.length > outputBudget;
+        const nonValueChars = fullRawOutput.length - fullFormattedValue.text.length;
         const formattedValue = outputWillTruncate
           ? formatFabricValue(
               result.value,
               selectedResultFormat,
-              outputBudget,
+              outputFormatBudget(outputBudget, nonValueChars),
             )
           : fullFormattedValue;
         const sections = [...result.logs];
@@ -1007,6 +1028,7 @@ export const createFabricExecTool = (
         const persistedRenderDetails = () =>
           createFabricPersistedExecutionDetails({
             ...result,
+            ...(detached ? {} : { auditSidecarRoot: os.tmpdir() }),
             ...(outputFormat ? { outputFormat, outputFormatStartLine } : {}),
             ...(outputFormat
               ? {

@@ -88,6 +88,21 @@ describe("getWindowEnv", () => {
     expect(copy.getWindowEnv()).toBeUndefined();
   });
 
+  it("does not allocate AsyncLocalStorage on globalThis when called outside a shared host", async () => {
+    const symbol = Symbol.for("pi-fabric.host-window-scope.v1");
+    const holder = globalThis as typeof globalThis & { [key: symbol]: unknown };
+    const previous = holder[symbol];
+    delete holder[symbol];
+    try {
+      const publicEntry = await import("../src/window.js");
+      expect(publicEntry.getWindowEnv()).toBeUndefined();
+      expect(getWindowEnv()).toBeUndefined();
+      expect(holder[symbol]).toBeUndefined();
+    } finally {
+      if (previous !== undefined) holder[symbol] = previous;
+    }
+  });
+
   it("exposes all 8 HERDR_* and HC_* variables per window via getWindowEnv and hides host values when unset", async () => {
     const win1Env = Object.fromEntries(herdrKeys.map((key) => [key, `win1-${key}`]));
     for (const key of herdrKeys) process.env[key] = `host-${key}`;

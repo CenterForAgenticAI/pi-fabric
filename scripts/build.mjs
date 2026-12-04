@@ -69,6 +69,8 @@ const lazyEntryPoints = [
   // Herdr agent status; loaded at the first agent run inside Herdr.
   "src/agents/herdr-status.ts",
   "src/durable/worker-host.ts",
+  // Durable interactive session factory; loaded after compat-pi installs worker SDK hooks.
+  "src/durable/session.ts",
   "src/type-error-guidance.ts",
   "src/native-discovery.ts",
   "src/native-tool-catalog.ts",
@@ -147,6 +149,7 @@ const lazyEntryPoints = [
   "src/runtime/cpython-runtime.ts",
   "src/runtime/monty-runtime.ts",
   "src/runtime/quickjs-runtime.ts",
+  "src/runtime/zero-vm-bypass.ts",
   "src/runtime/exec-journal.ts",
   "src/runtime/type-checker.ts",
   "src/speculation/scanner.ts",

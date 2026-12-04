@@ -87,6 +87,9 @@ import {
   FABRIC_PROVIDER_REGISTER_EVENT,
   FABRIC_PROVIDER_WITHDRAW_EVENT,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
+  FABRIC_CHILD_QUESTION_ROUTE_EVENT,
+  FABRIC_CHILD_QUESTION_STATUS_KEY,
+  readFabricChildQuestionRouteRequestV1,
   FABRIC_TOOL_PLACEMENT_EVENT,
   readFabricActionPolicyRegistrationV1,
   readFabricQuestionRendererRegistrationV1,
@@ -107,8 +110,8 @@ import { FabricToolDisplayController } from "./ui/tool-display.js";
 import { configureHighlighting } from "./ui/highlight.js";
 import { registerHandoffCompletionRenderer } from "./ui/handoff-completion.js";
 import { FabricTerminalTitle, installTerminalTitle } from "./ui/terminal-title.js";
+import { boundModelOutput, outputFormatBudget } from "./output-budget.js";
 import { formatFabricValue } from "./ui/structured.js";
-import { truncateMiddle } from "./util.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureLoadedFileIdentity } from "./build-identity.js";
@@ -385,12 +388,94 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       if (!registration) throw new Error("Invalid Pi Fabric question renderer registration");
       let unregister: () => void;
       try {
-        unregister = state.questionRenderers.register(registration.name, registration.render);
+        unregister = state.questionRenderers.register(
+          registration.name,
+          registration.render,
+          registration.externalSystems !== undefined
+            ? { externalSystems: registration.externalSystems }
+            : undefined,
+        );
       } catch (error) {
         registration.respond?.({ ok: false, error: error instanceof Error ? error.message : String(error) });
         return;
       }
       registration.respond?.({ ok: true, unregister });
+    },
+  );
+
+  // Child-side structured routing for asks backed by an outside store (for
+  // example pi-decision). Active only inside a Pi RPC worker whose parent
+  // enabled agents.childQuestions: "route".
+  const isRoutedChildWorker = (): boolean => {
+    if (process.env.PI_FABRIC_CHILD_QUESTIONS !== "route") return false;
+    const raw = process.env.PI_FABRIC_LINEAGE;
+    if (!raw) return false;
+    try {
+      const parsed = JSON.parse(raw) as { version?: unknown; worker?: unknown; runId?: unknown };
+      return (
+        parsed?.version === 1 &&
+        parsed?.worker === true &&
+        typeof parsed?.runId === "string" &&
+        parsed.runId.trim().length > 0
+      );
+    } catch {
+      return false;
+    }
+  };
+  const childQuestionRouteCleanups = new Set<() => void>();
+  const unsubscribeChildQuestionRoute = pi.events.on(
+    FABRIC_CHILD_QUESTION_ROUTE_EVENT,
+    (value: unknown) => {
+      const request = readFabricChildQuestionRouteRequestV1(value);
+      if (!request) throw new Error("Invalid Pi Fabric child question route request");
+      if (!isRoutedChildWorker() || request.context.mode !== "rpc") {
+        request.respond?.({ ok: false, error: "not a routed Fabric RPC worker session" });
+        return;
+      }
+      if (request.claim() === false) return;
+      if (request.signal?.aborted) {
+        request.respond?.({ ok: false, error: "child question route request already aborted" });
+        return;
+      }
+      const openPayload = {
+        v: 1,
+        action: "open",
+        requestId: request.requestId,
+        title: request.title,
+        externalRecord: request.externalRecord,
+        ...(request.hold !== undefined ? { hold: request.hold } : {}),
+        ...(request.timeout !== undefined ? { timeout: request.timeout } : {}),
+      };
+      try {
+        request.context.ui.setStatus(FABRIC_CHILD_QUESTION_STATUS_KEY, JSON.stringify(openPayload));
+      } catch (error) {
+        request.respond?.({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return;
+      }
+      if (request.signal) {
+        const signal = request.signal;
+        const cleanup = (): void => {
+          signal.removeEventListener("abort", sendWithdraw);
+          childQuestionRouteCleanups.delete(cleanup);
+        };
+        const sendWithdraw = (): void => {
+          cleanup();
+          try {
+            request.context.ui.setStatus(
+              FABRIC_CHILD_QUESTION_STATUS_KEY,
+              JSON.stringify({ v: 1, action: "withdraw", requestId: request.requestId }),
+            );
+          } catch {
+            // Best-effort when the child UI channel has already closed.
+          }
+        };
+        childQuestionRouteCleanups.add(cleanup);
+        signal.addEventListener("abort", sendWithdraw, { once: true });
+      }
+      request.respond?.({ ok: true });
     },
   );
 
@@ -1004,15 +1089,21 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
       outerToolResult,
       context,
     );
-    const formatted = formatFabricValue(
-      handoff,
-      pending.resultFormat,
-      state.config.executor.maxOutputChars,
-    );
-    const output = truncateMiddle(
+    const maxOutputChars = state.config.executor.maxOutputChars;
+    const fullFormatted = formatFabricValue(handoff, pending.resultFormat);
+    const fullRawOutput = fullFormatted.text || "(no output)";
+    const formatted = fullRawOutput.length > maxOutputChars
+      ? formatFabricValue(
+          handoff,
+          pending.resultFormat,
+          outputFormatBudget(maxOutputChars),
+        )
+      : fullFormatted;
+    const output = (await boundModelOutput(
       formatted.text || "(no output)",
-      state.config.executor.maxOutputChars,
-    );
+      maxOutputChars,
+      fullRawOutput,
+    )).text;
     // Directive lands after truncation so it survives maxOutputChars, and
     // gates on "still armed" so one-shot trajectory handoffs stay silent.
     const text = withTrajectoryRearmDirective(
@@ -1442,6 +1533,9 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     state.sessionApprovals.clear();
     state.actionPolicyHooks.clear();
     unsubscribeQuestionRendererRegistration();
+    unsubscribeChildQuestionRoute();
+    for (const cleanup of [...childQuestionRouteCleanups]) cleanup();
+    childQuestionRouteCleanups.clear();
     state.questionRenderers.clear();
     programRunContext = undefined;
     pendingHandoffs.clear();

@@ -55,6 +55,7 @@ import {
   effectiveAgentTimeoutMs,
   AgentManager,
 } from "../agents/manager.js";
+import { assertAgentWaitTimeoutMs, MAX_AGENT_WAIT_TIMEOUT_MS } from "../agents/constants.js";
 import { checkedHandoffCompaction } from "../agents/handoff.js";
 import { checkedSeed, completedBranchPrefix, snippetTask } from "../agents/fork-seed.js";
 import { readAgentLineage } from "../agents/child-env.js";
@@ -388,6 +389,16 @@ const nullModelSpelling = (args: Record<string, unknown>): boolean =>
  * here and after preparation deletes a null optional field, which would turn
  * the lookup into the full list, so the schema check cannot be relied on.
  */
+/** True when a null argument is timeoutMs or a spelling the normalizer repairs to timeoutMs. */
+const nullTimeoutSpelling = (
+  actionName: "wait" | "join",
+  args: Record<string, unknown>,
+): boolean =>
+  Object.entries(args).some(
+    ([key, value]) =>
+      value === null && "timeoutMs" in normalizeAgentsArgs(actionName, { [key]: 1 }),
+  );
+
 const refuseInvalidModelsModel = (
   args: Record<string, unknown>,
   prepared: Record<string, unknown>,
@@ -596,6 +607,15 @@ export class AgentsProvider implements FabricProvider {
   ): Record<string, unknown> {
     const prepared = normalizeAgentsArgs(actionName, args);
     if (actionName === "models") refuseInvalidModelsModel(args, prepared);
+    if (
+      (actionName === "wait" || actionName === "join") &&
+      prepared.timeoutMs === undefined &&
+      nullTimeoutSpelling(actionName, args)
+    ) {
+      throw new FabricTraceSafeError(
+        `Invalid agents.wait timeoutMs: expected an integer from 1 to ${MAX_AGENT_WAIT_TIMEOUT_MS}`,
+      );
+    }
     return prepared;
   }
 
@@ -790,11 +810,20 @@ export class AgentsProvider implements FabricProvider {
       case "join":
       case "wait": {
         const id = String(args.id);
+        const timeoutMs = assertAgentWaitTimeoutMs(args.timeoutMs);
+        const waitOptions = timeoutMs !== undefined || context.signal
+          ? {
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(context.signal ? { signal: context.signal } : {}),
+            }
+          : undefined;
         if (this.residency?.hasAgent(id)) {
           const status = this.residency.statusAgent(id);
           context.activity?.({ type: "entity", id, kind: "agent", name: status.name });
           context.update(`Waiting for durable agent ${status.name}`);
-          return this.residency.waitAgent(id, context.signal);
+          return timeoutMs !== undefined
+            ? this.residency.waitAgent(id, context.signal, timeoutMs)
+            : this.residency.waitAgent(id, context.signal);
         }
         let status: ReturnType<AgentManager["status"]>;
         try {
@@ -806,7 +835,9 @@ export class AgentsProvider implements FabricProvider {
           const durable = this.residency.statusAgent(id);
           context.activity?.({ type: "entity", id, kind: "agent", name: durable.name });
           context.update(`Waiting for durable agent ${durable.name}`);
-          return this.residency.waitProjectAgent(id, context.signal);
+          return timeoutMs !== undefined
+            ? this.residency.waitProjectAgent(id, context.signal, timeoutMs)
+            : this.residency.waitProjectAgent(id, context.signal);
         }
         context.activity?.({ type: "entity", id, kind: "agent", name: status.name });
         return waitWithProgress(
@@ -815,6 +846,7 @@ export class AgentsProvider implements FabricProvider {
           id,
           context,
           this.agentToolPreviewEnabled,
+          waitOptions,
         );
       }
       case "status": {
