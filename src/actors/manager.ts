@@ -17,6 +17,7 @@ import { MeshStore, type MeshEvent, type MeshIdentity } from "../mesh/store.js";
 import type { FabricMainAgentTarget } from "../main-agent.js";
 import type { FabricParticipantResidency } from "../topology/types.js";
 import { AgentManager } from "../agents/manager.js";
+import { BUILT_IN_RUNNER_IDS, isFabricRunnerId, requireAgentRunner } from "../agents/runner-registry.js";
 import type { AgentRunRecord, AgentRunRequest, AgentRunResult } from "../agents/types.js";
 import { readJsonlPage } from "../log-tail.js";
 import { ActorLogStore, ACTOR_MESSAGE_ENVELOPE_BYTES, ACTOR_MESSAGE_HISTORY_LIMIT as MESSAGE_HISTORY_LIMIT } from "./log-store.js";
@@ -94,6 +95,7 @@ interface ManagedActor {
   coalesce: boolean;
   residency: FabricParticipantResidency;
   runner: FabricAgentRunner;
+  runnerModule?: string;
   kernel?: FabricKernel;
   pythonRuntime?: FabricPythonRuntime;
   runnerSessionId?: string;
@@ -403,9 +405,18 @@ export class ActorManager {
       throw new Error(`Invalid Fabric actor residency: ${String(request.residency)}`);
     }
     await validateActorValidWhile(request.validWhile);
+    await this.agents.ensureRunnerModules?.();
     const runner = request.runner ?? this.agents.config.runner;
-    if (runner !== "pi" && runner !== "pi-durable" && runner !== "claude") {
-      throw new Error(`Invalid Fabric actor runner: ${String(request.runner)}`);
+    const runnerAdapter = requireAgentRunner(runner);
+    if (runnerAdapter.kind === "hosted") {
+      throw new Error(`${runnerAdapter.label} is a hosted runner; persistent actors need a worker runner`);
+    }
+    if (!runnerAdapter.capabilities.persistentSessions) {
+      throw new Error(
+        BUILT_IN_RUNNER_IDS.has(runner)
+          ? `Invalid Fabric actor runner: ${String(request.runner)}`
+          : `${runnerAdapter.label} runner does not declare the persistentSessions capability`,
+      );
     }
     const kernel = this.agents.resolveKernel({
       ...(request.kernel !== undefined ? { kernel: request.kernel } : {}),
@@ -437,6 +448,9 @@ export class ActorManager {
       coalesce: request.coalesce ?? true,
       residency,
       runner,
+      ...(!BUILT_IN_RUNNER_IDS.has(runner) && runnerAdapter.residentModule
+        ? { runnerModule: runnerAdapter.residentModule }
+        : {}),
       ...(kernel ? { kernel } : {}),
       ...(pythonRuntime ? { pythonRuntime } : {}),
       ...(model ? { model } : {}),
@@ -483,6 +497,15 @@ export class ActorManager {
     return [...this.#actors.values()]
       .filter((actor) => this.#canManageCached(actor.id))
       .map((actor) => this.#publicInfo(actor));
+  }
+
+  runnerModules(): string[] {
+    this.#syncActorsFromRegistry();
+    const modules = new Set<string>();
+    for (const actor of this.#actors.values()) {
+      if (actor.runnerModule) modules.add(actor.runnerModule);
+    }
+    return [...modules];
   }
 
   async cede(id: string): Promise<FabricActorInfo> {
@@ -1369,7 +1392,7 @@ export class ActorManager {
             throw new Error(`Fabric actor ownership moved during run: ${actor.id}`);
           }
           actor.lastRunId = result.id;
-          if (actor.runner === "claude" && result.runnerSessionId) {
+          if (actor.runner !== "pi" && actor.runner !== "pi-durable" && result.runnerSessionId) {
             actor.runnerSessionId = result.runnerSessionId;
             await this.#saveActors().catch(() => undefined);
           }
@@ -1565,7 +1588,9 @@ export class ActorManager {
         ? "The Fabric host manages your mailbox, subscriptions, delivery, and lifecycle. You do not have fabric_exec or direct agents/mesh APIs; reply with your analysis and the host delivers it. Do not attempt to call fabric_exec, agents, or mesh tools."
         : actor.runner === "pi" || actor.runner === "pi-durable"
           ? "You may use Fabric for tools and durable coordination. In fabric_exec, agents.main() discovers the user-facing Main target; agents.steer() and agents.followUp() message Main or other known agents, while mesh.self(), mesh.members(), mesh.publish(), mesh.read(), mesh.get(), and mesh.put() support durable coordination. Use addressed messages or shared versioned state when useful."
-          : "The Fabric host manages your mailbox, subscriptions, delivery, and lifecycle. This Claude runner has Claude Code tools but not fabric_exec or direct mesh APIs; coordinate through the messages the host delivers.";
+          : actor.runner === "claude"
+            ? "The Fabric host manages your mailbox, subscriptions, delivery, and lifecycle. This Claude runner has Claude Code tools but not fabric_exec or direct mesh APIs; coordinate through the messages the host delivers."
+            : `The Fabric host manages your mailbox, subscriptions, delivery, and lifecycle. This ${actor.runner} runner does not provide fabric_exec or direct mesh APIs; coordinate through the messages the host delivers.`;
     const capabilityInstruction = actor.requirements.length > 0
       ? `Your Fabric execution surface is closed to the committed capability refs: ${actor.requirements.map((requirement) => requirement.ref).join(", ")}. The host records and verifies a portable descriptor digest before each run.`
       : undefined;
@@ -1825,6 +1850,7 @@ export class ActorManager {
       coalesce: actor.coalesce,
       residency: actor.residency,
       runner: actor.runner,
+      ...(actor.runnerModule ? { runnerModule: actor.runnerModule } : {}),
       ...(actor.kernel ? { kernel: actor.kernel } : {}),
       ...(actor.pythonRuntime ? { pythonRuntime: actor.pythonRuntime } : {}),
       ...(actor.runnerSessionId ? { runnerSessionId: actor.runnerSessionId } : {}),
@@ -1966,6 +1992,13 @@ export class ActorManager {
       } catch {
         continue;
       }
+      const restoredRunner = isFabricRunnerId(record.runner) && record.runner !== "veda" ? record.runner : "pi";
+      const restoredRunnerModule =
+        typeof (record as { runnerModule?: unknown }).runnerModule === "string" &&
+        /^(?:\/|[A-Za-z]:[\\/]|file:)/.test((record as { runnerModule: string }).runnerModule) &&
+        (record as { runnerModule: string }).runnerModule.length <= 4_096
+          ? (record as { runnerModule: string }).runnerModule
+          : undefined;
       const actor: ManagedActor = {
         id: record.id,
         name: record.name,
@@ -1986,10 +2019,11 @@ export class ActorManager {
         triggerTurn,
         coalesce: record.coalesce !== false,
         residency: record.residency === "durable" ? "durable" : "session",
-        runner: record.runner === "claude" || record.runner === "pi-durable" ? record.runner : "pi",
+        runner: restoredRunner,
+        ...(restoredRunnerModule ? { runnerModule: restoredRunnerModule } : {}),
         // Legacy Pi sessions were TypeScript-only. Do not change their language
         // when the current host happens to select Python after a restart.
-        ...(record.runner !== "claude" && record.extensions !== false
+        ...((restoredRunner === "pi" || restoredRunner === "pi-durable") && record.extensions !== false
           ? {
               kernel: record.kernel === "python" ? "python" as const : "typescript" as const,
               pythonRuntime: record.pythonRuntime === "cpython" ? "cpython" as const : "monty" as const,
@@ -2051,7 +2085,7 @@ export class ActorManager {
         // ownership until the existing instance has the locked disk state.
         adoption.commit();
         const target = adoption.target;
-        for (const key of ["kernel", "pythonRuntime", "runnerSessionId", "model", "thinking", "tools", "transport", "timeoutMs", "extensions", "capabilityDigest", "validWhile", "principalScope", "lastRunId"] as const) delete target[key];
+        for (const key of ["runnerModule", "kernel", "pythonRuntime", "runnerSessionId", "model", "thinking", "tools", "transport", "timeoutMs", "extensions", "capabilityDigest", "validWhile", "principalScope", "lastRunId"] as const) delete target[key];
         Object.assign(target, actor);
         this.#ownership.set(target.id, this.#ownershipDecision(target.id));
         return true;
