@@ -84,6 +84,43 @@ describe.skipIf(!hasWorker)("AgentManager real worker e2e", () => {
     expect(process.env[key]).toBe(before);
   });
 
+  it("strips pane-attachment environment variables from the child Pi process while preserving non-pane vars", async () => {
+    const paneVars = [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "PI_HERDR_HANDOFF",
+      "PI_HERDR_HANDOFF_FILE",
+      "TMUX_PANE",
+    ] as const;
+    const keepKey = "FAKE_PI_SENTINEL_KEEP";
+    const allVars = [...paneVars, keepKey];
+    const saved = new Map<string, string | undefined>(
+      [...allVars, "FAKE_PI_BEHAVIOR", "FAKE_PI_SENTINEL_VARS"].map((name) => [name, process.env[name]]),
+    );
+    for (const name of paneVars) process.env[name] = `parent-${name}`;
+    process.env[keepKey] = "keep-sentinel";
+    process.env.FAKE_PI_BEHAVIOR = "shim-env-inheritance";
+    process.env.FAKE_PI_SENTINEL_VARS = allVars.join(",");
+    try {
+      const result = await run("report pane attachment env presence");
+      expect(result.status).toBe("completed");
+      expect(result.text).toBe(
+        [...paneVars.map((name) => `${name}=absent`), `${keepKey}=present`].join(" "),
+      );
+    } finally {
+      for (const [name, prev] of saved) {
+        if (prev === undefined) delete process.env[name];
+        else process.env[name] = prev;
+      }
+    }
+  });
+
   it("propagates the root Fabric session identity through the worker", async () => {
     process.env.FAKE_PI_BEHAVIOR = "fabric-session-env";
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-e2e-"));
