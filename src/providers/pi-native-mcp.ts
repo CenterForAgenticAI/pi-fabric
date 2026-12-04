@@ -3,6 +3,7 @@ import { runAbortable, throwIfAborted } from "../async-settlement.js";
 import type { CapturedToolCatalog } from "../capture/catalog.js";
 import { readChildToolAllowlist } from "../core/child-tool-allowlist.js";
 import { nativeMcpIdentity } from "../core/native-mcp-identity.js";
+import { normalizePromptGuidelines } from "../core/pi-tools.js";
 import type { FabricActionDescriptor, FabricInvocationContext, FabricProviderListRequest } from "../protocol.js";
 import { sanitizeMcpRefPart } from "../ref-names.js";
 import { mcpToolDescriptor, normalizeMcpResult } from "./mcp-provider.js";
@@ -194,7 +195,12 @@ export class PiNativeMcpTools {
   }
 
   describe(server: string, tool: string): FabricActionDescriptor {
-    return this.#descriptor(this.#resolve(server, tool));
+    const entry = this.#resolve(server, tool);
+    const promptGuidelines = normalizePromptGuidelines(entry.registered.definition.promptGuidelines);
+    return {
+      ...this.#descriptor(entry),
+      ...(promptGuidelines ? { promptGuidelines } : {}),
+    };
   }
 
   async invoke(server: string, tool: string, args: Record<string, unknown>, context: FabricInvocationContext): Promise<unknown> {
