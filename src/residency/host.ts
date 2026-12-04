@@ -812,21 +812,43 @@ class ResidentHost {
         // Keep the new actor locally owned; ceding it here created a needless
         // self-transfer window that blocked the next recruitment request.
         const actor = await this.actors.create(command.request, { asRegistryOwner: true });
+        let indeterminateError: string | undefined;
         if (command.runnerModule) {
-          atomicWrite(path.join(this.#actorsPath, actorModuleFilename(actor.id)), {
-            format: RESIDENT_HOST_FORMAT,
-            rootId: this.config.rootId,
-            actorId: actor.id,
-            runnerModule: command.runnerModule,
-          });
+          try {
+            atomicWrite(path.join(this.#actorsPath, actorModuleFilename(actor.id)), {
+              format: RESIDENT_HOST_FORMAT,
+              rootId: this.config.rootId,
+              actorId: actor.id,
+              runnerModule: command.runnerModule,
+            });
+          } catch (writeError) {
+            try {
+              await this.actors.remove(actor.id);
+            } catch (rollbackError) {
+              indeterminateError =
+                `Failed to record runner module for durable actor ${actor.id} (${errorMessage(writeError)}) ` +
+                `and rollback removal failed (${errorMessage(rollbackError)})`;
+            }
+            if (!indeterminateError) throw writeError;
+          }
         }
-        response = {
-          format: RESIDENT_HOST_FORMAT,
-          requestId,
-          ok: true,
-          actor: actor as FabricActorInfo,
-          completedAt: Date.now(),
-        };
+        response = indeterminateError
+          ? {
+              format: RESIDENT_HOST_FORMAT,
+              requestId,
+              ok: false,
+              actor: actor as FabricActorInfo,
+              outcome: "indeterminate",
+              error: indeterminateError,
+              completedAt: Date.now(),
+            }
+          : {
+              format: RESIDENT_HOST_FORMAT,
+              requestId,
+              ok: true,
+              actor: actor as FabricActorInfo,
+              completedAt: Date.now(),
+            };
       } else {
         if (!this.actors.owns(command.id)) {
           throw new Error(`Resident host does not own ${command.id}`);

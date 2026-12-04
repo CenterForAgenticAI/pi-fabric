@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_FABRIC_CONFIG,
   loadFabricConfig,
@@ -12,6 +12,7 @@ import {
 import { AgentManager } from "../src/agents/manager.js";
 import { getAgentRunner } from "../src/agents/runner-registry.js";
 import { resolveScriptRuntimeSync } from "../src/agents/transports/process-utils.js";
+import { ActorDirectory } from "../src/actors/directory.js";
 import { ActorManager } from "../src/actors/manager.js";
 import { GlobalActorRegistry } from "../src/actors/global-registry.js";
 import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
@@ -25,7 +26,8 @@ import {
 import { collectAgentToolPreviewNodes } from "../src/providers/agents-progress.js";
 import { ResidencyClient } from "../src/residency/client.js";
 import { ResidentActorClient } from "../src/residency/actor-client.js";
-import { residentRoot } from "../src/residency/protocol.js";
+import { runResidentHostFromConfigPath } from "../src/residency/host.js";
+import { RESIDENT_HOST_FORMAT, residentRoot, type ResidentCommandResponse, type ResidentHostConfig } from "../src/residency/protocol.js";
 import { ParticipantDirectory } from "../src/topology/participant-directory.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 import type { AgentRunRecord } from "../src/agents/types.js";
@@ -861,7 +863,8 @@ export { unregister };
       expect(localActor.runner).toBe(actorRunnerId);
 
       // 2b. ResidentHost + ResidentActorClient.createActor with omitted request.runner.
-      if (fs.existsSync(distLauncherPath)) {
+      // POSIX-only: matches tests/residency.test.ts (detached launcher is not verified on win32).
+      if (process.platform !== "win32" && fs.existsSync(distLauncherPath)) {
         const meshRoot = path.join(root, "mesh");
         const residencyRoot = residentRoot(meshRoot, identity.id);
         const participants = new ParticipantDirectory(mesh, {
@@ -1006,6 +1009,123 @@ export { unregister };
       });
       cleanups.push(() => daemon.close());
       expect(getAgentRunner(daemonRunnerId)).toBeDefined();
+    },
+  );
+
+  it.skipIf(!fs.existsSync(path.resolve("dist/runners.js")))(
+    "rolls back durable actor creation when recording runnerModule fails, and reports indeterminate if rollback also fails",
+    { timeout: 30_000 },
+    async () => {
+      const root = tempRoot("pi-fabric-actor-meta-rollback-");
+      const suffix = Math.random().toString(36).slice(2, 8);
+      const runnerId = `rollback-actor-${suffix}`;
+      cleanups.push(() => {
+        vi.restoreAllMocks();
+        const reg = (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
+          Symbol.for("pi-fabric.runnerRegistry.v1")
+        ];
+        reg?.delete(runnerId);
+      });
+
+      const runnerMod = writeResidentRunnerModule(root, runnerId);
+      const meshRoot = path.join(root, "mesh");
+      const actorRoot = path.join(root, "durable-actors");
+      const rootId = `session:rollback-${suffix}`;
+      const residencyRoot = residentRoot(meshRoot, rootId);
+      const config: ResidentHostConfig = {
+        format: RESIDENT_HOST_FORMAT,
+        rootId,
+        sessionId: `rollback-${suffix}`,
+        cwd: root,
+        projectRoot: root,
+        meshRoot,
+        actorRoot,
+        residencyRoot,
+        fullCodeMode: false,
+        agents: { ...DEFAULT_FABRIC_CONFIG.agents, runner: runnerId, runnerModules: [runnerMod], budgetUsd: 0, sessionExport: false },
+        mesh: { ...DEFAULT_FABRIC_CONFIG.mesh, enabled: true, actorPollMs: 20 },
+        retention: DEFAULT_FABRIC_CONFIG.retention,
+        workerPath: path.resolve("src/worker.ts"),
+        fabricExtensionPath: path.resolve("src/index.ts"),
+        piBinary: "pi",
+        claudeBinary: "claude",
+        vedaBinary: "veda",
+      };
+      fs.mkdirSync(residencyRoot, { recursive: true });
+      const configPath = path.join(residencyRoot, "config.json");
+      fs.writeFileSync(configPath, JSON.stringify(config));
+
+      const controller = new AbortController();
+      const running = runResidentHostFromConfigPath(configPath, controller.signal);
+      cleanups.push(async () => {
+        controller.abort();
+        await running;
+      });
+      await waitFor(() => fs.existsSync(path.join(residencyRoot, "owner.json")), 15_000);
+
+      // Block residencyRoot/actors with a regular file so recording the actor's
+      // runnerModule fails deterministically on every OS (including Windows).
+      const actorsMetaDir = path.join(residencyRoot, "actors");
+      fs.rmSync(actorsMetaDir, { recursive: true, force: true });
+      fs.writeFileSync(actorsMetaDir, "not-a-directory", "utf8");
+
+      const actorClient = new ResidentActorClient(meshRoot, rootId);
+      await expect(
+        actorClient.createActor({
+          name: "rolled-back-actor",
+          instructions: "Should not survive metadata write failure.",
+          residency: "durable",
+        }),
+      ).rejects.toThrow();
+
+      // Actor must have been rolled back from actors.json.
+      const actorsJsonPath = path.join(actorRoot, "actors.json");
+      const persistedAfterRollback = fs.existsSync(actorsJsonPath)
+        ? fs.readFileSync(actorsJsonPath, "utf8")
+        : "";
+      expect(persistedAfterRollback).not.toContain("rolled-back-actor");
+
+      // When rollback removal itself fails, ResidentHost must return ok:false
+      // with outcome:"indeterminate" and identify the surviving actor ID.
+      const removeSpy = vi
+        .spyOn(ActorDirectory.prototype, "remove")
+        .mockRejectedValueOnce(new Error("simulated rollback failure"));
+      const reqId = `indet-${suffix}`;
+      const requestsDir = path.join(residencyRoot, "requests");
+      const responsesDir = path.join(residencyRoot, "responses");
+      fs.mkdirSync(requestsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(requestsDir, `${reqId}.json`),
+        JSON.stringify({
+          format: RESIDENT_HOST_FORMAT,
+          operation: "createActor",
+          requestId: reqId,
+          rootId,
+          request: {
+            name: "indeterminate-actor",
+            instructions: "Rollback will fail.",
+            residency: "durable",
+            runner: runnerId,
+          },
+          runnerModule: runnerMod,
+          createdAt: Date.now(),
+        }),
+      );
+      const responsePath = path.join(responsesDir, `${reqId}.json`);
+      await waitFor(() => fs.existsSync(responsePath), 15_000);
+      const response = JSON.parse(fs.readFileSync(responsePath, "utf8")) as ResidentCommandResponse;
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(response.ok).toBe(false);
+      expect(response.outcome).toBe("indeterminate");
+      expect(typeof response.actor?.id).toBe("string");
+      expect(response.error).toContain(response.actor!.id);
+      expect(response.error).toContain("simulated rollback failure");
+
+      // Clean up the surviving actor once the spy is restored.
+      removeSpy.mockRestore();
+      fs.rmSync(actorsMetaDir, { force: true });
+      fs.mkdirSync(actorsMetaDir, { recursive: true });
+      await actorClient.removeActor(response.actor!.id);
     },
   );
 });
