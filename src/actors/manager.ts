@@ -95,7 +95,6 @@ interface ManagedActor {
   coalesce: boolean;
   residency: FabricParticipantResidency;
   runner: FabricAgentRunner;
-  runnerModule?: string;
   kernel?: FabricKernel;
   pythonRuntime?: FabricPythonRuntime;
   runnerSessionId?: string;
@@ -418,6 +417,9 @@ export class ActorManager {
           : `${runnerAdapter.label} runner does not declare the persistentSessions capability`,
       );
     }
+    if (residency === "durable" && !BUILT_IN_RUNNER_IDS.has(runner) && !runnerAdapter.residentModule) {
+      throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
+    }
     const kernel = this.agents.resolveKernel({
       ...(request.kernel !== undefined ? { kernel: request.kernel } : {}),
       runner,
@@ -448,9 +450,6 @@ export class ActorManager {
       coalesce: request.coalesce ?? true,
       residency,
       runner,
-      ...(!BUILT_IN_RUNNER_IDS.has(runner) && runnerAdapter.residentModule
-        ? { runnerModule: runnerAdapter.residentModule }
-        : {}),
       ...(kernel ? { kernel } : {}),
       ...(pythonRuntime ? { pythonRuntime } : {}),
       ...(model ? { model } : {}),
@@ -497,15 +496,6 @@ export class ActorManager {
     return [...this.#actors.values()]
       .filter((actor) => this.#canManageCached(actor.id))
       .map((actor) => this.#publicInfo(actor));
-  }
-
-  runnerModules(): string[] {
-    this.#syncActorsFromRegistry();
-    const modules = new Set<string>();
-    for (const actor of this.#actors.values()) {
-      if (actor.runnerModule) modules.add(actor.runnerModule);
-    }
-    return [...modules];
   }
 
   async cede(id: string): Promise<FabricActorInfo> {
@@ -1850,7 +1840,6 @@ export class ActorManager {
       coalesce: actor.coalesce,
       residency: actor.residency,
       runner: actor.runner,
-      ...(actor.runnerModule ? { runnerModule: actor.runnerModule } : {}),
       ...(actor.kernel ? { kernel: actor.kernel } : {}),
       ...(actor.pythonRuntime ? { pythonRuntime: actor.pythonRuntime } : {}),
       ...(actor.runnerSessionId ? { runnerSessionId: actor.runnerSessionId } : {}),
@@ -1993,12 +1982,6 @@ export class ActorManager {
         continue;
       }
       const restoredRunner = isFabricRunnerId(record.runner) && record.runner !== "veda" ? record.runner : "pi";
-      const restoredRunnerModule =
-        typeof (record as { runnerModule?: unknown }).runnerModule === "string" &&
-        /^(?:\/|[A-Za-z]:[\\/]|file:)/.test((record as { runnerModule: string }).runnerModule) &&
-        (record as { runnerModule: string }).runnerModule.length <= 4_096
-          ? (record as { runnerModule: string }).runnerModule
-          : undefined;
       const actor: ManagedActor = {
         id: record.id,
         name: record.name,
@@ -2020,7 +2003,6 @@ export class ActorManager {
         coalesce: record.coalesce !== false,
         residency: record.residency === "durable" ? "durable" : "session",
         runner: restoredRunner,
-        ...(restoredRunnerModule ? { runnerModule: restoredRunnerModule } : {}),
         // Legacy Pi sessions were TypeScript-only. Do not change their language
         // when the current host happens to select Python after a restart.
         ...((restoredRunner === "pi" || restoredRunner === "pi-durable") && record.extensions !== false
@@ -2085,7 +2067,7 @@ export class ActorManager {
         // ownership until the existing instance has the locked disk state.
         adoption.commit();
         const target = adoption.target;
-        for (const key of ["runnerModule", "kernel", "pythonRuntime", "runnerSessionId", "model", "thinking", "tools", "transport", "timeoutMs", "extensions", "capabilityDigest", "validWhile", "principalScope", "lastRunId"] as const) delete target[key];
+        for (const key of ["kernel", "pythonRuntime", "runnerSessionId", "model", "thinking", "tools", "transport", "timeoutMs", "extensions", "capabilityDigest", "validWhile", "principalScope", "lastRunId"] as const) delete target[key];
         Object.assign(target, actor);
         this.#ownership.set(target.id, this.#ownershipDecision(target.id));
         return true;

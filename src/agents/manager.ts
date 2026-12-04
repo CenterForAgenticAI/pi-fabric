@@ -3127,6 +3127,9 @@ export class AgentManager {
       this.#drainLifecycle(managed);
       const record = readRecord(managed.statusFile);
       if (record) {
+        if (terminalStatuses.has(record.status)) {
+          this.#validateCustomWorkerResult(managed, record);
+        }
         this.#observeProgress(managed, record);
         const previous = managed.latestRecord;
         managed.latestRecord = record;
@@ -3301,26 +3304,31 @@ export class AgentManager {
     return capture;
   }
 
-  #settle(managed: ManagedAgent, result: AgentRunResult): void {
-    if (managed.settled) return;
+  #validateCustomWorkerResult(managed: ManagedAgent, result: AgentRunRecord): void {
     if (
-      managed.schema &&
-      !managed.hosted &&
-      !BUILT_IN_RUNNER_IDS.has(managed.runner) &&
-      result.status === "completed"
+      !managed.schema ||
+      managed.hosted ||
+      BUILT_IN_RUNNER_IDS.has(managed.runner) ||
+      result.status !== "completed"
     ) {
-      const beforeStatus = result.status;
-      const hadValue = result.value !== undefined;
-      validateAgentResult(result, managed.schema);
-      if (result.status !== beforeStatus) delete result.value;
-      if (result.status !== beforeStatus || (!hadValue && result.value !== undefined)) {
-        try {
-          writeRecord(managed.statusFile, result);
-        } catch {
-          managed.unpersistedResult = result;
-        }
+      return;
+    }
+    const beforeStatus = result.status;
+    const hadValue = result.value !== undefined;
+    validateAgentResult(result, managed.schema);
+    if (result.status !== beforeStatus) delete result.value;
+    if (result.status !== beforeStatus || (!hadValue && result.value !== undefined)) {
+      try {
+        writeRecord(managed.statusFile, result);
+      } catch {
+        managed.unpersistedResult = result as AgentRunResult;
       }
     }
+  }
+
+  #settle(managed: ManagedAgent, result: AgentRunResult): void {
+    if (managed.settled) return;
+    this.#validateCustomWorkerResult(managed, result);
     // Settled by this host: no later host may recover it. Removed before the
     // terminal record lands, so a recovery file never sits beside a host-written
     // terminal status.

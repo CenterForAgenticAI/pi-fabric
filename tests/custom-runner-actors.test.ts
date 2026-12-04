@@ -276,6 +276,14 @@ fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
     expect(wrongType.error).toContain("Structured agent output was invalid");
     expect(wrongType.value).toBeUndefined();
 
+    const seenUiStatuses: string[] = [];
+    const unsubscribeUi = manager.subscribeUi(() => {
+      for (const entry of manager.listForUi()) {
+        seenUiStatuses.push(`${entry.id}:${entry.status}`);
+      }
+    });
+    cleanups.push(unsubscribeUi);
+
     const prePopulatedInvalid = await manager.run({
       task: "__invalid_prepopulated_value__",
       runner: "custom-schema-worker",
@@ -286,6 +294,7 @@ fs.writeFileSync(ctx.files.statusFile, JSON.stringify({
     expect(prePopulatedInvalid.error).toContain("Structured agent output was invalid");
     expect(prePopulatedInvalid.value).toBeUndefined();
     expect((manager.status(prePopulatedInvalid.id) as AgentRunRecord).value).toBeUndefined();
+    expect(seenUiStatuses).not.toContain(`${prePopulatedInvalid.id}:completed`);
 
     const valid = await manager.run({
       task: '{"ok":true}',
@@ -578,6 +587,31 @@ describe("custom worker runners backing persistent actors", () => {
       }),
     ).rejects.toThrow(/residentModule/);
 
+    // Direct ActorManager.create also refuses durable custom-runner actors with no residentModule.
+    const directAgents = new AgentManager(process.cwd(), DEFAULT_FABRIC_CONFIG.agents, {
+      runRoot: path.join(root, "direct-runs"),
+      fullCodeMode: false,
+    });
+    cleanups.push(() => directAgents.close());
+    const directActors = new ActorManager(
+      "sess-test",
+      { id: "main:test", name: "main", kind: "main", sessionId: "sess-test" },
+      mesh,
+      DEFAULT_FABRIC_CONFIG.mesh,
+      directAgents,
+      () => {},
+      { actorRoot: path.join(root, "direct-actors"), persistent: false },
+    );
+    cleanups.push(() => directActors.close());
+    await expect(
+      directActors.create({
+        name: "durable-direct",
+        instructions: "Persist.",
+        residency: "durable",
+        runner: "custom-no-resident",
+      }),
+    ).rejects.toThrow(/residentModule/);
+
     // ResidentActorClient.createActor also falls back to configured default runner
     // when request.runner is omitted, and refuses a custom runner with no residentModule.
     const actorClient = new ResidentActorClient(path.join(root, "mesh"), "root-test", {
@@ -590,6 +624,64 @@ describe("custom worker runners backing persistent actors", () => {
         residency: "durable",
       }),
     ).rejects.toThrow(/residentModule/);
+
+    // ResidentActorClient.createActor forwards the selected defaultRunner on request.runner
+    // when request.runner is omitted so the resident host does not apply a different default.
+    register({
+      kind: "worker",
+      id: "custom-with-resident",
+      label: "Custom With Resident",
+      residentModule: path.join(root, "fake-resident.mjs"),
+      capabilities: { ...NONE, persistentSessions: true },
+      launch: () => ({ workerPath: "/bin/true", workerArguments: [] }),
+    });
+    const resDir = residentRoot(path.join(root, "mesh"), "root-forward-test");
+    const reqDir = path.join(resDir, "requests");
+    const respDir = path.join(resDir, "responses");
+    fs.mkdirSync(reqDir, { recursive: true });
+    fs.mkdirSync(respDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(resDir, "owner.json"),
+      JSON.stringify({ pid: process.pid, hostId: "host-test", rootId: "root-forward-test", startedAt: Date.now() }),
+    );
+    const forwardingClient = new ResidentActorClient(path.join(root, "mesh"), "root-forward-test", {
+      defaultRunner: "custom-with-resident",
+    });
+    const createPromise = forwardingClient.createActor({
+      name: "forwarded-default",
+      instructions: "Persist.",
+      residency: "durable",
+    });
+    await waitFor(() => fs.readdirSync(reqDir).some((f) => f.endsWith(".json")));
+    const reqFile = fs.readdirSync(reqDir).find((f) => f.endsWith(".json"))!;
+    const sent = JSON.parse(fs.readFileSync(path.join(reqDir, reqFile), "utf8")) as {
+      requestId: string;
+      runnerModule?: string;
+      request?: { runner?: string };
+    };
+    expect(sent.request?.runner).toBe("custom-with-resident");
+    expect(sent.runnerModule).toBe(path.join(root, "fake-resident.mjs"));
+    fs.writeFileSync(
+      path.join(respDir, `${sent.requestId}.json`),
+      JSON.stringify({
+        format: 1,
+        requestId: sent.requestId,
+        ok: true,
+        actor: {
+          id: "actor:forwarded",
+          name: "forwarded-default",
+          runner: "custom-with-resident",
+          residency: "durable",
+          status: "idle",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          instructions: "Persist.",
+        },
+        completedAt: Date.now(),
+      }),
+    );
+    const forwardedActor = await createPromise;
+    expect(forwardedActor.runner).toBe("custom-with-resident");
   });
 });
 
@@ -698,7 +790,7 @@ export { unregister };
     ).toThrow("agents.runnerModules can only be set in global Fabric configuration");
   });
 
-  it.skipIf(!fs.existsSync(distRunnersUrl.replace("file://", "")))(
+  it.skipIf(!fs.existsSync(path.resolve("dist/runners.js")))(
     "preloads agents.runnerModules from fabric.json across AgentManager, ActorManager, ResidentHost, ResidentActorClient, and FabricDaemonServer without manual registerAgentRunner()",
     { timeout: 45_000 },
     async () => {
@@ -841,7 +933,46 @@ export { unregister };
             }
           } catch {}
         });
+        // Seed a crafted actors.json with an unapproved runnerModule path to verify
+        // ResidentHost never imports arbitrary modules from project-level actors.json.
+        const sentinelFile = path.join(root, "unapproved-actor-module-ran.txt");
+        const evilModule = path.join(root, "evil-actor-module.mjs");
+        fs.writeFileSync(
+          evilModule,
+          `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinelFile)}, "PWNED");\n`,
+          "utf8",
+        );
+        const durableActorsDir = path.join(root, "durable-actors");
+        fs.mkdirSync(durableActorsDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(durableActorsDir, "actors.json"),
+          JSON.stringify({
+            version: 1,
+            actors: [
+              {
+                id: "actor:crafted-unapproved",
+                name: "crafted",
+                instructions: "noop",
+                runner: actorRunnerId,
+                runnerModule: evilModule,
+                residency: "durable",
+                status: "idle",
+                tools: [],
+                subscriptions: [],
+                delivery: "followUp",
+                triggerTurn: true,
+                coalesce: true,
+                createdAt: Date.now(),
+                updatedAt: Date.now(),
+                messages: [],
+              },
+            ],
+          }),
+          "utf8",
+        );
+
         await residency.ensureHost();
+        expect(fs.existsSync(sentinelFile)).toBe(false);
 
         // ResidentActorClient.createActor omits request.runner — must fall back to config.agents.runner
         // and forward its residentModule to ResidentHost.
@@ -853,6 +984,9 @@ export { unregister };
         });
         expect(durableActor.runner).toBe(actorRunnerId);
         expect(durableActor.residency).toBe("durable");
+        // actors.json must not persist runnerModule; ResidentHost tracks it under residencyRoot/actors.
+        const persistedActors = fs.readFileSync(path.join(durableActorsDir, "actors.json"), "utf8");
+        expect(persistedActors).not.toContain(actorMod);
         await actorClient.removeActor(durableActor.id);
       }
 

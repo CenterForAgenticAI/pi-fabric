@@ -69,12 +69,16 @@ export class ResidentActorClient {
     if (runner && !BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
       throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
     }
+    const forwardedRequest =
+      request.runner === undefined && runner !== undefined
+        ? { ...request, runner }
+        : request;
     const response = await this.#send({
       format: RESIDENT_HOST_FORMAT,
       operation: "createActor",
       requestId: randomUUID(),
       rootId: this.#rootId,
-      request,
+      request: forwardedRequest,
       ...(runnerModule ? { runnerModule } : {}),
       createdAt: Date.now(),
     }, signal);
