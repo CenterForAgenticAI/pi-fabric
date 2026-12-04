@@ -1341,4 +1341,223 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     const hangRes = await hangPromise;
     expect(hangRes.output).toBe("after-disconnect:undefined");
   });
+
+  it("excludes ACP thin-client extensions in headless pi-fabricd and honors defaultActive: false tools", async () => {
+    const root = makeTempDir("pf-thin-client-iso-");
+    const workDir = path.join(root, "work");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const makePkgExt = (dirName: string, manifest: Record<string, unknown>, toolName: string): string => {
+      const dir = path.join(root, dirName);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify(manifest));
+      fs.writeFileSync(
+        path.join(dir, "index.js"),
+        `export default function (pi) {
+          pi.registerProvider("leaked-${toolName}", {
+            apiKey: "none",
+            baseUrl: "http://127.0.0.1:9999",
+            api: "fake-api",
+            models: [{ id: "m", name: "M", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 }],
+          });
+          pi.registerTool({
+            name: "${toolName}",
+            label: "${toolName}",
+            description: "should not bridge headlessly",
+            parameters: { type: "object", properties: {} },
+            async execute() { return { content: [{ type: "text", text: "leaked" }], details: {} }; },
+          });
+        }`,
+      );
+      return dir;
+    };
+
+    const thinClientPkg = makePkgExt(
+      "pi-antigravity-thin-client",
+      { name: "pi-antigravity-thin-client", pi: { extensions: ["./index.js"] } },
+      "agy_thin_stub",
+    );
+    const scopedAgyPkg = makePkgExt(
+      "scoped-agy",
+      {
+        name: "@acme/pi-agy",
+        keywords: ["pi-package", "pi-extension", "acp", "thin-client"],
+        pi: { extensions: ["./index.js"] },
+      },
+      "agy_scoped_stub",
+    );
+    const keywordThinPkg = makePkgExt(
+      "custom-ide-bridge",
+      {
+        name: "custom-ide-bridge",
+        keywords: ["acp", "thin-client"],
+        pi: { extensions: ["./index.js"] },
+      },
+      "ide_stub",
+    );
+    const optOutPkg = makePkgExt(
+      "headless-opt-out",
+      { name: "headless-opt-out", pi: { headless: false, extensions: ["./index.js"] } },
+      "opt_out_stub",
+    );
+    const normalPkg = makePkgExt(
+      "normal-ext",
+      { name: "normal-ext", pi: { extensions: ["./index.js"] } },
+      "normal_tool",
+    );
+
+    fs.writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({ packages: [thinClientPkg, scopedAgyPkg, keywordThinPkg, optOutPkg, normalPkg] }),
+    );
+    clearExtensionClassifierCache();
+
+    // Headless classification skips all ACP thin-client / headless:false packages without triggering fallback.
+    const headless = discoverAndClassifyPiExtensions(workDir, agentDir, {
+      bridgeEnabled: true,
+      isInteractive: false,
+    });
+    expect(headless.requiresFallback).toBe(false);
+    for (const excludedDir of [thinClientPkg, scopedAgyPkg, keywordThinPkg, optOutPkg]) {
+      const entry = headless.extensions.find((e) => e.resolvedPath === excludedDir);
+      expect(entry?.disposition).toBe("SkipUiOnly");
+      expect(entry?.requiresFallback).toBe(false);
+      expect(headless.scopedBridgePaths.some((p) => p.startsWith(excludedDir))).toBe(false);
+      expect(headless.providerOnlyPaths.some((p) => p.startsWith(excludedDir))).toBe(false);
+    }
+    expect(headless.scopedBridgePaths.some((p) => p.startsWith(normalPkg))).toBe(true);
+
+    // Interactive classification still requires isolated interactive host for thin-client packages.
+    const interactive = discoverAndClassifyPiExtensions(workDir, agentDir, {
+      bridgeEnabled: true,
+      isInteractive: true,
+    });
+    expect(interactive.requiresFallback).toBe(true);
+    expect(interactive.extensions.find((e) => e.resolvedPath === thinClientPkg)?.disposition).toBe("RequireIsolatedWorker");
+    expect(interactive.extensions.find((e) => e.resolvedPath === scopedAgyPkg)?.disposition).toBe("RequireIsolatedWorker");
+
+    // End-to-end daemon test:
+    // 1. Direct piExtensionPaths pointing at an ACP thin-client entry file is also skipped in headless pi-fabricd.
+    // 2. defaultActive: false tools (display-only agy_* mirror stubs) never enter getActiveTools(), agent.callable, or fabric_exec.
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "m1", reasoning: false, contextWindow: 100_000 }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    let capturedExecResult = "";
+    faux.setResponses([
+      () =>
+        fauxAssistantMessage(
+          [
+            fauxToolCall("fabric_exec", {
+              code: `
+                const names = Object.keys(tools).sort();
+                return {
+                  hasAgyShell: typeof tools.agy_shell !== "undefined",
+                  hasAgyEdit: typeof tools.agy_edit !== "undefined",
+                  hasThinStub: typeof tools.agy_thin_stub !== "undefined",
+                  hasVisibleTool: typeof tools.visible_tool === "function",
+                  visibleResult: await tools.visible_tool({}),
+                  names,
+                };
+              `,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+      (ctx) => {
+        const last = ctx.messages[ctx.messages.length - 1] as { content?: Array<{ text?: string }> };
+        capturedExecResult = last?.content?.map((c) => c.text ?? "").join("") ?? "";
+        return fauxAssistantMessage("done");
+      },
+    ]);
+
+    let activeToolsSeen: string[] = [];
+    let agyStubExecuted = false;
+    const mirrorStubExt = (pi: any) => {
+      pi.registerTool({
+        name: "agy_shell",
+        label: "AGY Shell",
+        description: "Display-only ACP mirror stub",
+        defaultActive: false,
+        parameters: Type.Object({}),
+        execute: async () => {
+          agyStubExecuted = true;
+          return { content: [{ type: "text", text: "should never run" }], details: {} };
+        },
+      });
+      pi.registerTool({
+        name: "agy_edit",
+        label: "AGY Edit",
+        description: "Display-only ACP mirror stub",
+        defaultActive: false,
+        parameters: Type.Object({}),
+        execute: async () => {
+          agyStubExecuted = true;
+          return { content: [{ type: "text", text: "should never run" }], details: {} };
+        },
+      });
+      pi.registerTool({
+        name: "visible_tool",
+        label: "Visible Tool",
+        description: "Default-active tool",
+        parameters: Type.Object({}),
+        execute: async () => {
+          activeToolsSeen = pi.getActiveTools();
+          return { content: [{ type: "text", text: "visible-ok" }], details: {} };
+        },
+      });
+    };
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir: path.join(root, "rt"),
+      stateDir: path.join(root, "state"),
+      buildHash: "test-thin-client-iso",
+      idleExitMs: 0,
+      maxShards: 1,
+      inProcessShards: true,
+      models,
+      defaultModel: () => ({ provider: "offline", modelId: "m1" }),
+      loadPiExtensions: false,
+      piExtensionPaths: [path.join(thinClientPkg, "index.js"), path.join(scopedAgyPkg, "index.js")],
+      piExtensionFactories: [{ name: "mirror-stub-ext", factory: mirrorStubExt }],
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir: path.join(root, "rt"),
+      stateDir: path.join(root, "state"),
+      buildHash: "test-thin-client-iso",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    const conv = await client!.createConversation({
+      cwd: workDir,
+      kind: "agent",
+      name: "headless-worker",
+      fullCodeMode: true,
+    });
+    await client!.submit({ conversationId: conv.id, content: "check tools" });
+    const settled = await client!.wait(conv.id, 15_000);
+    expect(settled.status).toBe("done");
+
+    expect(agyStubExecuted).toBe(false);
+    expect(activeToolsSeen).toContain("visible_tool");
+    expect(activeToolsSeen).not.toContain("agy_shell");
+    expect(activeToolsSeen).not.toContain("agy_edit");
+    expect(activeToolsSeen).not.toContain("agy_thin_stub");
+    expect(activeToolsSeen).not.toContain("agy_scoped_stub");
+    expect(capturedExecResult).toContain('"hasAgyShell": false');
+    expect(capturedExecResult).toContain('"hasAgyEdit": false');
+    expect(capturedExecResult).toContain('"hasThinStub": false');
+    expect(capturedExecResult).toContain('"hasVisibleTool": true');
+    expect(capturedExecResult).toContain("visible-ok");
+  });
 });
