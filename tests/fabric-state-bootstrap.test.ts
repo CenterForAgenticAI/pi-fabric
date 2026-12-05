@@ -450,35 +450,19 @@ describe("FabricState lazy bootstrap", () => {
 });
 
 describe("FabricState built-in model guidance", () => {
-  // The Jev block must be part of the first system prompt. Registering it only
-  // when the runtime activates rewrites the prompt suffix mid-session and drops
-  // the provider prefix cache for the whole conversation.
-  it("resolves the Jev guidance before the runtime activates", async () => {
-    const cwd = project();
-    const harness = runtimeHarness();
-    const state = createState(harness.loader);
-    try {
-      await state.bootstrap(contextAt(cwd));
-      expect(harness.instances).toEqual([]);
-      const resolved = resolveFabricModelGuidance(state.modelGuidance(), {
-        model: "probe/probe", target: "main",
-      });
-      expect(resolved.appendText).toContain("Jev supplies typed Choice");
-      expect(resolved.sources.map((source) => source.label)).toEqual(["jev-programs"]);
-    } finally { await state.shutdown(); fs.rmSync(cwd, { recursive: true, force: true }); }
-  });
-
-  it("omits the Jev guidance when disabled or under Schema enforce", async () => {
-    for (const config of [{ jev: { enabled: false } }, { schema: { mode: "enforce" } }]) {
+  it("omits static Jev lecture guidance from Turn-1 model guidance across configurations", async () => {
+    for (const config of [{}, { jev: { enabled: false } }, { schema: { mode: "enforce" } }]) {
       const cwd = project(config);
       const harness = runtimeHarness();
       const state = createState(harness.loader);
       try {
         await state.bootstrap(contextAt(cwd));
+        expect(harness.instances).toEqual([]);
         const resolved = resolveFabricModelGuidance(state.modelGuidance(), {
           model: "probe/probe", target: "main",
         });
         expect(resolved.appendText ?? "").not.toContain("Jev supplies");
+        expect(resolved.sources).toEqual([]);
       } finally { await state.shutdown(); fs.rmSync(cwd, { recursive: true, force: true }); }
     }
   });
