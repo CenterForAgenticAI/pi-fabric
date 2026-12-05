@@ -1,7 +1,16 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import {
+  createSyntheticSourceInfo,
+  defineTool,
+  ExtensionRunner,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type RegisteredTool,
+  type ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PI_AGY_HOST_BRIDGE_QUERY_EVENT } from "../src/protocol.js";
 
@@ -80,7 +89,7 @@ const boot = async () => {
     pi.events.emit(CHANNEL, { register: (adapter: Adapter) => adapters.push(adapter) });
     return adapters;
   };
-  return { pi, emit, shutdown, discover, tools, listeners };
+  return { pi, context, emit, shutdown, discover, tools, listeners };
 };
 
 describe("pi-agy host bridge", () => {
@@ -95,24 +104,238 @@ describe("pi-agy host bridge", () => {
     expect(adapters).toHaveLength(1);
     const execute = vi.spyOn(host.tools.get("fabric_exec")!, "execute");
     const result = await adapters[0]!.executeFabricExec!({
-      code: "return 'agy-bridge-' + (6 * 7);",
-      timeoutMs: 30_000,
-      description: "bridge probe",
+      code: "return 'agy-bridge-' + (6 * 7) + '-' + π.tag;",
+      timeoutMs: 30_000.9,
+      description: `bridge\n\u001b[31mprobe\u0007${"x".repeat(520)}`,
+      payloads: { tag: "p1" },
       // Unnamed fields never reach fabric_exec.
-      background: true,
-      payloads: { injected: "x" },
+      cwd: "/etc",
+      env: { LEAK: "1" },
     });
     expect(result.isError).toBeUndefined();
-    expect(result.text).toContain("agy-bridge-42");
+    expect(result.text).toContain("agy-bridge-42-p1");
     expect(execute).toHaveBeenCalledOnce();
     const [callId, params] = execute.mock.calls[0]!;
     expect(callId).toMatch(/^agy-mcp-/);
     expect(params).toEqual({
-      code: "return 'agy-bridge-' + (6 * 7);",
+      code: "return 'agy-bridge-' + (6 * 7) + '-' + π.tag;",
       timeoutMs: 30_000,
-      display: { description: "bridge probe" },
+      payloads: { tag: "p1" },
+      display: { description: `${`bridge [31mprobe ${"x".repeat(520)}`.slice(0, 500)}… [truncated]` },
     });
   }, 60_000); // Cold compiler/worker watchdog, not a latency assertion.
+
+  it("supports background: true and 3600s timeoutMs and rejects malformed background/payloads", async () => {
+    const host = await boot();
+    await host.emit("session_start");
+    const [adapter] = host.discover();
+    const execute = vi.spyOn(host.tools.get("fabric_exec")!, "execute");
+
+    for (const bad of [
+      { code: "return 1;", background: "yes" },
+      { code: "return 1;", payloads: ["not-object"] },
+      { code: "return 1;", payloads: new Map([["k", "v"]]) },
+      { code: "return 1;", payloads: new Date() },
+      { code: "return 1;", payloads: { n: 42 } },
+      { code: "return 1;", payloads: JSON.parse('{"__proto__":"evil"}') },
+      { code: "return 1;", payloads: { constructor: "evil" } },
+      { code: "return 1;", payloads: { prototype: "evil" } },
+      { code: "return 1;", payloads: { get bad(): never { throw new Error("getter"); } } },
+    ]) {
+      const res = await adapter!.executeFabricExec!(bad);
+      expect(res.isError).toBe(true);
+    }
+    const arrayWithCode = Object.assign([], { code: "return 1;" });
+    expect((await adapter!.executeFabricExec!(arrayWithCode)).isError).toBe(true);
+    expect(execute).not.toHaveBeenCalled();
+
+    const fg = await adapter!.executeFabricExec!({
+      code: "return 'fg-ok';",
+      background: false,
+      payloads: {},
+    });
+    expect(fg.isError).toBeUndefined();
+    expect(fg.text).toContain("fg-ok");
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]![1]).toEqual({ code: "return 'fg-ok';", payloads: {} });
+
+    const bgExecute = vi.spyOn(host.tools.get("fabric_exec")!, "execute");
+    const bg = await adapter!.executeFabricExec!({
+      code: "return 'bg-ok-' + π.item;",
+      timeoutMs: 3_600_000,
+      background: true,
+      payloads: { item: "609" },
+      description: "background ship run",
+    });
+    expect(bg.isError).toBeUndefined();
+    expect(bg.text).toContain("started in the background as task");
+    expect(bgExecute).toHaveBeenCalledOnce();
+    expect(bgExecute.mock.calls[0]![1]).toEqual({
+      code: "return 'bg-ok-' + π.item;",
+      timeoutMs: 3_600_000,
+      background: true,
+      payloads: { item: "609" },
+      display: { description: "background ship run" },
+    });
+  }, 60_000);
+
+  it("emits fabric_exec tool_call and tool_result on the captured runner so caller-deadline observers see agy-mcp-* calls and hooks can block", async () => {
+    const host = await boot();
+    await host.emit("session_start");
+    const [adapter] = host.discover();
+
+    const fabricTool = host.tools.get("fabric_exec")!;
+    const probeTool = defineTool({
+      name: "ship_probe",
+      label: "ship_probe",
+      description: "Nested probe tool",
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text" as const, text: "probe-ok" }], details: {} }),
+    });
+    const toolCalls: Array<Record<string, unknown>> = [];
+    const toolResults: Array<Record<string, unknown>> = [];
+    let nextCallMode: "allow" | "block" | "throw" | "abort" = "allow";
+    let nextResultPatch: Record<string, unknown> | undefined;
+    let activeAbortController: AbortController | undefined;
+    let bgNestedDone: (() => void) | undefined;
+    const bgNestedSeen = new Promise<void>((resolve) => { bgNestedDone = resolve; });
+    const runner = Object.create(ExtensionRunner.prototype) as ExtensionRunner;
+    const entries: RegisteredTool[] = [
+      { definition: fabricTool, sourceInfo: createSyntheticSourceInfo("/extensions/pi-fabric/index.ts", { source: "test" }) },
+      { definition: probeTool, sourceInfo: createSyntheticSourceInfo("/extensions/pi-stack/index.ts", { source: "test" }) },
+    ];
+    (runner as unknown as { extensions: Array<{ tools: Map<string, RegisteredTool> }> }).extensions = [
+      { tools: new Map(entries.map((entry) => [entry.definition.name, entry])) },
+    ];
+    (runner as unknown as Record<string, unknown>).createContext = () => ({ ...host.context });
+    (runner as unknown as Record<string, unknown>).getActiveTools = () => ["fabric_exec", "ship_probe"];
+    (runner as unknown as Record<string, unknown>).emit = vi.fn(async () => {});
+    (runner as unknown as Record<string, unknown>).emitToolCall = vi.fn(async (event: Record<string, unknown>) => {
+      toolCalls.push(event);
+      if (event.toolName === "ship_probe" && toolCalls.filter((e) => e.toolName === "ship_probe").length === 2) {
+        bgNestedDone?.();
+      }
+      if (event.toolName === "fabric_exec") {
+        if (nextCallMode === "block") return { block: true, reason: "denied\nby\u001b[31mpolicy\u0007" };
+        if (nextCallMode === "throw") throw new Error("hook exploded");
+        if (nextCallMode === "abort") activeAbortController?.abort();
+      }
+      return undefined;
+    });
+    (runner as unknown as Record<string, unknown>).emitToolResult = vi.fn(async (event: Record<string, unknown>) => {
+      toolResults.push(event);
+      if (event.toolName === "fabric_exec" && nextResultPatch !== undefined) {
+        const patch = nextResultPatch;
+        nextResultPatch = undefined;
+        return patch;
+      }
+      return undefined;
+    });
+
+    // Attach the live runner through the installed capture interceptor.
+    runner.getAllRegisteredTools();
+
+    // 1. Pre-aborted signal short-circuits before emitToolCall and fabricTool.execute.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const executeBefore = vi.spyOn(host.tools.get("fabric_exec")!, "execute");
+    const preAbortRes = await adapter!.executeFabricExec!({ code: "return 1;" }, preAborted.signal);
+    expect(preAbortRes).toEqual({ text: "fabric_exec aborted.", isError: true });
+    expect(toolCalls).toHaveLength(0);
+    expect(executeBefore).not.toHaveBeenCalled();
+
+    // 2. Normal foreground call replays tool_call + tool_result with integer timeoutMs and parentToolCallId.
+    const res = await adapter!.executeFabricExec!({
+      code: "return await extensions.ship_probe({});",
+      timeoutMs: 3_600_000,
+    });
+    expect(res.isError).toBeUndefined();
+    expect(res.text).toContain("probe-ok");
+
+    const outerCall = toolCalls.find((e) => e.toolName === "fabric_exec");
+    const nestedCall = toolCalls.find((e) => e.toolName === "ship_probe");
+    expect(outerCall).toBeDefined();
+    expect(nestedCall).toBeDefined();
+    expect(String(outerCall!.toolCallId)).toMatch(/^agy-mcp-/);
+    expect(Number.isInteger((outerCall!.input as Record<string, unknown>).timeoutMs)).toBe(true);
+    expect((outerCall!.input as Record<string, unknown>).timeoutMs).toBe(3_600_000);
+    expect(nestedCall!.parentToolCallId).toBe(outerCall!.toolCallId);
+
+    const outerResult = toolResults.find((e) => e.toolName === "fabric_exec");
+    expect(outerResult?.toolCallId).toBe(outerCall!.toolCallId);
+    expect(outerResult?.isError).toBe(false);
+
+    // 3. Background call with live runner emits tool_call (background: true, 3600s) + tool_result
+    //    and nested extensions.ship_probe still carries parentToolCallId === outerCall.toolCallId.
+    const bgRes = await adapter!.executeFabricExec!({
+      code: "return await extensions.ship_probe({});",
+      timeoutMs: 3_600_000,
+      background: true,
+    });
+    expect(bgRes.isError).toBeUndefined();
+    expect(bgRes.text).toContain("started in the background as task");
+    await Promise.race([bgNestedSeen, new Promise((_, reject) => setTimeout(() => reject(new Error("timed out waiting for background ship_probe")), 10_000))]);
+    const bgOuterCall = toolCalls.filter((e) => e.toolName === "fabric_exec").at(-1)!;
+    const bgNestedCall = toolCalls.filter((e) => e.toolName === "ship_probe").at(-1)!;
+    expect((bgOuterCall.input as Record<string, unknown>).background).toBe(true);
+    expect((bgOuterCall.input as Record<string, unknown>).timeoutMs).toBe(3_600_000);
+    expect(bgNestedCall.parentToolCallId).toBe(bgOuterCall.toolCallId);
+    expect(toolResults.filter((e) => e.toolCallId === bgOuterCall.toolCallId)).toHaveLength(1);
+
+    // 4. emitToolResult patch overrides content and isError; malformed patch.content never emits a second tool_result.
+    nextResultPatch = { content: [{ type: "text", text: "patched-error" }], isError: true };
+    const patched = await adapter!.executeFabricExec!({ code: "return 'orig';" });
+    expect(patched).toEqual({ text: "patched-error", isError: true });
+
+    nextResultPatch = { content: "not-an-array", isError: "not-bool" };
+    const malformedPatch = await adapter!.executeFabricExec!({ code: "return 'kept-orig';" });
+    expect(malformedPatch.isError).toBeUndefined();
+    expect(malformedPatch.text).toContain("kept-orig");
+    const malformedCallId = toolCalls.filter((e) => e.toolName === "fabric_exec").at(-1)!.toolCallId;
+    expect(toolResults.filter((e) => e.toolCallId === malformedCallId)).toHaveLength(1);
+
+    // 5. Blocked hook returns sanitized error, emits one tool_result, and skips fabricTool.execute.
+    nextCallMode = "block";
+    const execute = vi.spyOn(host.tools.get("fabric_exec")!, "execute");
+    const blocked = await adapter!.executeFabricExec!({ code: "return 1;" });
+    expect(blocked).toEqual({ text: "fabric_exec blocked: denied by [31mpolicy", isError: true });
+    expect(execute).not.toHaveBeenCalled();
+    const blockedCall = toolCalls.filter((e) => e.toolName === "fabric_exec").at(-1)!;
+    expect(toolResults.filter((e) => e.toolCallId === blockedCall.toolCallId)).toEqual([
+      expect.objectContaining({ isError: true }),
+    ]);
+
+    // 6. Abort triggered during emitToolCall emits one tool_result and skips fabricTool.execute.
+    nextCallMode = "abort";
+    activeAbortController = new AbortController();
+    const midAbort = await adapter!.executeFabricExec!({ code: "return 1;" }, activeAbortController.signal);
+    expect(midAbort).toEqual({ text: "fabric_exec aborted.", isError: true });
+    expect(execute).not.toHaveBeenCalled();
+    const midAbortCall = toolCalls.filter((e) => e.toolName === "fabric_exec").at(-1)!;
+    expect(toolResults.filter((e) => e.toolCallId === midAbortCall.toolCallId)).toEqual([
+      expect.objectContaining({ isError: true }),
+    ]);
+
+    // 7. emitToolCall throwing still emits one error tool_result so outer call tracking cleans up.
+    nextCallMode = "throw";
+    const hookThrow = await adapter!.executeFabricExec!({ code: "return 1;" });
+    expect(hookThrow).toEqual({ text: "fabric_exec failed: hook exploded", isError: true });
+    expect(execute).not.toHaveBeenCalled();
+    const hookThrowCall = toolCalls.filter((e) => e.toolName === "fabric_exec").at(-1)!;
+    expect(toolResults.filter((e) => e.toolCallId === hookThrowCall.toolCallId)).toEqual([
+      expect.objectContaining({ isError: true }),
+    ]);
+
+    // 8. fabricTool.execute throwing emits one error tool_result.
+    nextCallMode = "allow";
+    execute.mockRejectedValueOnce(new Error("runner boom"));
+    const threw = await adapter!.executeFabricExec!({ code: "return 1;" });
+    expect(threw).toEqual({ text: "fabric_exec failed: runner boom", isError: true });
+    const threwCall = toolCalls.filter((e) => e.toolName === "fabric_exec").at(-1)!;
+    expect(toolResults.filter((e) => e.toolCallId === threwCall.toolCallId)).toEqual([
+      expect.objectContaining({ isError: true }),
+    ]);
+  }, 60_000);
 
   it("drops a non-finite or non-positive timeout and reports a failing program as an error", async () => {
     const host = await boot();
@@ -127,6 +350,9 @@ describe("pi-agy host bridge", () => {
     const again = vi.spyOn(host.tools.get("fabric_exec")!, "execute");
     await adapter!.executeFabricExec!({ code: "return 1;", timeoutMs: -5 });
     expect(again.mock.calls[0]![1]).toEqual({ code: "return 1;" });
+    const subMs = vi.spyOn(host.tools.get("fabric_exec")!, "execute");
+    await adapter!.executeFabricExec!({ code: "return 1;", timeoutMs: 0.5 });
+    expect(subMs.mock.calls[0]![1]).toEqual({ code: "return 1;" });
   }, 60_000);
 
   it("turns a thrown execution error into a sanitized single-line isError result", async () => {
