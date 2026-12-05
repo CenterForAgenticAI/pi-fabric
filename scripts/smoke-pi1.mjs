@@ -99,7 +99,8 @@ try {
             if (fullCodeMode || schemaMode === "enforce") {
               assert.deepEqual(declared, ["fabric_exec"]);
               const description = ai.getCurrentTools(context.messages)[0].description;
-              if (api.getActiveTools().includes("fixture_echo")) assert.match(description, /guideline:fixture_echo/);
+              // Guidelines of captured tools are served by tools.describe, not inlined in the description.
+              assert.ok(!description.includes("guideline:fixture_echo"), "fabric_exec description inlines captured-tool guidelines");
               assert.ok(!description.includes("guideline:fixture_hidden"));
             }
             else {
