@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { Context } from "@earendil-works/chord/context";
 import {
   defineDoc,
   defineExtension,
@@ -12,6 +13,7 @@ import {
   type Extension,
   type JsonObject,
   type SignalToken,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import { isReadOnlyTool, writePolicyDenial, type FabricWritePolicy } from "../agents/write-guard.js";
 import type { FabricAgentLineage } from "../agents/child-env.js";
@@ -82,6 +84,35 @@ export function toFabricMetaJson(meta: DaemonConversationMeta): JsonObject {
   return JSON.parse(JSON.stringify(meta)) as JsonObject;
 }
 
+export interface DaemonConversationCounters {
+  turns: number;
+  toolCalls: number;
+}
+
+/** Cumulative per-conversation turn and tool-call counters persisted durably in the Harness. */
+export const FabricCountersDoc = defineDoc<JsonObject>({
+  kind: "fabric.daemon.counters",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "current",
+  initial: () => ({ turns: 0, toolCalls: 0 }),
+  checkpointWhen: () => true,
+});
+
+/** Narrow a raw FabricCountersDoc JsonObject snapshot to non-negative integer counters. */
+export function readFabricCounters(raw: Readonly<JsonObject> | undefined): DaemonConversationCounters {
+  const turns =
+    typeof raw?.turns === "number" && Number.isFinite(raw.turns) && raw.turns >= 0
+      ? Math.floor(raw.turns)
+      : 0;
+  const toolCalls =
+    typeof raw?.toolCalls === "number" && Number.isFinite(raw.toolCalls) && raw.toolCalls >= 0
+      ? Math.floor(raw.toolCalls)
+      : 0;
+  return { turns, toolCalls };
+}
+
 export interface DaemonApprovalValue {
   allow: boolean;
   reason?: string;
@@ -133,6 +164,8 @@ function loadProjectContextFiles(cwd: string, stopAt?: string): Array<{ path: st
 export interface PolicyExtensionCallbacks {
   onApprovalRequested?: (approval: DaemonPendingApproval) => void;
   workspaceCache?: DaemonWorkspaceCache;
+  /** Atomic Harness commit hook for persisting cumulative conversation counters. */
+  commitTx?: (change: (tx: Tx) => Promise<void> | void, context: Context) => Promise<void>;
 }
 
 /**
@@ -232,6 +265,20 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
           return undefined;
         },
         afterTool: async (call, result, api, context) => {
+          if (callbacks.commitTx && !call.parent) {
+            try {
+              await callbacks.commitTx(async (tx) => {
+                const counters = await tx.doc(FabricCountersDoc, api.conversationId);
+                const prev =
+                  typeof counters.toolCalls === "number" && Number.isFinite(counters.toolCalls)
+                    ? Math.floor(counters.toolCalls)
+                    : 0;
+                counters.toolCalls = prev + 1;
+              }, context);
+            } catch {
+              // Counter persistence must not fail an otherwise completed tool result.
+            }
+          }
           if (callbacks.workspaceCache && requiresMutationGuard(call.name)) {
             const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
             callbacks.workspaceCache.invalidateOnToolMutation(
@@ -253,6 +300,27 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
             }
           }
           return undefined;
+        },
+        afterResponse: async (message, api, context) => {
+          if (
+            callbacks.commitTx &&
+            (message.stopReason === "stop" ||
+              message.stopReason === "length" ||
+              message.stopReason === "toolUse")
+          ) {
+            try {
+              await callbacks.commitTx(async (tx) => {
+                const counters = await tx.doc(FabricCountersDoc, api.conversationId);
+                const prev =
+                  typeof counters.turns === "number" && Number.isFinite(counters.turns)
+                    ? Math.floor(counters.turns)
+                    : 0;
+                counters.turns = prev + 1;
+              }, context);
+            } catch {
+              // Counter persistence must not fail an otherwise completed model response.
+            }
+          }
         },
       }),
     ],
