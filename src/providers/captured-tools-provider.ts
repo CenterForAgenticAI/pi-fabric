@@ -284,6 +284,12 @@ export class CapturedToolsProvider implements FabricProvider {
     args: Record<string, unknown>,
     context: FabricInvocationContext,
   ): Promise<CapturedToolInvocationResult> {
+    if (process.env.PI_FABRIC_WRITE_POLICY) {
+      const guard = await import("../agents/write-guard.js");
+      const policy = guard.readWritePolicy();
+      const denial = policy && guard.writePolicyDenial(policy, entry.name, args, context.extensionContext?.cwd || context.cwd);
+      if (denial) throw new Error(denial);
+    }
     const { runner, wrappedTool } = entry;
     const native = context.extensionContext as Partial<import("@earendil-works/pi-coding-agent").ExtensionToolContext>;
     // Native calls own validation, middleware, child IDs, execution events and

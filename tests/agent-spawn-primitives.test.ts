@@ -180,6 +180,57 @@ describe("write guard", () => {
       .toMatch(/read-only/);
   });
 
+  it("fails closed on readOnly: true for file-mutator extensions and arbitrary unknown mutators", () => {
+    const root = tempRoot("pi-fabric-guard-ro-");
+    const ro = { readOnly: true, writableRoots: [], shell: "deny" as const };
+
+    // Built-in, hashline-style, and arbitrary unknown mutators must all be refused.
+    for (const disallowed of [
+      "write",
+      "edit",
+      "replace",
+      "replace_match",
+      "insert",
+      "copy",
+      "move",
+      "undo_last_change",
+      "custom_mutate",
+      "fs_delete",
+      "apply_patch",
+    ]) {
+      expect(writePolicyDenial(ro, disallowed, { path: "file.ts" }, root)).toMatch(/read-only/);
+    }
+
+    // Explicitly allowlisted read-only tools remain permitted.
+    for (const allowedTool of ["read", "grep", "find", "ls", "anchor_grep", "fabric_exec", "load_skill", "ask"]) {
+      expect(writePolicyDenial(ro, allowedTool, { path: "file.ts" }, root)).toBeUndefined();
+    }
+  });
+
+  it("confines sibling file mutators (replace, insert, copy, move, undo_last_change) to writableRoots", () => {
+    const root = tempRoot("pi-fabric-guard-mutators-");
+    const work = path.join(root, "work");
+    const outside = path.join(root, "outside");
+    fs.mkdirSync(work);
+    fs.mkdirSync(outside);
+    const confined = policy(work);
+
+    for (const singlePathTool of ["replace", "replace_match", "insert", "undo_last_change"]) {
+      expect(writePolicyDenial(confined, singlePathTool, { path: "inside.ts" }, work)).toBeUndefined();
+      expect(writePolicyDenial(confined, singlePathTool, { path: "../outside/pwn.ts" }, work)).toMatch(/outside writable roots/);
+      expect(writePolicyDenial(confined, singlePathTool, {}, work)).toMatch(/no path argument/);
+    }
+
+    expect(writePolicyDenial(confined, "copy", { from: "../outside/src.ts", to: "dest.ts" }, work)).toBeUndefined();
+    expect(writePolicyDenial(confined, "copy", { from: "src.ts", to: "../outside/dest.ts" }, work)).toMatch(/outside writable roots/);
+    expect(writePolicyDenial(confined, "copy", { from: "src.ts" }, work)).toMatch(/no destination path argument/);
+
+    expect(writePolicyDenial(confined, "move", { from: "a.ts", to: "b.ts" }, work)).toBeUndefined();
+    expect(writePolicyDenial(confined, "move", { from: "../outside/a.ts", to: "b.ts" }, work)).toMatch(/outside writable roots/);
+    expect(writePolicyDenial(confined, "move", { from: "a.ts", to: "../outside/b.ts" }, work)).toMatch(/outside writable roots/);
+    expect(writePolicyDenial(confined, "move", { to: "b.ts" }, work)).toMatch(/no source path argument/);
+  });
+
   it("refuses symlink escapes through the nearest existing ancestor", () => {
     const root = tempRoot("pi-fabric-guard-link-");
     const work = path.join(root, "work");
@@ -219,6 +270,16 @@ describe("write guard", () => {
     expect(handlers[0]!({ toolName: "write", input: { path: "ok.txt" } }, { cwd: root })).toBeUndefined();
     expect(handlers[0]!({ toolName: "bash", input: { command: "rm -rf /" } }, { cwd: root }))
       .toMatchObject({ block: true, reason: expect.stringMatching(/bash/) });
+
+    const roHandlers: Array<(event: unknown, context: unknown) => unknown> = [];
+    const roPi = { on: (_event: string, handler: (event: unknown, context: unknown) => unknown) => roHandlers.push(handler) };
+    process.env.PI_FABRIC_WRITE_POLICY = JSON.stringify({ readOnly: true, writableRoots: [], shell: "deny" });
+    fabricWriteGuard(roPi as unknown as ExtensionAPI);
+    expect(roHandlers[0]!({ toolName: "replace", input: { path: "ok.txt" } }, { cwd: root }))
+      .toMatchObject({ block: true, reason: expect.stringMatching(/read-only/) });
+    expect(roHandlers[0]!({ toolName: "custom_mutate", input: {} }, { cwd: root }))
+      .toMatchObject({ block: true, reason: expect.stringMatching(/read-only/) });
+    expect(roHandlers[0]!({ toolName: "read", input: { path: "ok.txt" } }, { cwd: root })).toBeUndefined();
   });
 
   it("refuses nested pi.write through the provider even without hook replay", async () => {
