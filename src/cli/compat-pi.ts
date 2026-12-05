@@ -22,6 +22,7 @@ import type {
 import { openInteractiveDurableStorage } from "../durable/interactive-storage.js";
 import { piBuiltinExtensions } from "../core/pi-builtin-extensions.js";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
+import { createWindowModelRuntime } from "./host/window-model-runtime.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -526,7 +527,12 @@ export async function createDurableInteractiveRuntime(
   } = sdk;
   // Pi SDK and peer values load lazily so the caller's worker SDK hooks decide
   // which copy they bind. A static import would evaluate the peer copy first.
-  const { modelsAreEqual } = await import("@earendil-works/pi-ai");
+  const piAi = await import("@earendil-works/pi-ai");
+  const { modelsAreEqual } = piAi;
+  const piAiCompat =
+    options.sharedModelRuntime && !options.parsed.apiKey
+      ? await import("@earendil-works/pi-ai/compat").catch(() => undefined)
+      : undefined;
   const { createDurableInteractiveSession } = await import("../durable/session.js");
 
   const { parsed } = options;
@@ -579,11 +585,24 @@ export async function createDurableInteractiveRuntime(
       }
     }
 
+    const windowModelRuntime =
+      options.sharedModelRuntime && !parsed.apiKey
+        ? createWindowModelRuntime(options.sharedModelRuntime, {
+            isModelType: piAi.isModelType,
+            lazyStream: piAi.lazyStream,
+            normalizeContext: piAi.normalizeContext,
+            clampThinkingLevel: piAi.clampThinkingLevel,
+            ModelsError: piAi.ModelsError,
+            ...(piAiCompat ? { getApiProvider: piAiCompat.getApiProvider } : {}),
+          })
+        : undefined;
+
     const services = await createAgentSessionServices({
       cwd,
       agentDir,
-      // Reuse the host daemon's shared ModelRuntime unless this window sets a per-window --api-key override.
-      ...(options.sharedModelRuntime && !parsed.apiKey ? { modelRuntime: options.sharedModelRuntime } : {}),
+      // Reuse the host daemon's shared ModelRuntime catalogs/auth via a per-window overlay
+      // so concurrent windows isolate pi.registerProvider / virtual model registrations.
+      ...(windowModelRuntime ? { modelRuntime: windowModelRuntime } : {}),
       settingsManager: runtimeSettingsManager,
       modelRuntimeSignal: AbortSignal.timeout(15_000),
       extensionFlagValues: parsed.unknownFlags,
