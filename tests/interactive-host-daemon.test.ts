@@ -2,11 +2,13 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import * as piAi from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { InteractiveHostClient } from "../src/cli/host/client.js";
 import type { HostToClientMessage, InteractiveHostWindowIdentity } from "../src/cli/host/protocol.js";
 import { InteractiveHostServer } from "../src/cli/host/server.js";
+import { createWindowModelRuntime } from "../src/cli/host/window-model-runtime.js";
 import { openInteractiveDurableStorage } from "../src/durable/interactive-storage.js";
 
 const cleanup: Array<() => unknown | Promise<unknown>> = [];
@@ -643,4 +645,188 @@ export default function (pi) {
       }
     }
   }, 30_000);
+
+  it("isolates per-window pi.registerProvider handlers on sharedModelRuntime across concurrent windows", async () => {
+    const root = makeTempDir("pf-ui-host-provider-iso-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "rt");
+    const cwd1 = path.join(root, "win-alpha");
+    const cwd2 = path.join(root, "win-beta");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(cwd1, { recursive: true });
+    fs.mkdirSync(cwd2, { recursive: true });
+
+    // 1. Unit-level overlay proof: two window overlays over one shared ModelRuntime stay isolated.
+    const sharedBase = await createOfflineModelRuntime(agentDir);
+    const helpers = {
+      isModelType: piAi.isModelType,
+      lazyStream: piAi.lazyStream,
+      normalizeContext: piAi.normalizeContext,
+      clampThinkingLevel: piAi.clampThinkingLevel,
+      ModelsError: piAi.ModelsError,
+    };
+    const overlay1 = createWindowModelRuntime(sharedBase, helpers);
+    const overlay2 = createWindowModelRuntime(sharedBase, helpers);
+
+    const makeStream = (label: string) => (model: piAi.Model<piAi.Api>) => {
+      const stream = piAi.createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const message: piAi.AssistantMessage = {
+          ...fauxAssistantMessage(label),
+          api: model.api,
+          provider: model.provider,
+          model: model.id,
+        };
+        stream.push({ type: "done", reason: "stop", message });
+      });
+      return stream;
+    };
+
+    const modelSpec = {
+      id: "shared-id",
+      name: "Shared ID",
+      reasoning: false,
+      input: ["text"] as ("text" | "image")[],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128_000,
+      maxTokens: 4096,
+    };
+
+    overlay1.registerProvider("window-acp", {
+      apiKey: "none",
+      baseUrl: "http://127.0.0.1:1001",
+      api: "window-acp-api" as piAi.Api,
+      models: [modelSpec],
+      streamSimple: makeStream("from-overlay-1"),
+    });
+    overlay2.registerProvider("window-acp", {
+      apiKey: "none",
+      baseUrl: "http://127.0.0.1:1002",
+      api: "window-acp-api" as piAi.Api,
+      models: [modelSpec],
+      streamSimple: makeStream("from-overlay-2"),
+    });
+
+    // Base runtime must remain clean while each window resolves its own handler.
+    expect(sharedBase.getProvider("window-acp")).toBeUndefined();
+    expect(overlay1.getModel("offline", "test")).toBeDefined();
+    expect(overlay2.getModel("offline", "test")).toBeDefined();
+
+    const m1 = overlay1.getModel("window-acp", "shared-id")!;
+    const m2 = overlay2.getModel("window-acp", "shared-id")!;
+    expect(m1.baseUrl).toBe("http://127.0.0.1:1001");
+    expect(m2.baseUrl).toBe("http://127.0.0.1:1002");
+
+    const r1 = await overlay1.completeSimple(m1, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] });
+    const r2 = await overlay2.completeSimple(m2, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] });
+    expect((r1.content[0] as { text: string }).text).toBe("from-overlay-1");
+    expect((r2.content[0] as { text: string }).text).toBe("from-overlay-2");
+
+    // Unregistering in overlay1 must not break overlay2.
+    overlay1.unregisterProvider("window-acp");
+    expect(overlay1.getProvider("window-acp")).toBeUndefined();
+    const r2After = await overlay2.completeSimple(m2, { messages: [{ role: "user", content: "hi", timestamp: Date.now() }] });
+    expect((r2After.content[0] as { text: string }).text).toBe("from-overlay-2");
+
+    // 2. Live InteractiveHostServer proof: two concurrent windows loading an extension that calls
+    //    `pi.registerProvider("per-window-acp", ...)` keep separate handlers while sharing one ModelRuntime.
+    const extPath = path.join(root, "per-window-provider-ext.mjs");
+    fs.writeFileSync(
+      extPath,
+      `import path from "node:path";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+export default function (pi) {
+  let boundTag = "unbound";
+  pi.on("session_start", (_ev, ctx) => {
+    boundTag = path.basename(ctx.cwd);
+  });
+  pi.registerProvider("per-window-acp", {
+    apiKey: "none",
+    baseUrl: "http://127.0.0.1:9999",
+    api: "per-window-acp-api",
+    models: [{
+      id: "m1",
+      name: "M1",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 64000,
+      maxTokens: 2048,
+    }],
+    streamSimple(model) {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        stream.push({
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "HANDLER_TAG:" + boundTag }],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+        });
+      });
+      return stream;
+    },
+  });
+}
+`,
+    );
+
+    let modelRuntimeCreations = 0;
+    const server = await InteractiveHostServer.start({
+      agentDir,
+      runtimeDir,
+      buildHash: "test-provider-iso",
+      idleExitMs: 0,
+      skipPrewarm: true,
+      modelRuntimeFactory: async (dir) => {
+        modelRuntimeCreations += 1;
+        return createOfflineModelRuntime(dir);
+      },
+    });
+    cleanup.push(() => server.close());
+
+    const flags = [
+      "--no-extensions",
+      "-e",
+      extPath,
+      "--no-mcp",
+      "--no-skills",
+      "--no-themes",
+      "--offline",
+      "--provider",
+      "per-window-acp",
+      "--model",
+      "m1",
+    ];
+    const w1 = await attachWindow(server, { cwd: cwd1, argv: [...flags, "--no-session"] });
+    const w2 = await attachWindow(server, { cwd: cwd2, argv: [...flags, "--no-session"] });
+
+    expect(modelRuntimeCreations).toBe(1);
+    expect(server.status().sharedModelRuntimes).toBe(1);
+
+    // Send a prompt to Window 1 AFTER Window 2 has registered the same provider ID.
+    // Without per-window isolation, Window 2 overwrote sharedModelRuntime and Window 1 would get HANDLER_TAG:win-beta.
+    w1.client.send({ type: "input", data: "hello from w1\r" });
+    const deadline1 = Date.now() + 10_000;
+    while (!w1.output().includes("HANDLER_TAG:") && Date.now() < deadline1) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(w1.output()).toContain("HANDLER_TAG:win-alpha");
+    expect(w1.output()).not.toContain("HANDLER_TAG:win-beta");
+
+    w2.client.send({ type: "input", data: "hello from w2\r" });
+    const deadline2 = Date.now() + 10_000;
+    while (!w2.output().includes("HANDLER_TAG:") && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(w2.output()).toContain("HANDLER_TAG:win-beta");
+    expect(w2.output()).not.toContain("HANDLER_TAG:win-alpha");
+  });
 });
