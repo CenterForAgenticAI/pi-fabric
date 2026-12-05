@@ -14,7 +14,20 @@ const childEnv = (name: string): string =>
     encoding: "utf8",
   });
 
-const touched = ["TMUX_PANE", "PF_SCOPE_MUX_PANE", "PF_SCOPE_SHARED", "PATH_LIKE_SECRET"];
+const touched = [
+  "TMUX_PANE",
+  "PF_SCOPE_MUX_PANE",
+  "PF_SCOPE_SHARED",
+  "PATH_LIKE_SECRET",
+  "HERDR_ENV",
+  "HERDR_PANE_ID",
+  "HERDR_TAB_ID",
+  "HERDR_WORKSPACE_ID",
+  "HERDR_SOCKET_PATH",
+  "HERDR_CLIENT_SOCKET_PATH",
+  "HC_TERMINAL_ID",
+  "HC_TERMINAL_SOCKET",
+];
 const saved = new Map(touched.map((name) => [name, process.env[name]]));
 afterEach(() => {
   for (const [name, value] of saved) {
@@ -50,6 +63,36 @@ describe("collectWindowIdentity", () => {
     expect(identity.envNames).toEqual(["MY_MUX_*", "EXTRA_ONE"]);
     expect(identity.argv).toEqual(["/usr/bin/node", "/opt/pi-fabric/dist/cli/index.js", "-c"]);
   });
+
+  it("forwards all 8 HERDR_* and HC_* variables without PI_FABRIC_WINDOW_ENV while excluding handoff and binary path vars", () => {
+    const identity = collectWindowIdentity(
+      {
+        HERDR_ENV: "1",
+        HERDR_PANE_ID: "pane-42",
+        HERDR_TAB_ID: "tab-7",
+        HERDR_WORKSPACE_ID: "ws-3",
+        HERDR_SOCKET_PATH: "/tmp/herdr.sock",
+        HERDR_CLIENT_SOCKET_PATH: "/tmp/herdr-client.sock",
+        HC_TERMINAL_ID: "hc-term-9",
+        HC_TERMINAL_SOCKET: "/tmp/hc.sock",
+        PI_HERDR_HANDOFF: "handoff-token",
+        PI_HERDR_HANDOFF_FILE: "/tmp/handoff.json",
+        HERDR_BIN_PATH: "/usr/local/bin/herdr",
+      },
+      ["node", "pi-fabric"],
+    );
+    expect(identity.env).toEqual({
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "pane-42",
+      HERDR_TAB_ID: "tab-7",
+      HERDR_WORKSPACE_ID: "ws-3",
+      HERDR_SOCKET_PATH: "/tmp/herdr.sock",
+      HERDR_CLIENT_SOCKET_PATH: "/tmp/herdr-client.sock",
+      HC_TERMINAL_ID: "hc-term-9",
+      HC_TERMINAL_SOCKET: "/tmp/hc.sock",
+    });
+    expect(identity.envNames).toEqual([]);
+  });
 });
 
 describe("WindowScope.fromIdentity", () => {
@@ -80,6 +123,24 @@ describe("WindowScope.fromIdentity", () => {
     expect(scope.hasEnv("ZELLIJ_PANE_ID")).toBe(false);
     expect(scope.envNames()).toEqual(["TMUX_PANE"]);
     expect(scope.argv).toEqual(["host-node", "host-entry", "--flag"]);
+  });
+
+  it("accepts all 8 HERDR_* and HC_* variables in the built-in allowlist without envNames", () => {
+    const herdrEnv = {
+      HERDR_ENV: "1",
+      HERDR_PANE_ID: "pane-10",
+      HERDR_TAB_ID: "tab-2",
+      HERDR_WORKSPACE_ID: "ws-1",
+      HERDR_SOCKET_PATH: "/tmp/h.sock",
+      HERDR_CLIENT_SOCKET_PATH: "/tmp/hc-client.sock",
+      HC_TERMINAL_ID: "term-10",
+      HC_TERMINAL_SOCKET: "/tmp/hc.sock",
+    };
+    const scope = WindowScope.fromIdentity({ env: herdrEnv, envNames: [], argv: ["node", "pi-fabric"] }, []);
+    for (const [key, value] of Object.entries(herdrEnv)) {
+      expect(scope.covers(key)).toBe(true);
+      expect(scope.getEnv(key)).toBe(value);
+    }
   });
 });
 
@@ -285,5 +346,40 @@ describe("window-scoped process.env and process.argv", () => {
     expect(identity.env.TMUX_PANE).toBe("%important");
     expect(identity.env.TERM).toBe("xterm-256color");
     expect(Object.keys(identity.env).length).toBeLessThanOrEqual(256);
+  });
+
+  it("isolates all 8 HERDR_* and HC_* variables across interleaved windows and child processes", async () => {
+    const herdrKeys = [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+    ] as const;
+    for (const key of herdrKeys) process.env[key] = `host-${key}`;
+
+    const w1Env = Object.fromEntries(herdrKeys.map((key) => [key, `w1-${key}`]));
+    const one = WindowScope.fromIdentity({ env: w1Env, envNames: [], argv: ["node", "cli"] }, []);
+    const two = WindowScope.fromIdentity({ env: {}, envNames: [], argv: ["node", "cli"] }, []);
+
+    const [a, b] = await Promise.all([
+      runInWindowScope(one, async () => {
+        await Promise.resolve();
+        return Object.fromEntries(herdrKeys.map((key) => [key, [process.env[key], childEnv(key)]]));
+      }),
+      runInWindowScope(two, async () => {
+        await Promise.resolve();
+        return Object.fromEntries(herdrKeys.map((key) => [key, [process.env[key], childEnv(key)]]));
+      }),
+    ]);
+
+    for (const key of herdrKeys) {
+      expect(a[key]).toEqual([`w1-${key}`, `w1-${key}`]);
+      expect(b[key]).toEqual([undefined, "<unset>"]);
+      expect(process.env[key]).toBe(`host-${key}`);
+    }
   });
 });
