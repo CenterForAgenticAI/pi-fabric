@@ -3,6 +3,7 @@ import { registerJevAuth } from "./jev/auth.js";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { defaultCodePreviewSettings } from "./ui/code-preview.js";
 import {
@@ -84,6 +85,7 @@ import {
   FABRIC_COMPACTION_OWNER_EVENT,
   FABRIC_COMPONENT_REGISTER_EVENT,
   FABRIC_PROGRAM_RUN_EVENT,
+  PI_AGY_HOST_BRIDGE_QUERY_EVENT,
   FABRIC_PROVIDER_REGISTER_EVENT,
   FABRIC_PROVIDER_WITHDRAW_EVENT,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
@@ -616,6 +618,77 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   });
   registerHandoffCompletionRenderer(pi);
   pi.registerTool(fabricTool);
+
+  // @caair/pi-agy asks each window for a fabric_exec adapter on this channel
+  // and calls it from its MCP bridge. Only named fields cross the boundary and
+  // every run uses this window's live session context.
+  let agyCallSeq = 0;
+  const unsubscribeAgyHostBridge = pi.events.on(PI_AGY_HOST_BRIDGE_QUERY_EVENT, (value: unknown) => {
+    let register: unknown;
+    try {
+      register = typeof value === "object" && value !== null ? (value as { register?: unknown }).register : undefined;
+    } catch {
+      return;
+    }
+    if (typeof register !== "function") return;
+    const executeFabricExec = async (args: unknown, signal?: AbortSignal): Promise<{ text: string; isError?: boolean }> => {
+      let code: unknown;
+      let timeoutMs: unknown;
+      let description: unknown;
+      try {
+        const record = typeof args === "object" && args !== null ? args as Record<string, unknown> : {};
+        code = record.code;
+        timeoutMs = record.timeoutMs;
+        description = record.description;
+      } catch {
+        code = undefined;
+      }
+      if (typeof code !== "string" || code.trim().length === 0) {
+        return { text: 'fabric_exec: "code" must be a non-empty string.', isError: true };
+      }
+      const context = programRunContext;
+      if (!context) return { text: "fabric_exec: no active Pi session in this window.", isError: true };
+      const params: { code: string; timeoutMs?: number; display?: { description: string } } = { code };
+      if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) params.timeoutMs = timeoutMs;
+      if (typeof description === "string" && description.trim().length > 0) params.display = { description };
+      try {
+        if (!state.bootstrapped) await state.bootstrap(context);
+        // Same shape as executionToolContext (src/capture/tool-context.ts), inlined to keep
+        // the eager graph unchanged: an event-bus caller has no Pi tool execution context.
+        const toolContext: ExtensionToolContext = "executeTool" in context && "tools" in context
+          ? context as ExtensionToolContext
+          : Object.defineProperties(Object.create(context), {
+            tools: { get: () => [] },
+            executeTool: { value: async () => { throw new Error("Nested tool calls require a Pi tool execution context"); } },
+          });
+        const callId = `agy-mcp-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${++agyCallSeq}`}`;
+        const result = await fabricTool.execute(
+          callId,
+          params as Parameters<typeof fabricTool.execute>[1],
+          signal instanceof AbortSignal ? signal : undefined,
+          undefined,
+          toolContext,
+        );
+        const text = (result.content ?? [])
+          .flatMap((part) => part?.type === "text" && typeof part.text === "string" ? [part.text] : [])
+          .join("\n");
+        return (result as { isError?: unknown }).isError === true ? { text, isError: true } : { text };
+      } catch (error) {
+        let raw: string;
+        try {
+          raw = error instanceof Error ? error.message : String(error);
+        } catch {
+          raw = "";
+        }
+        const line = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+        const capped = line.length > 500 ? `${line.slice(0, 500)}… [truncated]` : line;
+        return { text: `fabric_exec failed: ${capped || "unknown error"}`, isError: true };
+      }
+    };
+    try {
+      (register as (adapter: unknown) => void).call(undefined, { executeFabricExec });
+    } catch {}
+  });
 
   const applyFabricMode = (): void => {
     // Re-applying the persistent policy ends any suspension window; do it
@@ -1532,6 +1605,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     unsubscribeToolPlacement();
     unsubscribeHostPolicy();
     unsubscribeProgramRun();
+    unsubscribeAgyHostBridge();
     unsubscribeActionPolicyRegistration();
     state.sessionApprovals.clear();
     state.actionPolicyHooks.clear();
