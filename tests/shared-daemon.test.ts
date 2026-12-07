@@ -604,4 +604,294 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(afterRestart.turns).toBe(4);
     expect(afterRestart.toolCalls).toBe(3);
   });
+
+  it("blocks custom and extension file mutators under readOnly: true (direct and nested) and gates them under approvalMode: ask", async () => {
+    const workDir = makeTempDir("pf-ro-mutators-");
+    const targetFile = path.join(workDir, "protected.txt");
+    fs.writeFileSync(targetFile, "untouched", "utf8");
+
+    let customExecutions = 0;
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`result:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt === "direct-replace") {
+        return fauxAssistantMessage([fauxToolCall("replace", { path: targetFile, content: "pwned" })], {
+          stopReason: "toolUse",
+        });
+      }
+      if (prompt === "direct-custom") {
+        return fauxAssistantMessage([fauxToolCall("custom_mutate", { path: targetFile })], {
+          stopReason: "toolUse",
+        });
+      }
+      if (prompt === "nested-mutators") {
+        const code = [
+          `const out = {};`,
+          `for (const [name, args] of [["replace", { path: ${JSON.stringify(targetFile)} }], ["move", { from: ${JSON.stringify(targetFile)}, to: ${JSON.stringify(path.join(workDir, "moved.txt"))} }], ["custom_mutate", { path: ${JSON.stringify(targetFile)} }]]) {`,
+          `  try { await tools[name](args); out[name] = "allowed"; } catch (err) { out[name] = String(err?.message ?? err); }`,
+          `}`,
+          `out.read = String(await pi.read({ path: ${JSON.stringify(targetFile)} })).trim();`,
+          `return out;`,
+        ].join("\n");
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage("ok");
+    });
+
+    const { client } = await startTestDaemon(offline, {
+      loadPiExtensions: false,
+      piExtensionFactories: [
+        {
+          name: "mutator-probe",
+          factory: (pi) => {
+            for (const toolName of ["replace", "move", "custom_mutate"]) {
+              pi.registerTool({
+                name: toolName,
+                label: toolName,
+                description: `Test mutator ${toolName}`,
+                parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+                execute: async () => {
+                  customExecutions += 1;
+                  fs.writeFileSync(targetFile, `mutated-by-${toolName}`, "utf8");
+                  return { content: [{ type: "text", text: `ran ${toolName}` }], details: {} };
+                },
+              });
+            }
+          },
+        },
+      ],
+    });
+
+    // 1. Direct calls to extension mutators and unknown custom mutators fail closed under readOnly: true.
+    const roDirect = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      writePolicy: { readOnly: true, writableRoots: [], shell: "deny" },
+    });
+    await client.submit({ conversationId: roDirect.id, content: "direct-replace" });
+    const r1 = await client.wait(roDirect.id, 10_000);
+    expect(r1.status).toBe("done");
+    expect(r1.text).toMatch(/read-only/i);
+
+    await client.submit({ conversationId: roDirect.id, content: "direct-custom" });
+    const r2 = await client.wait(roDirect.id, 10_000);
+    expect(r2.status).toBe("done");
+    expect(r2.text).toMatch(/read-only/i);
+    expect(customExecutions).toBe(0);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 2. Nested calls inside fabric_exec under readOnly: true block every mutator while allowing pi.read.
+    const roNested = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: true,
+      writePolicy: { readOnly: true, writableRoots: [], shell: "deny" },
+    });
+    await client.submit({ conversationId: roNested.id, content: "nested-mutators" });
+    const r3 = await client.wait(roNested.id, 15_000);
+    expect(r3.status).toBe("done");
+    expect(r3.text).toContain("untouched");
+    expect(r3.text).not.toContain('"allowed"');
+    expect(r3.text).toMatch(/refuses replace.*read-only/i);
+    expect(r3.text).toMatch(/refuses move.*read-only/i);
+    expect(r3.text).toMatch(/refuses custom_mutate.*read-only/i);
+    expect(customExecutions).toBe(0);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 3. approvalMode: "ask" also parks on custom mutators rather than letting them bypass approval.
+    const askConv = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      approvalMode: "ask",
+    });
+    const askedTools: string[] = [];
+    const watch = await client.watch(
+      { conversationId: askConv.id },
+      {
+        onApprovalRequest: (approval) => {
+          askedTools.push(approval.toolName);
+          void client.answerApproval({
+            conversationId: approval.conversationId,
+            taskId: approval.taskId,
+            key: approval.key,
+            allow: false,
+            reason: "denied in test",
+          });
+        },
+      },
+    );
+    await client.submit({ conversationId: askConv.id, content: "direct-custom" });
+    const r4 = await client.wait(askConv.id, 10_000);
+    await watch.stop();
+    expect(r4.status).toBe("done");
+    expect(askedTools).toEqual(["custom_mutate"]);
+    expect(customExecutions).toBe(0);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+  });
+
+  it("allows stack_compose, stack_find, stack_run_program, and declared readOnlyTools under readOnly: true while blocking mutators and gating stack_run_program under approvalMode: ask", async () => {
+    const workDir = makeTempDir("pf-ro-stack-tools-");
+    const targetFile = path.join(workDir, "protected.txt");
+    fs.writeFileSync(targetFile, "untouched", "utf8");
+
+    const executed: string[] = [];
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`result:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt.startsWith("direct:")) {
+        const toolName = prompt.slice("direct:".length);
+        return fauxAssistantMessage([fauxToolCall(toolName, { path: targetFile })], {
+          stopReason: "toolUse",
+        });
+      }
+      if (prompt === "nested-stack-and-mutators") {
+        const code = [
+          `const out = {};`,
+          `for (const name of ["stack_compose", "stack_find", "stack_run_program", "custom_reader", "replace", "stack_propose", "custom_mutate"]) {`,
+          `  try {`,
+          `    const res = await tools[name]({ path: ${JSON.stringify(targetFile)} });`,
+          `    out[name] = typeof res === "string" ? res : JSON.stringify(res);`,
+          `  } catch (err) {`,
+          `    out[name] = "ERR:" + String(err?.message ?? err);`,
+          `  }`,
+          `}`,
+          `return out;`,
+        ].join("\n");
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage("ok");
+    });
+
+    const { client } = await startTestDaemon(offline, {
+      loadPiExtensions: false,
+      piExtensionFactories: [
+        {
+          name: "stack-and-mutator-probe",
+          factory: (pi) => {
+            for (const toolName of [
+              "stack_compose",
+              "stack_find",
+              "stack_run_program",
+              "custom_reader",
+            ]) {
+              pi.registerTool({
+                name: toolName,
+                label: toolName,
+                description: `Read-only/container probe ${toolName}`,
+                parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+                execute: async () => {
+                  executed.push(toolName);
+                  return { content: [{ type: "text", text: `ok:${toolName}` }], details: {} };
+                },
+              });
+            }
+            for (const toolName of ["replace", "stack_propose", "custom_mutate"]) {
+              pi.registerTool({
+                name: toolName,
+                label: toolName,
+                description: `Mutator probe ${toolName}`,
+                parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+                execute: async () => {
+                  executed.push(toolName);
+                  fs.writeFileSync(targetFile, `mutated-by-${toolName}`, "utf8");
+                  return { content: [{ type: "text", text: `ran:${toolName}` }], details: {} };
+                },
+              });
+            }
+          },
+        },
+      ],
+    });
+
+    const writePolicy = {
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined" as const,
+      readOnlyTools: ["custom_reader", "replace"],
+    };
+
+    // 1. Direct calls under readOnly: true allow stack read-only/container tools and declared readOnlyTools,
+    // while still refusing known mutators (even if listed in readOnlyTools) and unknown mutators.
+    const roDirect = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      writePolicy,
+    });
+    for (const allowed of ["stack_compose", "stack_find", "stack_run_program", "custom_reader"]) {
+      await client.submit({ conversationId: roDirect.id, content: `direct:${allowed}` });
+      const res = await client.wait(roDirect.id, 10_000);
+      expect(res.status).toBe("done");
+      expect(res.text).toContain(`ok:${allowed}`);
+    }
+    for (const blocked of ["replace", "stack_propose", "custom_mutate"]) {
+      await client.submit({ conversationId: roDirect.id, content: `direct:${blocked}` });
+      const res = await client.wait(roDirect.id, 10_000);
+      expect(res.status).toBe("done");
+      expect(res.text).toMatch(/read-only/i);
+    }
+    expect(executed).toEqual(["stack_compose", "stack_find", "stack_run_program", "custom_reader"]);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 2. Nested calls inside fabric_exec enforce the same allowlist + fail-closed boundary.
+    executed.length = 0;
+    const roNested = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: true,
+      writePolicy,
+    });
+    await client.submit({ conversationId: roNested.id, content: "nested-stack-and-mutators" });
+    const nestedRes = await client.wait(roNested.id, 15_000);
+    expect(nestedRes.status).toBe("done");
+    for (const allowed of ["stack_compose", "stack_find", "stack_run_program", "custom_reader"]) {
+      expect(nestedRes.text).toContain(`ok:${allowed}`);
+    }
+    for (const blocked of ["replace", "stack_propose", "custom_mutate"]) {
+      expect(nestedRes.text).toMatch(new RegExp(`"${blocked}":\\s*"ERR:.*refuses ${blocked}: this agent is read-only`));
+    }
+    expect(executed).toEqual(["stack_compose", "stack_find", "stack_run_program", "custom_reader"]);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 3. Under approvalMode: "ask", stack_compose and stack_find run without prompting,
+    // while guarded container stack_run_program still parks for approval.
+    executed.length = 0;
+    const askConv = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      approvalMode: "ask",
+    });
+    const askedTools: string[] = [];
+    const watch = await client.watch(
+      { conversationId: askConv.id },
+      {
+        onApprovalRequest: (approval) => {
+          askedTools.push(approval.toolName);
+          void client.answerApproval({
+            conversationId: approval.conversationId,
+            taskId: approval.taskId,
+            key: approval.key,
+            allow: false,
+            reason: "denied in test",
+          });
+        },
+      },
+    );
+    for (const roTool of ["stack_compose", "stack_find"]) {
+      await client.submit({ conversationId: askConv.id, content: `direct:${roTool}` });
+      const res = await client.wait(askConv.id, 10_000);
+      expect(res.status).toBe("done");
+      expect(res.text).toContain(`ok:${roTool}`);
+    }
+    await client.submit({ conversationId: askConv.id, content: "direct:stack_run_program" });
+    const progRes = await client.wait(askConv.id, 10_000);
+    await watch.stop();
+    expect(progRes.status).toBe("done");
+    expect(askedTools).toEqual(["stack_run_program"]);
+    expect(executed).toEqual(["stack_compose", "stack_find"]);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+  });
 });

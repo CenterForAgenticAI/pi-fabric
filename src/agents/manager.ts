@@ -111,6 +111,7 @@ import { worktreeRollbackError } from "./clone-first-worktree.js";
 import { writeForkSession, writeHandoffSession } from "./handoff.js";
 import {
   checkWritePolicyRequest,
+  normalizeReadOnlyTools,
   readAgentLineage,
   readWritePolicy,
   requestsWritePolicy,
@@ -738,8 +739,9 @@ export class AgentManager {
     | ((launch: FabricChildTraceContextLaunch) => FabricTraceContextV1 | undefined)
     | undefined;
   readonly #executorRuntime: (() => string | undefined) | undefined;
-  /** This process's own confinement; children may only narrow it. */
-  readonly #parentWritePolicy: FabricWritePolicy | undefined = readWritePolicy();
+  readonly #readOnlyTools: (() => readonly string[]) | undefined;
+  /** This process's own confinement (or an explicit parent policy); children may only narrow it. */
+  readonly #parentWritePolicy: FabricWritePolicy | undefined;
   readonly #parentLineage: FabricAgentLineage | undefined = readAgentLineage();
   #childIndex = 0;
   readonly #piModelPreparations = new Map<string, Promise<string | undefined>>();
@@ -805,6 +807,10 @@ export class AgentManager {
       resolveChildTraceContext?: (launch: FabricChildTraceContextLaunch) => FabricTraceContextV1 | undefined;
       /** Caller TypeScript executor runtime; native runtimes escape write confinement. */
       executorRuntime?: () => string | undefined;
+      /** Operator-declared read-only extension tools (e.g. `capture.risks[name] === "read"`). */
+      readOnlyTools?: () => readonly string[];
+      /** Explicit parent write policy for callers (such as the shared daemon) that cannot pass confinement through process.env. */
+      parentWritePolicy?: FabricWritePolicy;
       /** Optional shared pi-durable daemon client override (paths/client for CLI & tests). */
       sharedDaemon?: import("../daemon/client.js").DaemonClientOptions & { client?: import("../daemon/client.js").FabricDaemonClient };
       /** Test seam for overriding the Docker bind-mount safety probe before worktree removal. */
@@ -849,6 +855,8 @@ export class AgentManager {
     this.#sessionId = options.sessionId;
     this.#resolveChildTraceContext = options.resolveChildTraceContext;
     this.#executorRuntime = options.executorRuntime;
+    this.#readOnlyTools = options.readOnlyTools;
+    this.#parentWritePolicy = options.parentWritePolicy ?? readWritePolicy();
     this.#currentDepth = Math.max(0, Number(process.env.PI_FABRIC_DEPTH ?? "0") || 0);
     this.#fullCodeMode = options.fullCodeMode ?? true;
     this.#kernel = options.kernel ?? (() => "typescript");
@@ -1368,7 +1376,7 @@ export class AgentManager {
       if (worktree && worktreeSetup?.trim()) await this.#worktrees.setup(id, worktreeSetup);
       admissionSignal.throwIfAborted();
       const writePolicy = capabilities.writePolicy
-        ? resolveChildWritePolicy(request, this.#parentWritePolicy, agentCwd)
+        ? resolveChildWritePolicy(request, this.#parentWritePolicy, agentCwd, this.#readOnlyTools?.())
         : undefined;
       const parentSessionId = this.#sessionId?.();
       const parentRunId = this.#parentLineage?.runId ?? (this.#currentDepth > 0 ? process.env.PI_FABRIC_PARENT_RUN : undefined);
@@ -2010,6 +2018,7 @@ export class AgentManager {
       project: this.#projectRoot, mesh: this.#meshRoot, host: this.#hostId, identity: this.#identityId,
       depth: this.#currentDepth, fullCodeMode: this.#fullCodeMode,
       writePolicy: this.#parentWritePolicy, lineage: this.#parentLineage,
+      readOnlyTools: this.#parentWritePolicy ? undefined : normalizeReadOnlyTools(this.#readOnlyTools?.()),
       thinkingBounds: this.#thinkingBounds?.(),
       kernel: this.#kernel(), pythonRuntime: this.#pythonRuntime(), executor: this.#executorRuntime?.(),
       inheritedTools: this.#inheritedToolAllowlist?.entries,
