@@ -133,7 +133,7 @@ export const extensionToolRosterGuidance = (
     else groups.set(label, [tool.name]);
   }
   return [
-    `Registered extension tools are callable inside fabric_exec as \`extensions.<name>(args)\`; run \`${nativeProfile ? "fabric.tools" : "tools"}.list\` for full descriptions and schemas before re-implementing an effect with pi.bash.`,
+    `Registered extension tools are callable inside fabric_exec as \`extensions.<name>(args)\`; run \`${nativeProfile ? "fabric.tools" : "tools"}.list\` or \`${nativeProfile ? "fabric.tools" : "tools"}.describe\` for full descriptions, schemas, and usage guidelines before re-implementing an effect with pi.bash.`,
     ...[...groups.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([label, names]) => "- " + label + ": " + names.join(", ")),
