@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isInside, normalizeReadOnlyTools, readWritePolicy, type FabricWritePolicy } from "./write-guard.js";
+import {
+  isInside,
+  normalizeReadOnlyTools,
+  readOnlyToolsFromCaptureRisks,
+  readWritePolicy,
+  type FabricWritePolicy,
+} from "./write-guard.js";
 
-export { readWritePolicy, type FabricWritePolicy };
+export { normalizeReadOnlyTools, readOnlyToolsFromCaptureRisks, readWritePolicy, type FabricWritePolicy };
 
 const MAX_WRITABLE_ROOTS = 32;
 const MAX_ROOT_CHARS = 4_096;

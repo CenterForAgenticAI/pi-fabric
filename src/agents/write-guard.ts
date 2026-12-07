@@ -95,6 +95,18 @@ export const normalizeReadOnlyTools = (tools: readonly string[] | undefined): st
   return cleaned.size > 0 ? [...cleaned].sort() : undefined;
 };
 
+/** Extract normalized extra read-only extension tools declared with risk `"read"` in `capture.risks`. */
+export const readOnlyToolsFromCaptureRisks = (
+  risks: Readonly<Record<string, string>> | undefined,
+): string[] | undefined => {
+  if (!risks) return undefined;
+  const declared: string[] = [];
+  for (const [name, risk] of Object.entries(risks)) {
+    if (risk === "read") declared.push(name);
+  }
+  return normalizeReadOnlyTools(declared);
+};
+
 export const isGuardedContainerTool = (toolName: string): boolean =>
   GUARDED_CONTAINER_TOOLS.has(toolName);
 

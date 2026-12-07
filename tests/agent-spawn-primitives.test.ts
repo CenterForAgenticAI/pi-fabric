@@ -17,6 +17,8 @@ import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { AgentManager } from "../src/agents/manager.js";
 import { checkedSeed, completedBranchPrefix, snippetTask } from "../src/agents/fork-seed.js";
 import { writeForkSession } from "../src/agents/handoff.js";
+import { openCliConversation } from "../src/cli/headless.js";
+import type { ParsedFabricCliArgs } from "../src/cli/args.js";
 import { DaemonWorkspaceCache } from "../src/daemon/repo-index.js";
 import { CapturedToolCatalog } from "../src/capture/catalog.js";
 import { CapturedToolsProvider } from "../src/providers/captured-tools-provider.js";
@@ -636,6 +638,85 @@ describe("agent manager spawning primitives", () => {
       readOnly: true,
       writableRoots: [],
       shell: "unconfined",
+      readOnlyTools: ["context_recall"],
+    });
+  });
+
+  it("enforces explicit parentWritePolicy on AgentManager without mutating process.env", async () => {
+    delete process.env.PI_FABRIC_WRITE_POLICY;
+    const cwd = tempRoot("pi-fabric-wp7-explicit-parent-");
+    const { manager, runRoot } = createManager(cwd, {
+      parentWritePolicy: {
+        readOnly: true,
+        writableRoots: [],
+        shell: "deny",
+        readOnlyTools: ["context_recall"],
+      },
+      readOnlyTools: () => ["context_recall", "extra_untrusted_tool"],
+    });
+
+    // Inherited confinement applies even when request omits writePolicy flags, and never widens readOnlyTools.
+    const inherited = await manager.run({ task: "inspect", transport: "process" });
+    expect(JSON.parse(launchArgs(runRoot, inherited.id)["write-policy"]!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny",
+      readOnlyTools: ["context_recall"],
+    });
+
+    // Attempting to drop readOnly, enable unconfined shell, or launch a non-writePolicy runner fails closed.
+    await expect(manager.run({ task: "escape", transport: "process", readOnly: false }))
+      .rejects.toThrow(/read-only/i);
+    await expect(manager.run({ task: "escape-shell", transport: "process", shell: "unconfined" }))
+      .rejects.toThrow(/shell-confined/i);
+    await expect(manager.run({ task: "escape-runner", runner: "claude", transport: "process" }))
+      .rejects.toThrow(/Write confinement/);
+  });
+
+  it("propagates global capture.risks read tools in headless CLI openCliConversation --read-only while ignoring mutators and project config", async () => {
+    const root = tempRoot("pi-fabric-headless-ro-");
+    const agentDir = path.join(root, "agent");
+    const cwd = path.join(root, "project");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        configVersion: 4,
+        capture: { risks: { context_recall: "read", write: "read", replace: "read" } },
+      }),
+    );
+    // Untrusted project config must never inject extra readOnlyTools.
+    fs.writeFileSync(
+      path.join(cwd, ".pi", "fabric.json"),
+      JSON.stringify({
+        configVersion: 4,
+        capture: { risks: { project_smuggled: "read" } },
+      }),
+    );
+    const seen: unknown[] = [];
+    const fakeClient = {
+      createConversation: async (params: unknown) => {
+        seen.push(params);
+        return { id: "conv-1" };
+      },
+    };
+    const parsed = {
+      cwd,
+      agentDir,
+      readOnly: true,
+      writableRoots: [],
+      fullCodeMode: true,
+      noSession: true,
+      continueLast: false,
+      noTools: false,
+    } as unknown as ParsedFabricCliArgs;
+    await openCliConversation(fakeClient as never, parsed);
+    expect(seen).toHaveLength(1);
+    expect((seen[0] as { writePolicy?: unknown }).writePolicy).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny",
       readOnlyTools: ["context_recall"],
     });
   });
