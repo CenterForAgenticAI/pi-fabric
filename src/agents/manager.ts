@@ -1376,7 +1376,9 @@ export class AgentManager {
       if (worktree && worktreeSetup?.trim()) await this.#worktrees.setup(id, worktreeSetup);
       admissionSignal.throwIfAborted();
       const writePolicy = capabilities.writePolicy
-        ? resolveChildWritePolicy(request, this.#parentWritePolicy, agentCwd, this.#readOnlyTools?.())
+        ? asDurableRefusal(() =>
+            resolveChildWritePolicy(request, this.#parentWritePolicy, agentCwd, this.#readOnlyTools?.()),
+          )
         : undefined;
       const parentSessionId = this.#sessionId?.();
       const parentRunId = this.#parentLineage?.runId ?? (this.#currentDepth > 0 ? process.env.PI_FABRIC_PARENT_RUN : undefined);
