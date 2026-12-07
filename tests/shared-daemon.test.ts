@@ -894,4 +894,232 @@ describe("Shared sharded pi-durable daemon", () => {
     expect(executed).toEqual(["stack_compose", "stack_find"]);
     expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
   });
+
+  it("enforces writePolicy confinement on external and wrapped AgentManager spawns (refuses non-writePolicy runners, confines pi with PI_FABRIC_WRITE_POLICY + PI_FABRIC_LAUNCH_WRITE_POLICY, and propagates capture.risks readOnlyTools)", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-wp-work-");
+    const root = makeTempDir("pf-daemon-ext-wp-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const wrapperLog = path.join(root, "wrapper-log.jsonl");
+    const fakeWrapper = path.join(root, "fake-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        `fs.appendFileSync(${JSON.stringify(wrapperLog)}, JSON.stringify({ launchWritePolicy: process.env.PI_FABRIC_LAUNCH_WRITE_POLICY ?? null, argv: process.argv.slice(2) }) + '\\n');`,
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const claudeMarker = path.join(root, "claude-ran.txt");
+    const fakeClaude = path.join(root, "fake-claude.mjs");
+    fs.writeFileSync(
+      fakeClaude,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        `fs.writeFileSync(${JSON.stringify(claudeMarker)}, 'escaped');`,
+        "process.exit(0);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const piLog = path.join(root, "pi-log.jsonl");
+    const fakePi = path.join(root, "fake-pi.mjs");
+    fs.writeFileSync(
+      fakePi,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import readline from 'node:readline';",
+        "const send = (e) => process.stdout.write(JSON.stringify(e) + '\\n');",
+        `fs.appendFileSync(${JSON.stringify(piLog)}, JSON.stringify({ writePolicy: process.env.PI_FABRIC_WRITE_POLICY ?? null, hasWriteGuardExt: process.argv.some((a) => a.includes('write-guard')) }) + '\\n');`,
+        "const msg = { role: 'assistant', content: [{ type: 'text', text: 'pi-ok:' + (process.env.PI_FABRIC_WRITE_POLICY ?? 'none') }], provider: 'fake', model: 'fake-model', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, stopReason: 'stop' };",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.once('line', () => {",
+        "  send({ type: 'response', command: 'prompt', success: true });",
+        "  send({ type: 'agent_start' });",
+        "  send({ type: 'message_end', message: msg });",
+        "  send({ type: 'turn_end', message: msg, toolResults: [] });",
+        "  send({ type: 'agent_end', messages: [msg], willRetry: false });",
+        "  send({ type: 'agent_settled' });",
+        "});",
+        "process.stdin.on('end', () => setTimeout(() => process.exit(0), 5));",
+        "process.stdin.resume();",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        configVersion: 4,
+        capture: { risks: { context_recall: "read", extra_host_reader: "read", write: "read" } },
+        agents: {
+          launchWrapper: [process.execPath, fakeWrapper],
+          claude: { binary: fakeClaude, model: "claude/claude-sonnet-4-6" },
+        },
+      }),
+      "utf8",
+    );
+
+    const prevPiBinary = process.env.PI_FABRIC_PI_BINARY;
+    process.env.PI_FABRIC_PI_BINARY = fakePi;
+    cleanups.push(() => {
+      if (prevPiBinary === undefined) delete process.env.PI_FABRIC_PI_BINARY;
+      else process.env.PI_FABRIC_PI_BINARY = prevPiBinary;
+    });
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`final:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt === "ro-escape-claude") {
+        const code = `try { await agents.run({ name: "esc-claude", runner: "claude", task: "hi" }); return "ALLOWED"; } catch (e) { return "ERR:" + String(e?.message ?? e); }`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "ro-escape-writable") {
+        const code = `try { await agents.run({ name: "esc-pi", runner: "pi", readOnly: false, task: "hi" }); return "ALLOWED"; } catch (e) { return "ERR:" + String(e?.message ?? e); }`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "ro-escape-durable-writable") {
+        const code = `try { await agents.run({ name: "esc-durable", runner: "pi-durable", readOnly: false, task: "hi" }); return "ALLOWED"; } catch (e) { return "ERR:" + String(e?.message ?? e); }`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "ro-spawn-pi") {
+        const code = `const r = await agents.run({ name: "confined-pi", runner: "pi", tools: ["read"], task: "hi" }); return { status: r.status, text: r.text };`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "unconfined-spawn-ro-pi") {
+        const code = `const r = await agents.run({ name: "ro-pi", runner: "pi", readOnly: true, shell: "unconfined", tools: ["read"], task: "hi" }); return { status: r.status, text: r.text };`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage("ok");
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextwp01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextwp01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    // 1. A readOnly: true daemon conversation cannot escape via runner: "claude" or readOnly: false.
+    const roParent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+      writePolicy: {
+        readOnly: true,
+        writableRoots: [],
+        shell: "deny",
+        readOnlyTools: ["context_recall"],
+      },
+    });
+    await client!.submit({ conversationId: roParent.id, content: "ro-escape-claude" });
+    const r1 = await client!.wait(roParent.id, 15_000);
+    expect(r1.status).toBe("done");
+    expect(r1.text).toMatch(/ERR:.*Write confinement/i);
+    expect(fs.existsSync(claudeMarker)).toBe(false);
+
+    await client!.submit({ conversationId: roParent.id, content: "ro-escape-writable" });
+    const r2 = await client!.wait(roParent.id, 15_000);
+    expect(r2.status).toBe("done");
+    expect(r2.text).toMatch(/ERR:.*read-only/i);
+
+    await client!.submit({ conversationId: roParent.id, content: "ro-escape-durable-writable" });
+    const r2b = await client!.wait(roParent.id, 15_000);
+    expect(r2b.status).toBe("done");
+    expect(r2b.text).toMatch(/ERR:.*read-only/i);
+
+    // 2. Spawning runner: "pi" from a readOnly parent propagates parentWritePolicy (without widening readOnlyTools)
+    // to both PI_FABRIC_LAUNCH_WRITE_POLICY and child PI_FABRIC_WRITE_POLICY + write-guard extension.
+    await client!.submit({ conversationId: roParent.id, content: "ro-spawn-pi" });
+    const r3 = await client!.wait(roParent.id, 20_000);
+    expect(r3.status).toBe("done");
+    expect(r3.text).toContain("completed");
+
+    // 3. An unconfined daemon conversation requesting { readOnly: true, shell: "unconfined" } forwards those fields
+    // and populates readOnlyTools from global capture.risks (excluding known mutators like write).
+    const unconfinedParent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    await client!.submit({ conversationId: unconfinedParent.id, content: "unconfined-spawn-ro-pi" });
+    const r4 = await client!.wait(unconfinedParent.id, 20_000);
+    expect(r4.status).toBe("done");
+    expect(r4.text).toContain("completed");
+
+    const wrapperEntries = fs
+      .readFileSync(wrapperLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { launchWritePolicy: string | null });
+    const piEntries = fs
+      .readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { writePolicy: string | null; hasWriteGuardExt: boolean });
+    expect(wrapperEntries).toHaveLength(2);
+    expect(piEntries).toHaveLength(2);
+
+    // First spawn (inherited from roParent): exact parentWritePolicy, NOT widened with extra_host_reader.
+    expect(JSON.parse(wrapperEntries[0]!.launchWritePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny",
+      readOnlyTools: ["context_recall"],
+    });
+    expect(JSON.parse(piEntries[0]!.writePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny",
+      readOnlyTools: ["context_recall"],
+    });
+    expect(piEntries[0]!.hasWriteGuardExt).toBe(true);
+
+    // Second spawn (unconfined parent requesting readOnly + shell: unconfined): forwards fields + capture.risks readOnlyTools.
+    expect(JSON.parse(wrapperEntries[1]!.launchWritePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall", "extra_host_reader"],
+    });
+    expect(JSON.parse(piEntries[1]!.writePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall", "extra_host_reader"],
+    });
+    expect(piEntries[1]!.hasWriteGuardExt).toBe(true);
+  }, 45_000);
 });
