@@ -17,7 +17,15 @@ import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { AgentManager } from "../src/agents/manager.js";
 import { checkedSeed, completedBranchPrefix, snippetTask } from "../src/agents/fork-seed.js";
 import { writeForkSession } from "../src/agents/handoff.js";
-import fabricWriteGuard, { readWritePolicy, writePolicyDenial } from "../src/agents/write-guard.js";
+import { DaemonWorkspaceCache } from "../src/daemon/repo-index.js";
+import { CapturedToolCatalog } from "../src/capture/catalog.js";
+import { CapturedToolsProvider } from "../src/providers/captured-tools-provider.js";
+import fabricWriteGuard, {
+  isGuardedContainerTool,
+  isReadOnlyTool,
+  readWritePolicy,
+  writePolicyDenial,
+} from "../src/agents/write-guard.js";
 import { readAgentLineage, resolveChildWritePolicy } from "../src/agents/child-env.js";
 import { PiToolsProvider } from "../src/providers/pi-tools-provider.js";
 import { parseWorkerOptions } from "../src/worker/options.js";
@@ -202,8 +210,98 @@ describe("write guard", () => {
     }
 
     // Explicitly allowlisted read-only tools remain permitted.
-    for (const allowedTool of ["read", "grep", "find", "ls", "anchor_grep", "fabric_exec", "load_skill", "ask"]) {
+    for (const allowedTool of [
+      "read",
+      "grep",
+      "find",
+      "ls",
+      "anchor_grep",
+      "fabric_exec",
+      "load_skill",
+      "ask",
+      "stack_compose",
+      "stack_find",
+      "stack_run_program",
+      "stack_why",
+      "fovea_sketch",
+      "fovea_focus",
+      "fovea_dwell",
+      "fovea_impact",
+    ]) {
       expect(writePolicyDenial(ro, allowedTool, { path: "file.ts" }, root)).toBeUndefined();
+    }
+    // Mutating stack tools remain refused under readOnly: true.
+    expect(writePolicyDenial(ro, "stack_propose", { reason: "x" }, root)).toMatch(/read-only/);
+  });
+
+  it("honors declared readOnlyTools without ever allowing built-in or file mutators", async () => {
+    const root = tempRoot("pi-fabric-guard-declared-ro-");
+    const ro = {
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny" as const,
+      readOnlyTools: [
+        "context_recall",
+        "custom_reader",
+        // Adversarial smuggling attempts must still fail closed.
+        "write",
+        "edit",
+        "replace",
+        "replace_match",
+        "insert",
+        "copy",
+        "move",
+        "undo_last_change",
+        "bash",
+        "powershell",
+      ],
+    };
+
+    expect(writePolicyDenial(ro, "context_recall", {}, root)).toBeUndefined();
+    expect(writePolicyDenial(ro, "custom_reader", {}, root)).toBeUndefined();
+    expect(isReadOnlyTool("custom_reader", ro.readOnlyTools)).toBe(true);
+
+    for (const mutator of [
+      "write",
+      "edit",
+      "replace",
+      "replace_match",
+      "insert",
+      "copy",
+      "move",
+      "undo_last_change",
+    ]) {
+      expect(writePolicyDenial(ro, mutator, { path: "file.ts" }, root)).toMatch(/read-only/);
+      expect(isReadOnlyTool(mutator, ro.readOnlyTools)).toBe(false);
+    }
+    for (const shell of ["bash", "powershell"]) {
+      expect(writePolicyDenial(ro, shell, { command: "true" }, root)).toMatch(/shell/);
+      expect(isReadOnlyTool(shell, ro.readOnlyTools)).toBe(false);
+    }
+    expect(writePolicyDenial(ro, "unknown_mutator", {}, root)).toMatch(/read-only/);
+
+    expect(isGuardedContainerTool("fabric_exec")).toBe(true);
+    expect(isGuardedContainerTool("stack_run_program")).toBe(true);
+    expect(isGuardedContainerTool("stack_compose")).toBe(false);
+    expect(isGuardedContainerTool("stack_find")).toBe(false);
+    expect(isGuardedContainerTool("read")).toBe(false);
+
+    // DaemonWorkspaceCache keeps cached reads for plain read-only stack tools,
+    // while still invalidating on guarded containers (stack_run_program, fabric_exec) and mutators.
+    const cache = new DaemonWorkspaceCache();
+    try {
+      const repoSpy = vi.spyOn(cache, "invalidateRepo");
+      const fileSpy = vi.spyOn(cache, "invalidateFile");
+      cache.invalidateOnToolMutation(root, "stack_compose", {});
+      cache.invalidateOnToolMutation(root, "stack_find", {});
+      cache.invalidateOnToolMutation(root, "stack_why", {});
+      expect(repoSpy).not.toHaveBeenCalled();
+      expect(fileSpy).not.toHaveBeenCalled();
+      cache.invalidateOnToolMutation(root, "stack_run_program", { name: "gauntlet-quality" });
+      cache.invalidateOnToolMutation(root, "fabric_exec", { code: "return 1" });
+      expect(repoSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      cache.dispose();
     }
   });
 
@@ -255,6 +353,34 @@ describe("write guard", () => {
       .toEqual({ readOnly: true, writableRoots: [], shell: "deny" });
     expect(readWritePolicy(JSON.stringify({ readOnly: false, writableRoots: ["/r"], shell: "unconfined" })))
       .toEqual({ readOnly: false, writableRoots: ["/r"], shell: "unconfined" });
+    expect(
+      readWritePolicy(
+        JSON.stringify({
+          readOnly: true,
+          writableRoots: [],
+          shell: "unconfined",
+          readOnlyTools: ["context_recall", "write", "replace", "read", "context_recall"],
+        }),
+      ),
+    ).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall"],
+    });
+    // Malformed readOnlyTools fails closed to DENY_ALL.
+    for (const bad of [
+      "context_recall",
+      [""],
+      ["bad name"],
+      ["line\nbreak"],
+      [42],
+      Array.from({ length: 257 }, (_, i) => `tool_${i}`),
+    ]) {
+      expect(
+        readWritePolicy(JSON.stringify({ readOnly: true, writableRoots: [], shell: "unconfined", readOnlyTools: bad })),
+      ).toEqual({ readOnly: true, writableRoots: [], shell: "deny" });
+    }
   });
 
   it("registers a blocking tool_call hook only when the env policy is present", () => {
@@ -297,6 +423,72 @@ describe("write guard", () => {
     expect(fs.existsSync(path.join(root, "escape.txt"))).toBe(false);
     await provider.close();
   });
+
+  it("allows stack read-only/container tools and declared readOnlyTools through CapturedToolsProvider while blocking mutators", async () => {
+    const root = tempRoot("pi-fabric-guard-captured-ro-");
+    process.env.PI_FABRIC_WRITE_POLICY = JSON.stringify({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["custom_reader", "replace"],
+    });
+    const ran: string[] = [];
+    const registered = [
+      "stack_compose",
+      "stack_find",
+      "stack_run_program",
+      "custom_reader",
+      "replace",
+      "stack_propose",
+      "custom_mutate",
+    ].map((name) => ({
+      definition: {
+        name,
+        label: name,
+        description: `Tool ${name}`,
+        parameters: { type: "object", properties: {} },
+        execute: async () => {
+          ran.push(name);
+          return { content: [{ type: "text" as const, text: `ok:${name}` }], details: {} };
+        },
+      },
+      sourceInfo: { source: "extension" as const, path: "/ext/test.ts" },
+    }));
+    const runner = {
+      getActiveTools: () => registered.map((r) => r.definition.name),
+      getAllRegisteredTools: () => registered,
+      createContext: () => ({ cwd: root }),
+      emit: async () => undefined,
+      emitToolCall: async () => undefined,
+      emitToolResult: async () => undefined,
+      hasHandlers: () => false,
+    };
+    const catalog = new CapturedToolCatalog();
+    catalog.replace(
+      registered as never,
+      runner as never,
+      DEFAULT_FABRIC_CONFIG.capture,
+      "/ext/own-fabric.ts",
+    );
+    const provider = new CapturedToolsProvider(catalog);
+    const context = {
+      cwd: root,
+      signal: undefined,
+      parentToolCallId: "outer",
+      nestedToolCallId: "nested",
+      extensionContext: { cwd: root },
+      update() {},
+    } as unknown as FabricInvocationContext;
+
+    for (const allowed of ["stack_compose", "stack_find", "stack_run_program", "custom_reader"]) {
+      const result = (await provider.invoke(allowed, {}, context)) as { text: string };
+      expect(result.text).toBe(`ok:${allowed}`);
+    }
+    for (const blocked of ["replace", "stack_propose", "custom_mutate"]) {
+      await expect(provider.invoke(blocked, { path: "file.ts" }, context)).rejects.toThrow(/read-only/);
+    }
+    expect(ran).toEqual(["stack_compose", "stack_find", "stack_run_program", "custom_reader"]);
+  });
 });
 
 describe("child write policy resolution", () => {
@@ -328,6 +520,39 @@ describe("child write policy resolution", () => {
     const readOnlyParent = { readOnly: true, writableRoots: [], shell: "deny" as const };
     expect(() => resolveChildWritePolicy({ readOnly: false }, readOnlyParent, root)).toThrow(/read-only/);
     expect(() => resolveChildWritePolicy({ writableRoots: ["allowed"] }, readOnlyParent, root)).toThrow(/read-only/);
+
+    // Root parent propagates sanitized extraReadOnlyTools (excluding built-ins and mutators).
+    expect(
+      resolveChildWritePolicy(
+        { readOnly: true, shell: "unconfined" },
+        undefined,
+        root,
+        ["context_recall", "write", "replace", "read", "stack_find", "context_status"],
+      ),
+    ).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall", "context_status"],
+    });
+    // Confined parent never widens readOnlyTools from child config.
+    expect(
+      resolveChildWritePolicy({ readOnly: true }, readOnlyParent, root, ["context_recall"]),
+    ).toEqual({ readOnly: true, writableRoots: [], shell: "deny" });
+    const parentWithExtras = {
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined" as const,
+      readOnlyTools: ["context_recall"],
+    };
+    expect(
+      resolveChildWritePolicy({ readOnly: true }, parentWithExtras, root, ["context_recall", "new_tool"]),
+    ).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall"],
+    });
   });
 });
 
@@ -398,6 +623,21 @@ describe("agent manager spawning primitives", () => {
     const secondArgs = launchArgs(runRoot, second.id);
     expect(secondArgs["write-policy"]).toBeUndefined();
     expect(readAgentLineage(secondArgs.lineage)).toMatchObject({ runId: second.id, childIndex: 1 });
+  });
+
+  it("propagates declared readOnlyTools into child write policies while stripping known mutators", async () => {
+    const cwd = tempRoot("pi-fabric-wp7-ro-tools-");
+    const { manager, runRoot } = createManager(cwd, {
+      readOnlyTools: () => ["context_recall", "write", "replace", "stack_compose"],
+    });
+    const run = await manager.run({ task: "inspect", transport: "process", readOnly: true, shell: "unconfined" });
+    const args = launchArgs(runRoot, run.id);
+    expect(JSON.parse(args["write-policy"]!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall"],
+    });
   });
 
   it("grants the routed question tool to Pi children only when dialogs route", async () => {

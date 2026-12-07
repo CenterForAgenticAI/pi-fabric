@@ -13,7 +13,12 @@ import {
   type JsonObject,
   type SignalToken,
 } from "@earendil-works/pi-durable";
-import { isReadOnlyTool, writePolicyDenial, type FabricWritePolicy } from "../agents/write-guard.js";
+import {
+  isGuardedContainerTool,
+  isReadOnlyTool,
+  writePolicyDenial,
+  type FabricWritePolicy,
+} from "../agents/write-guard.js";
 import type { FabricAgentLineage } from "../agents/child-env.js";
 import type { FabricScope } from "../protocol.js";
 import { stepDaemonApproval } from "../verified/daemon.js";
@@ -23,8 +28,11 @@ import type { DaemonWorkspaceCache } from "./repo-index.js";
 const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const CONTEXT_FILE_NAMES = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
 
-/** Fail-closed mutation check: every non-read-only tool (plus fabric_exec) requires approval and cache invalidation. */
-const requiresMutationGuard = (toolName: string): boolean => toolName === "fabric_exec" || !isReadOnlyTool(toolName);
+/** Fail-closed mutation check: every non-read-only tool (plus guarded containers) requires approval and cache invalidation. */
+const requiresMutationGuard = (
+  toolName: string,
+  extraReadOnlyTools?: readonly string[],
+): boolean => isGuardedContainerTool(toolName) || !isReadOnlyTool(toolName, extraReadOnlyTools);
 
 export interface DaemonConversationMeta {
   externalId: string;
@@ -187,7 +195,8 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
           const initial = stepDaemonApproval("None", {
             type: "Request",
             writeDenied: denial !== undefined,
-            requiresApproval: meta.approvalMode === "ask" && requiresMutationGuard(call.name),
+            requiresApproval:
+              meta.approvalMode === "ask" && requiresMutationGuard(call.name, meta.writePolicy?.readOnlyTools),
             isNested: Boolean(call.parent),
           });
           if (initial.action === "Block") {
@@ -234,11 +243,13 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
         afterTool: async (call, result, api, context) => {
           if (callbacks.workspaceCache && requiresMutationGuard(call.name)) {
             const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
-            callbacks.workspaceCache.invalidateOnToolMutation(
-              meta?.cwd || process.cwd(),
-              call.name,
-              call.arguments as Record<string, unknown> | undefined,
-            );
+            if (requiresMutationGuard(call.name, meta?.writePolicy?.readOnlyTools)) {
+              callbacks.workspaceCache.invalidateOnToolMutation(
+                meta?.cwd || process.cwd(),
+                call.name,
+                call.arguments as Record<string, unknown> | undefined,
+              );
+            }
           }
           return result;
         },

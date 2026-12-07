@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { isReadOnlyTool } from "../agents/write-guard.js";
+import { isGuardedContainerTool, isReadOnlyTool } from "../agents/write-guard.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
 const MAX_READ_CACHE_ENTRIES = 1_024;
@@ -436,7 +436,7 @@ export class DaemonWorkspaceCache {
 
   /** Hook called by `ToolTask.afterTool` whenever a mutating tool executes in the daemon. */
   invalidateOnToolMutation(cwd: string, toolName: string, args: Record<string, unknown> | undefined): void {
-    if (toolName !== "fabric_exec" && isReadOnlyTool(toolName)) return;
+    if (!isGuardedContainerTool(toolName) && isReadOnlyTool(toolName)) return;
     if (
       toolName === "write" ||
       toolName === "edit" ||
