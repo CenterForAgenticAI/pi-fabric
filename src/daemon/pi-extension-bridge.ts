@@ -64,6 +64,7 @@ import {
 } from "../protocol.js";
 import {
   discoverAndClassifyPiExtensions,
+  isHeadlessExcludedExtension,
   type ClassifiedPiExtension,
 } from "./extension-classifier.js";
 import {
@@ -676,6 +677,7 @@ function createScopedExtensionApi(params: {
   onSetSessionName?: (name: string) => void;
   onGetSessionName?: () => string | undefined;
   getAllToolNames: () => string[];
+  getActiveToolNames?: () => string[];
 }): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
   const handlers = new Map<string, HandlerFn[]>();
   const tools = new Map<string, RegisteredTool>();
@@ -814,7 +816,7 @@ function createScopedExtensionApi(params: {
         child.on("error", (err) => resolve({ stdout, stderr: err.message, code: 1, killed: false }));
       });
     },
-    getActiveTools: () => params.getAllToolNames(),
+    getActiveTools: () => (params.getActiveToolNames ?? params.getAllToolNames)(),
     getAllTools: () => params.getAllToolNames().map((name) => ({ name, description: "" })),
     setActiveTools(toolNames: string[]): void {
       params.onSetActiveTools?.(toolNames);
@@ -886,6 +888,7 @@ export async function createPiExtensionBridge(
     const resolved = path.isAbsolute(explicitPath)
       ? explicitPath
       : path.resolve(options.defaultCwd, explicitPath);
+    if (isHeadlessExcludedExtension(explicitPath, resolved)) continue;
     scopedFilePaths.add(resolved);
   }
 
@@ -989,7 +992,15 @@ export async function createPiExtensionBridge(
   //    - slash commands!
   const providerShardInstances: ScopedExtensionInstance[] = [];
   const scopedFactories: LoadedPiFactory[] = [];
+  const isToolDefaultActive = (def: ToolDefinition): boolean =>
+    (def as { defaultActive?: boolean }).defaultActive !== false;
   const discoveredTools = new Map<string, RegisteredTool>();
+  const getActiveToolNames = (): string[] => [
+    ...options.builtInTools.keys(),
+    ...[...discoveredTools.entries()]
+      .filter(([, tool]) => isToolDefaultActive(tool.definition))
+      .map(([name]) => name),
+  ];
   const discoveredCommands = new Map<string, BridgedCommandInfo>();
   const discoveredShortcuts = new Map<string, DaemonShortcutInfo>();
   const probeInstances: ScopedExtensionInstance[] = [];
@@ -1013,6 +1024,7 @@ export async function createPiExtensionBridge(
       onAppendEntry: () => {},
       onSendMessage: () => {},
       getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+      getActiveToolNames,
     });
     try {
       await item.factory(api);
@@ -1060,8 +1072,9 @@ export async function createPiExtensionBridge(
     if ((instance.handlers.get("tool_execution_update")?.length ?? 0) > 0) {
       hasToolExecutionUpdateHandlers = true;
     }
+    const hasActiveTools = [...instance.tools.values()].some((tool) => isToolDefaultActive(tool.definition));
     const hasToolsOrCommands =
-      instance.tools.size > 0 ||
+      hasActiveTools ||
       instance.commands.size > 0 ||
       instance.shortcuts.size > 0 ||
       instance.markdownTransformers.length > 0;
@@ -1629,6 +1642,7 @@ export async function createPiExtensionBridge(
           }
         },
         getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+        getActiveToolNames,
       });
       try {
         await item.factory(api);
@@ -1947,6 +1961,9 @@ export async function createPiExtensionBridge(
 
   for (const [toolName, registered] of discoveredTools) {
     const def = registered.definition;
+    // Honor Pi's `defaultActive: false`: inactive / display-only tools never enter
+    // headless daemon tool registries, `agent.callable`, or `fabric_exec`.
+    if (!isToolDefaultActive(def)) continue;
     const builtIn = options.builtInTools.get(toolName);
     if (builtIn) {
       overriddenToolNames.push(toolName);
