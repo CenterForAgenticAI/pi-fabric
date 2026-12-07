@@ -20,6 +20,7 @@ import type {
 import type { AgentManager } from "../agents/manager.js";
 import type { FabricAgentRunner, FabricConfig } from "../config.js";
 import type { FabricThinking } from "../thinking.js";
+import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
 import type { FabricDurableProvider } from "../durable-extension.js";
 import {
   decideDaemonAuth,
@@ -396,7 +397,10 @@ async function spawnRemoteShard(options: {
       if (!pending) return;
       pendingRpc.delete(Number(msg.id));
       if (msg.ok) pending.resolve(msg.result);
-      else pending.reject(new Error(String(msg.error ?? "Shard RPC failed")));
+      else {
+        const text = String(msg.error ?? "Shard RPC failed");
+        pending.reject(msg.refusal === true ? new FabricDurableRefusal(text) : new Error(text));
+      }
       return;
     }
     if (msg.type === "bridge_req") {
@@ -431,7 +435,15 @@ async function spawnRemoteShard(options: {
       };
       void handleBridge().then(
         (result) => child.connected && child.send({ type: "bridge_res", id, ok: true, result }),
-        (error) => child.connected && child.send({ type: "bridge_res", id, ok: false, error: error instanceof Error ? error.message : String(error) }),
+        (error) =>
+          child.connected &&
+          child.send({
+            type: "bridge_res",
+            id,
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+            ...(isFabricDurableRefusal(error) ? { refusal: true } : {}),
+          }),
       );
       return;
     }
@@ -772,7 +784,7 @@ export class FabricDaemonServer {
     return {
       spawnAgent: async (parentMeta, request) => {
         const task = typeof request.task === "string" ? request.task : "";
-        if (!task.trim()) throw new Error("agents.spawn requires a non-empty task");
+        if (!task.trim()) throw new FabricDurableRefusal("agents.spawn requires a non-empty task");
         const targetCwd = typeof request.cwd === "string" ? path.resolve(parentMeta.cwd, request.cwd) : parentMeta.cwd;
         const requestedRunner =
           typeof request.runner === "string" && request.runner.trim() ? request.runner.trim() : undefined;
@@ -1006,7 +1018,7 @@ export class FabricDaemonServer {
 
   async #shardForConversation(idOrPrefix: string): Promise<{ shard: ShardHandle; summary: DaemonConversationSummary }> {
     const summary = this.#indexDb.resolve(idOrPrefix);
-    if (!summary) throw new Error(`Unknown daemon conversation: ${idOrPrefix}`);
+    if (!summary) throw new FabricDurableRefusal(`Unknown daemon conversation: ${idOrPrefix}`);
     const shard = await this.#ensureShard(summary.shardId);
     return { shard, summary };
   }

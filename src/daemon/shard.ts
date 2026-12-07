@@ -65,7 +65,9 @@ import {
   asJsonObject,
   createDaemonPolicyExtension,
   DaemonApprovalSignal,
+  FabricCountersDoc,
   FabricMetaDoc,
+  readFabricCounters,
   readFabricMeta,
   toFabricMetaJson,
   type DaemonConversationMeta,
@@ -620,6 +622,10 @@ export class DaemonShard {
     const codingExtensions = options.replaceCodingTools ? [] : createDaemonCodingExtensions({ workspaceCache });
     const policyExtension = createDaemonPolicyExtension({
       workspaceCache,
+      commitTx: async (change, context) => {
+        if (!harnessRef) return;
+        await harnessRef.commit(change, context);
+      },
       onApprovalRequested: (approval) => {
         options.bridge.onApprovalRequested(approval);
         const durableId = externalToDurable.get(approval.conversationId);
@@ -911,11 +917,11 @@ export class DaemonShard {
       }
     }
     if (durableId === undefined) {
-      throw new Error(`Conversation not found on shard ${this.shardId}: ${externalId}`);
+      throw new FabricDurableRefusal(`Conversation not found on shard ${this.shardId}: ${externalId}`);
     }
     const conversation = await this.#harness.conversation(durableId, BACKGROUND_CONTEXT);
     if (!conversation) {
-      throw new Error(`Durable conversation missing on shard ${this.shardId}: ${externalId}`);
+      throw new FabricDurableRefusal(`Durable conversation missing on shard ${this.shardId}: ${externalId}`);
     }
     const meta = readFabricMeta(await this.#harness.snapshot(FabricMetaDoc, conversation.id, BACKGROUND_CONTEXT)) ?? {
       externalId,
@@ -1061,11 +1067,16 @@ export class DaemonShard {
 
   async getConversationSummary(externalId: string): Promise<DaemonConversationSummary> {
     const { conversation, meta } = await this.#resolveConversation(externalId);
-    const [agent, live, usage] = await Promise.all([
+    const [agent, live, usage, rawCounters] = await Promise.all([
       conversation.agent(BACKGROUND_CONTEXT),
       this.#harness.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT),
       this.#harness.snapshot(UsageDoc, conversation.id, BACKGROUND_CONTEXT),
+      this.#harness.snapshot(FabricCountersDoc, conversation.id, BACKGROUND_CONTEXT),
     ]);
+    const counters = readFabricCounters(rawCounters);
+    const inFlightTools = (live?.tools ?? []).filter((t) => t.status !== "done").length;
+    const turns = Math.max(counters.turns, live?.run?.turns ?? 0);
+    const toolCalls = counters.toolCalls + inFlightTools;
     let status: DaemonConversationStatus = "idle";
     if (live?.run) {
       const sleeping = live.tools?.some((t) => t.status === "sleeping");
@@ -1089,8 +1100,8 @@ export class DaemonShard {
       ...(formattedAgentModel ? { model: formattedAgentModel } : {}),
       ...(agent.thinkingLevel ? { thinking: agent.thinkingLevel } : {}),
       fullCodeMode: meta.fullCodeMode,
-      turns: live?.run?.turns ?? 0,
-      toolCalls: live?.tools?.length ?? 0,
+      turns,
+      toolCalls,
       usage: summarizeUsage(usage),
       ...(live?.runFailure ? { lastError: live.runFailure.detail ?? live.runFailure.reason } : {}),
       createdAt: meta.createdAt,
@@ -1378,7 +1389,7 @@ export class DaemonShard {
         BACKGROUND_CONTEXT,
       );
       if (decision.cancel) {
-        throw new Error("Fork cancelled by extension");
+        throw new FabricDurableRefusal("Fork cancelled by extension");
       }
       const treeDecision = await this.#piBridge.emitSessionBeforeTree(
         conversation.id,
@@ -1387,7 +1398,7 @@ export class DaemonShard {
         BACKGROUND_CONTEXT,
       );
       if (treeDecision.cancel) {
-        throw new Error("Tree navigation cancelled by extension");
+        throw new FabricDurableRefusal("Tree navigation cancelled by extension");
       }
     }
     const forkedExternalId = newId?.trim() || randomUUID().replaceAll("-", "");
