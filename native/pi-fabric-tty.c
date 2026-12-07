@@ -887,6 +887,17 @@ static int ensure_connected_shard(
                         if (log_fd > 2) close(log_fd);
                     }
                     (void)setenv("FORCE_COLOR", "3", 1);
+                    static const char *const PANE_ATTACHMENT_ENV_VARS[] = {
+                        "HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
+                        "HERDR_SOCKET_PATH", "HERDR_CLIENT_SOCKET_PATH", "HC_TERMINAL_ID",
+                        "HC_TERMINAL_SOCKET", "PI_HERDR_HANDOFF", "PI_HERDR_HANDOFF_FILE",
+                        "TMUX_PANE"
+                    };
+                    for (size_t pane_i = 0u;
+                         pane_i < sizeof(PANE_ATTACHMENT_ENV_VARS) / sizeof(PANE_ATTACHMENT_ENV_VARS[0]);
+                         pane_i++) {
+                        (void)unsetenv(PANE_ATTACHMENT_ENV_VARS[pane_i]);
+                    }
 
                     char shard_str[16];
                     char max_shards_str[16];
@@ -1221,7 +1232,9 @@ static const char *const WINDOW_ENV_NAMES[] = {
     "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "TERM_SESSION_ID",
     "ITERM_SESSION_ID", "WINDOWID", "WT_SESSION", "TMUX", "TMUX_PANE", "STY", "WINDOW",
     "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "WEZTERM_PANE", "WEZTERM_UNIX_SOCKET",
-    "KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"
+    "KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+    "HERDR_ENV", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID",
+    "HERDR_SOCKET_PATH", "HERDR_CLIENT_SOCKET_PATH", "HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"
 };
 #define WINDOW_ENV_BUILTIN_COUNT (sizeof(WINDOW_ENV_NAMES) / sizeof(WINDOW_ENV_NAMES[0]))
 
