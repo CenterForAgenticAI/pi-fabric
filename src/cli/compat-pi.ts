@@ -604,6 +604,7 @@ export async function createDurableInteractiveRuntime(
             normalizeContext: piAi.normalizeContext,
             clampThinkingLevel: piAi.clampThinkingLevel,
             ModelsError: piAi.ModelsError,
+            createModels: piAi.createModels,
             ...(piAiCompat ? { getApiProvider: piAiCompat.getApiProvider } : {}),
           })
         : undefined;

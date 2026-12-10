@@ -664,6 +664,7 @@ export default function (pi) {
       normalizeContext: piAi.normalizeContext,
       clampThinkingLevel: piAi.clampThinkingLevel,
       ModelsError: piAi.ModelsError,
+      createModels: piAi.createModels,
     };
     const overlay1 = createWindowModelRuntime(sharedBase, helpers);
     const overlay2 = createWindowModelRuntime(sharedBase, helpers);
@@ -828,5 +829,134 @@ export default function (pi) {
     }
     expect(w2.output()).toContain("HANDLER_TAG:win-beta");
     expect(w2.output()).not.toContain("HANDLER_TAG:win-alpha");
+  });
+
+  it("resolves stored OAuth credentials for extension-registered providers inside InteractiveHostServer", async () => {
+    const root = makeTempDir("pf-ui-host-oauth-ext-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "rt");
+    const cwd1 = path.join(root, "win-one");
+    const cwd2 = path.join(root, "win-two");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(cwd1, { recursive: true });
+    fs.mkdirSync(cwd2, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(agentDir, "auth.json"),
+      JSON.stringify({
+        "oauth-slot-1": {
+          type: "oauth",
+          access: "tok-host-oauth-42",
+          refresh: "ref-host-oauth-42",
+          expires: Date.now() + 3_600_000,
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    const extPath = path.join(root, "oauth-logical-ext.mjs");
+    fs.writeFileSync(
+      extPath,
+      `import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+export default function (pi) {
+  let activeRegistry;
+  pi.on("session_start", (_ev, ctx) => {
+    activeRegistry = ctx.modelRegistry;
+  });
+  const modelSpec = {
+    id: "slot-model",
+    name: "Slot Model",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 64000,
+    maxTokens: 2048,
+  };
+  pi.registerProvider("oauth-slot-1", {
+    baseUrl: "https://api.example.test",
+    api: "oauth-slot-api",
+    models: [modelSpec],
+    oauth: {
+      name: "OAuth Slot 1",
+      isSubscription: true,
+      login: async () => ({ access: "unused", refresh: "unused", expires: Date.now() + 3600000 }),
+      refreshToken: async (cred) => cred,
+      getApiKey: (cred) => cred.access,
+    },
+  });
+  pi.registerProvider("unified-test", {
+    apiKey: "logical-placeholder",
+    baseUrl: "https://logical.example.test",
+    api: "unified-test-api",
+    models: [{ ...modelSpec, id: "smart", name: "Smart" }],
+    streamSimple(model) {
+      const stream = createAssistantMessageEventStream();
+      void (async () => {
+        const slotModel = activeRegistry.find("oauth-slot-1", "slot-model");
+        const resolved = slotModel ? await activeRegistry.getApiKeyAndHeaders(slotModel) : { ok: false, error: "missing model" };
+        const text = resolved.ok && resolved.apiKey
+          ? "RESOLVED_OAUTH:" + resolved.apiKey
+          : "OAUTH_FAILED:" + (resolved.ok ? "no-api-key" : resolved.error);
+        stream.push({
+          type: "done",
+          reason: "stop",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text }],
+            api: model.api,
+            provider: model.provider,
+            model: model.id,
+            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          },
+        });
+      })();
+      return stream;
+    },
+  });
+}
+`,
+    );
+
+    const server = await InteractiveHostServer.start({
+      agentDir,
+      runtimeDir,
+      buildHash: "test-oauth-ext",
+      idleExitMs: 0,
+      skipPrewarm: true,
+      modelRuntimeFactory: async (dir) => createOfflineModelRuntime(dir),
+    });
+    cleanup.push(() => server.close());
+
+    const flags = [
+      "--no-extensions",
+      "-e",
+      extPath,
+      "--no-mcp",
+      "--no-skills",
+      "--no-themes",
+      "--offline",
+      "--provider",
+      "unified-test",
+      "--model",
+      "smart",
+      "--no-session",
+    ];
+    const w1 = await attachWindow(server, { cwd: cwd1, argv: flags });
+    const w2 = await attachWindow(server, { cwd: cwd2, argv: flags });
+
+    w1.client.send({ type: "input", data: "ping w1\r" });
+    w2.client.send({ type: "input", data: "ping w2\r" });
+    const deadline = Date.now() + 10_000;
+    while (
+      (!(w1.output().includes("RESOLVED_OAUTH:") || w1.output().includes("OAUTH_FAILED:")) ||
+        !(w2.output().includes("RESOLVED_OAUTH:") || w2.output().includes("OAUTH_FAILED:"))) &&
+      Date.now() < deadline
+    ) {
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    expect(w1.output()).toContain("RESOLVED_OAUTH:tok-host-oauth-42");
+    expect(w2.output()).toContain("RESOLVED_OAUTH:tok-host-oauth-42");
   });
 });
