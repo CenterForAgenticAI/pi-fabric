@@ -545,6 +545,52 @@ async function loadNativeDurableExtensions(
 }
 
 /**
+ * Runtime members that are loader/runner plumbing rather than session actions.
+ * `createExtensionRuntime()` starts every action as a "not initialized" thrower;
+ * the Pi runner replaces them in `bindCore()`. The bridge has no runner, so it
+ * performs that binding itself, delegating each remaining function to the
+ * caller's scoped `ExtensionAPI`.
+ */
+const EXTENSION_RUNTIME_PLUMBING: ReadonlySet<string> = new Set([
+  "assertActive",
+  "invalidate",
+  "trackEventBusSubscription",
+  "reportError",
+  "createContext",
+  "refreshTools",
+  "registerProvider",
+  "registerNativeProvider",
+  "unregisterProvider",
+  "registerVirtualModel",
+  "unregisterVirtualModel",
+]);
+
+/**
+ * Bind every action method of a loader-created extension runtime to the caller's
+ * bridged `pi`, so `pi.getCommands()`, `pi.appendEntry()`, etc. called by the
+ * loaded extension at run time reach the bridged API instead of throwing
+ * "Extension runtime not initialized". Generic over the runtime's own members so
+ * actions added by newer Pi releases are covered; an action the bridged `pi`
+ * lacks fails with a clear error naming it.
+ */
+function bindExtensionRuntimeActions(runtime: ExtensionRuntime, pi: ExtensionAPI): void {
+  const target = runtime as unknown as Record<string, unknown>;
+  const source = pi as unknown as Record<string, unknown>;
+  for (const [name, value] of Object.entries(target)) {
+    if (typeof value !== "function" || EXTENSION_RUNTIME_PLUMBING.has(name)) continue;
+    target[name] = (...args: unknown[]) => {
+      const action = source[name];
+      if (typeof action !== "function") {
+        throw new Error(
+          `Extension runtime action "${name}" is not available in the daemon extension bridge.`,
+        );
+      }
+      return (action as (...a: unknown[]) => unknown).apply(pi, args);
+    };
+  }
+}
+
+/**
  * Load a Pi `ExtensionAPI` module ONCE per shard and return its `ExtensionFactory`
  * function (cached in memory so per-conversation instantiation costs ~0.02 ms).
  */
@@ -604,6 +650,7 @@ async function loadPiFactoryFromFile(
     if (res.errors.length > 0) {
       throw new Error(res.errors.map((e) => e.error).join("; "));
     }
+    bindExtensionRuntimeActions(rt, pi);
     for (const reg of rt.pendingProviderRegistrations) {
       pi.registerProvider(reg.name, reg.config);
     }
