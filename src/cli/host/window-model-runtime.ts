@@ -6,17 +6,23 @@ import type {
   AssistantMessage,
   AssistantMessageEventStream,
   AuthCheck,
+  AuthInteraction,
   AuthOperationOptions,
   AuthResult,
+  AuthType,
   ClassifierApi,
   ClassifierContext,
   ClassifierModel,
   ClassifierResult,
   Context,
+  Credential,
+  CredentialInfo,
+  CredentialStore,
   DeferredHandle,
   ImageApi,
   ImageModel,
   ImagesContext,
+  LoginOptions,
   Message,
   Model,
   ModelsApiStreamOptions,
@@ -57,7 +63,29 @@ export interface WindowModelRuntimeHelpers {
   normalizeContext: typeof import("@earendil-works/pi-ai").normalizeContext;
   clampThinkingLevel: typeof import("@earendil-works/pi-ai").clampThinkingLevel;
   ModelsError: typeof ModelsErrorType;
+  createModels: typeof import("@earendil-works/pi-ai").createModels;
   getApiProvider?: typeof import("@earendil-works/pi-ai/compat").getApiProvider;
+  credentials?: CredentialStore;
+}
+
+function isCredentialStore(value: unknown): value is CredentialStore {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as CredentialStore).read === "function" &&
+    typeof (value as CredentialStore).list === "function" &&
+    typeof (value as CredentialStore).modify === "function" &&
+    typeof (value as CredentialStore).delete === "function"
+  );
+}
+
+function resolveBackingCredentials(
+  base: ModelRuntime,
+  helpers: WindowModelRuntimeHelpers,
+): CredentialStore | undefined {
+  if (helpers.credentials) return helpers.credentials;
+  const baseCredentials = Reflect.get(base as object, "credentials");
+  return isCredentialStore(baseCredentials) ? baseCredentials : undefined;
 }
 
 const VIRTUAL_MODEL_API = "pi-virtual" as Api;
@@ -317,7 +345,15 @@ export function createWindowModelRuntime(
   base: ModelRuntime,
   helpers: WindowModelRuntimeHelpers,
 ): ModelRuntime {
-  const { isModelType, lazyStream, normalizeContext, clampThinkingLevel, ModelsError, getApiProvider } = helpers;
+  const {
+    isModelType,
+    lazyStream,
+    normalizeContext,
+    clampThinkingLevel,
+    ModelsError,
+    createModels,
+    getApiProvider,
+  } = helpers;
 
   const extensionConfigs = new Map<string, ProviderConfigInput>();
   const nativeProviders = new Map<string, Provider>();
@@ -330,8 +366,56 @@ export function createWindowModelRuntime(
   const composedProviders = new Map<string, Provider>();
   const compositionErrors = new Map<string, string>();
   const localConfigured = new Set<string>();
+  const localStoredProviders = new Set<string>();
   const localAuth = new Map<string, AuthCheck | undefined>();
   const localRuntimeApiKeys = new Map<string, string>();
+  const pendingCredentialModifications = new Set<Promise<void>>();
+
+  const backingCredentials = resolveBackingCredentials(base, helpers);
+  const windowCredentials: CredentialStore = {
+    async read(providerId, options) {
+      options?.signal?.throwIfAborted();
+      const runtimeKey = localRuntimeApiKeys.get(providerId);
+      if (runtimeKey) {
+        return { type: "api_key", key: runtimeKey };
+      }
+      return backingCredentials ? backingCredentials.read(providerId, options) : undefined;
+    },
+    async list(options) {
+      const baseEntries = backingCredentials ? await backingCredentials.list(options) : [];
+      options?.signal?.throwIfAborted();
+      const entries = new Map<string, CredentialInfo>(
+        baseEntries.map((entry) => [entry.providerId, entry]),
+      );
+      for (const providerId of localRuntimeApiKeys.keys()) {
+        entries.set(providerId, { providerId, type: "api_key" });
+      }
+      return [...entries.values()];
+    },
+    modify(providerId, fn, options) {
+      if (!backingCredentials) {
+        return Promise.reject(
+          new ModelsError("auth", `Credential store is unavailable for ${providerId}`),
+        );
+      }
+      const modification = backingCredentials.modify(providerId, fn, options);
+      const pending = modification.then(
+        () => undefined,
+        () => undefined,
+      );
+      pendingCredentialModifications.add(pending);
+      void pending.finally(() => pendingCredentialModifications.delete(pending));
+      return modification;
+    },
+    async delete(providerId, options) {
+      options?.signal?.throwIfAborted();
+      if (backingCredentials) {
+        await backingCredentials.delete(providerId, options);
+      }
+      localRuntimeApiKeys.delete(providerId);
+    },
+  };
+  const localModels = createModels({ credentials: windowCredentials });
 
   const hasLocalProvider = (providerId: string): boolean => composedProviders.has(providerId);
   const isProviderHidden = (providerId: string): boolean =>
@@ -545,6 +629,11 @@ export function createWindowModelRuntime(
       },
       getModels: () => getAllModels().filter((m): m is Model<Api> => isModelType(m, "chat")),
       getAllModels,
+      ...(ext.refreshModels || ext.oauth?.modifyModels
+        ? {}
+        : baseProvider?.refreshModelsAuth
+          ? { refreshModelsAuth: baseProvider.refreshModelsAuth }
+          : {}),
       ...(baseProvider?.refreshModels || ext.refreshModels || ext.oauth?.modifyModels
         ? {
             refreshModels: async (context: RefreshModelsContext) => {
@@ -606,6 +695,7 @@ export function createWindowModelRuntime(
 
     if (!ext && !native && virtuals.length === 0) {
       composedProviders.delete(providerId);
+      localModels.deleteProvider(providerId);
       compositionErrors.delete(providerId);
       return undefined;
     }
@@ -628,15 +718,51 @@ export function createWindowModelRuntime(
     }
 
     const withVirtuals = mergeVirtualModelsIntoProvider(providerId, provider, virtuals, isModelType);
-    if (withVirtuals) composedProviders.set(providerId, withVirtuals);
-    else composedProviders.delete(providerId);
+    if (withVirtuals) {
+      composedProviders.set(providerId, withVirtuals);
+      localModels.setProvider(withVirtuals);
+    } else {
+      composedProviders.delete(providerId);
+      localModels.deleteProvider(providerId);
+    }
     return withVirtuals;
   };
 
   const markProvisionalLocalAuth = (providerId: string): void => {
+    const provider = composedProviders.get(providerId);
+    if (!provider) {
+      localConfigured.delete(providerId);
+      localAuth.delete(providerId);
+      localStoredProviders.delete(providerId);
+      return;
+    }
     if (localRuntimeApiKeys.has(providerId)) {
+      if (provider.auth.apiKey) {
+        localConfigured.add(providerId);
+        localAuth.set(providerId, { type: "api_key", source: "runtime" });
+      } else {
+        localConfigured.delete(providerId);
+        localAuth.delete(providerId);
+      }
+      return;
+    }
+    const baseStatus = base.getProviderAuthStatus(providerId);
+    const hasStored = localStoredProviders.has(providerId) || baseStatus.source === "stored";
+    if (hasStored) {
+      localStoredProviders.add(providerId);
+      const provisionalType =
+        provider.auth.oauth && (!provider.auth.apiKey || base.isUsingOAuth(providerId))
+          ? "oauth"
+          : "api_key";
       localConfigured.add(providerId);
-      localAuth.set(providerId, { type: "api_key", source: "runtime" });
+      const existing = localAuth.get(providerId);
+      const existingCompatible =
+        existing &&
+        ((existing.type === "oauth" && Boolean(provider.auth.oauth)) ||
+          (existing.type === "api_key" && Boolean(provider.auth.apiKey)));
+      if (!existingCompatible) {
+        localAuth.set(providerId, { type: provisionalType, source: "configured provider" });
+      }
       return;
     }
     const ext = extensionConfigs.get(providerId);
@@ -657,44 +783,35 @@ export function createWindowModelRuntime(
     }
     if (!overridesAuth(providerId) && base.hasConfiguredAuth(providerId)) {
       localConfigured.add(providerId);
+      if (base.isUsingOAuth(providerId) && !localAuth.get(providerId)) {
+        localAuth.set(providerId, { type: "oauth", source: "OAuth" });
+      }
       return;
     }
-    if (base.getProviderAuthStatus(providerId).source === "stored" && base.hasConfiguredAuth(providerId)) {
-      localConfigured.add(providerId);
-    }
+    localConfigured.delete(providerId);
+    localAuth.delete(providerId);
   };
 
-  const authCtx = (overrides?: ModelRuntimeAuthOverrides) => ({
-    env: async (name: string): Promise<string | undefined> => resolveEnvVar(name, overrides?.env),
-  });
-
   const resolveLocalAuth = async (
-    providerId: string,
+    providerOrModel: string | AnyModel,
     overrides?: ModelRuntimeAuthOverrides,
   ): Promise<AuthResult | undefined> => {
+    const providerId = typeof providerOrModel === "string" ? providerOrModel : providerOrModel.provider;
     const provider = composedProviders.get(providerId);
     if (!provider) return undefined;
 
-    const runtimeKey = overrides?.apiKey ?? localRuntimeApiKeys.get(providerId);
-    const ext = extensionConfigs.get(providerId);
-    if (runtimeKey !== undefined) {
-      const headers = resolveHeadersOrThrow(ext?.headers, `provider "${providerId}"`, overrides?.env);
-      return {
-        auth: withConfiguredAuth({ apiKey: runtimeKey }, headers, ext?.authHeader ?? false),
-        source: overrides?.apiKey !== undefined ? "override" : "runtime",
-      };
-    }
+    const localRes =
+      typeof providerOrModel === "string"
+        ? await localModels.getAuth(providerOrModel, overrides)
+        : await localModels.getAuth(providerOrModel, overrides);
+    if (localRes) return localRes;
 
-    if (provider.auth.apiKey) {
-      const res = await provider.auth.apiKey.resolve({
-        ctx: authCtx(overrides),
-        ...(overrides?.signal ? { signal: overrides.signal } : {}),
-      } as Parameters<NonNullable<Provider["auth"]["apiKey"]>["resolve"]>[0]);
-      if (res) return res;
-    }
-
-    if (!overridesAuth(providerId)) {
-      const baseRes = await base.getAuth(providerId, overrides);
+    if (!backingCredentials && !overridesAuth(providerId)) {
+      const ext = extensionConfigs.get(providerId);
+      const baseRes =
+        typeof providerOrModel === "string"
+          ? await base.getAuth(providerOrModel, overrides)
+          : await base.getAuth(providerOrModel, overrides);
       if (baseRes) {
         const headers = resolveHeadersOrThrow(ext?.headers, `provider "${providerId}"`, {
           ...(baseRes.env ?? {}),
@@ -710,6 +827,12 @@ export function createWindowModelRuntime(
     return undefined;
   };
 
+  const hasBaseRuntimeApiKey = (providerId: string): boolean => {
+    if (!backingCredentials) return false;
+    const fn = Reflect.get(backingCredentials as object, "hasRuntimeApiKey");
+    return typeof fn === "function" && Boolean(fn.call(backingCredentials, providerId));
+  };
+
   const checkLocalAuth = async (
     providerId: string,
     options?: AuthOperationOptions,
@@ -717,30 +840,27 @@ export function createWindowModelRuntime(
     const provider = composedProviders.get(providerId);
     if (!provider) return undefined;
 
-    if (localRuntimeApiKeys.has(providerId)) {
-      const check: AuthCheck = { type: "api_key", source: "runtime" };
-      localConfigured.add(providerId);
-      localAuth.set(providerId, check);
+    let check = await localModels.checkAuth(providerId, options);
+    if (!check && !backingCredentials && !overridesAuth(providerId)) {
+      check = await base.checkAuth(providerId, options);
+    }
+
+    let hasStored = false;
+    if (backingCredentials && !hasBaseRuntimeApiKey(providerId)) {
+      try {
+        hasStored = (await backingCredentials.read(providerId, options)) !== undefined;
+      } catch (error) {
+        if (options?.signal?.aborted) throw error;
+        hasStored = localStoredProviders.has(providerId);
+      }
+    }
+
+    if (composedProviders.get(providerId) !== provider) {
       return check;
     }
 
-    let check: AuthCheck | undefined;
-    if (provider.auth.apiKey?.check) {
-      check = await provider.auth.apiKey.check({
-        ctx: authCtx(),
-        ...(options?.signal ? { signal: options.signal } : {}),
-      } as Parameters<NonNullable<NonNullable<Provider["auth"]["apiKey"]>["check"]>>[0]);
-    } else if (provider.auth.apiKey?.resolve) {
-      const res = await provider.auth.apiKey.resolve({
-        ctx: authCtx(),
-        ...(options?.signal ? { signal: options.signal } : {}),
-      } as Parameters<NonNullable<Provider["auth"]["apiKey"]>["resolve"]>[0]);
-      if (res) check = { type: "api_key", ...(res.source !== undefined ? { source: res.source } : {}) };
-    }
-
-    if (!check && !overridesAuth(providerId)) {
-      check = await base.checkAuth(providerId, options);
-    }
+    if (hasStored) localStoredProviders.add(providerId);
+    else localStoredProviders.delete(providerId);
 
     if (check) {
       localConfigured.add(providerId);
@@ -750,6 +870,17 @@ export function createWindowModelRuntime(
       localAuth.delete(providerId);
     }
     return check;
+  };
+
+  const syncLocalProviderOnRegister = async (
+    providerId: string,
+    provider: Provider,
+  ): Promise<void> => {
+    if (provider.refreshModels) {
+      await localModels.refresh({ allowNetwork: false, providers: [providerId] });
+      if (composedProviders.get(providerId) !== provider) return;
+    }
+    await checkLocalAuth(providerId);
   };
 
   const getModelHeadersForExtension = (
@@ -844,7 +975,7 @@ export function createWindowModelRuntime(
         ? base.getAuth(providerOrModel, overrides)
         : base.getAuth(providerOrModel, overrides);
     }
-    const resolution = await resolveLocalAuth(providerId, overrides);
+    const resolution = await resolveLocalAuth(providerOrModel, overrides);
     if (!resolution) return undefined;
     if (typeof providerOrModel === "string") return resolution;
     const modelHeaders = getModelHeadersForExtension(providerOrModel, {
@@ -1133,41 +1264,55 @@ export function createWindowModelRuntime(
       return filterUnregisteredVirtual([...baseAvailable, ...localAvailable]) as Model<Api>[];
     },
     getAvailable: async (providerId?: string, options?: AuthOperationOptions): Promise<readonly Model<Api>[]> => {
+      const resolveLocalAvailable = async (id: string): Promise<readonly Model<Api>[]> => {
+        const check = await checkLocalAuth(id, options);
+        if (!check) return [];
+        if (backingCredentials || overridesAuth(id)) {
+          return filterUnregisteredVirtual(await localModels.getAvailable(id, options)) as Model<Api>[];
+        }
+        const localAvail = await localModels.getAvailable(id, options);
+        return filterUnregisteredVirtual(localAvail.length > 0 ? localAvail : getModels(id)) as Model<Api>[];
+      };
       if (providerId !== undefined) {
         if (isProviderHidden(providerId)) return [];
         if (hasLocalProvider(providerId)) {
-          const check = await checkLocalAuth(providerId, options);
-          return check ? getModels(providerId) : [];
+          return resolveLocalAvailable(providerId);
         }
         return filterUnregisteredVirtual(await base.getAvailable(providerId, options)) as Model<Api>[];
       }
-      const [baseAvailable] = await Promise.all([
+      const localIds = [...composedProviders.keys()];
+      const [baseAvailable, localLists] = await Promise.all([
         base.getAvailable(undefined, options),
-        Promise.all([...composedProviders.keys()].map((id) => checkLocalAuth(id, options))),
+        Promise.all(localIds.map((id) => resolveLocalAvailable(id))),
       ]);
       const merged = baseAvailable.filter((m) => !hasLocalProvider(m.provider) && !isProviderHidden(m.provider));
-      for (const id of composedProviders.keys()) {
-        if (hasConfiguredAuth(id)) merged.push(...getModels(id));
-      }
+      for (const list of localLists) merged.push(...list);
       return filterUnregisteredVirtual(merged) as Model<Api>[];
     },
     getAllAvailable: async (providerId?: string, options?: AuthOperationOptions): Promise<readonly AnyModel[]> => {
+      const resolveLocalAllAvailable = async (id: string): Promise<readonly AnyModel[]> => {
+        const check = await checkLocalAuth(id, options);
+        if (!check) return [];
+        if (backingCredentials || overridesAuth(id)) {
+          return filterUnregisteredVirtual(await localModels.getAllAvailable(id, options));
+        }
+        const localAvail = await localModels.getAllAvailable(id, options);
+        return filterUnregisteredVirtual(localAvail.length > 0 ? localAvail : getAllModels(id));
+      };
       if (providerId !== undefined) {
         if (isProviderHidden(providerId)) return [];
         if (hasLocalProvider(providerId)) {
-          const check = await checkLocalAuth(providerId, options);
-          return check ? getAllModels(providerId) : [];
+          return resolveLocalAllAvailable(providerId);
         }
         return filterUnregisteredVirtual(await base.getAllAvailable(providerId, options));
       }
-      const [baseAvailable] = await Promise.all([
+      const localIds = [...composedProviders.keys()];
+      const [baseAvailable, localLists] = await Promise.all([
         base.getAllAvailable(undefined, options),
-        Promise.all([...composedProviders.keys()].map((id) => checkLocalAuth(id, options))),
+        Promise.all(localIds.map((id) => resolveLocalAllAvailable(id))),
       ]);
       const merged = baseAvailable.filter((m) => !hasLocalProvider(m.provider) && !isProviderHidden(m.provider));
-      for (const id of composedProviders.keys()) {
-        if (hasConfiguredAuth(id)) merged.push(...getAllModels(id));
-      }
+      for (const list of localLists) merged.push(...list);
       return filterUnregisteredVirtual(merged);
     },
     getAvailableOfType: async <TType extends ModelType>(
@@ -1240,7 +1385,12 @@ export function createWindowModelRuntime(
     getProviderAuthStatus: (providerId: string): AuthStatus => {
       if (isProviderHidden(providerId)) return { configured: false };
       if (!hasLocalProvider(providerId)) return base.getProviderAuthStatus(providerId);
-      if (localRuntimeApiKeys.has(providerId)) return { configured: true, source: "runtime" };
+      if (localRuntimeApiKeys.has(providerId) || hasBaseRuntimeApiKey(providerId)) {
+        return { configured: true, source: "runtime" };
+      }
+      if (localStoredProviders.has(providerId)) {
+        return { configured: localConfigured.has(providerId), source: "stored" };
+      }
       const ext = extensionConfigs.get(providerId);
       if (ext?.apiKey !== undefined) {
         if (ext.apiKey.startsWith("!")) return { configured: true, source: "models_json_command" };
@@ -1261,8 +1411,7 @@ export function createWindowModelRuntime(
     setRuntimeApiKey: async (providerId: string, apiKey: string, options?: AuthOperationOptions): Promise<void> => {
       if (hasLocalProvider(providerId)) {
         localRuntimeApiKeys.set(providerId, apiKey);
-        localConfigured.add(providerId);
-        localAuth.set(providerId, { type: "api_key", source: "runtime" });
+        await checkLocalAuth(providerId, options);
         return;
       }
       return base.setRuntimeApiKey(providerId, apiKey, options);
@@ -1274,6 +1423,62 @@ export function createWindowModelRuntime(
         return;
       }
       return base.removeRuntimeApiKey(providerId, options);
+    },
+    listCredentials: (options?: AuthOperationOptions): Promise<readonly CredentialInfo[]> =>
+      windowCredentials.list(options),
+    settleCredentialWrites: async (): Promise<void> => {
+      await Promise.all([...pendingCredentialModifications, base.settleCredentialWrites()]);
+    },
+    login: async (
+      providerId: string,
+      type: AuthType,
+      interaction: AuthInteraction,
+      options?: LoginOptions,
+    ): Promise<Credential> => {
+      if (isProviderHidden(providerId)) {
+        throw new ModelsError("provider", `Unknown provider: ${providerId}`);
+      }
+      if (!hasLocalProvider(providerId)) {
+        return base.login(providerId, type, interaction, options);
+      }
+      const credential = await localModels.login(providerId, type, interaction, options);
+      recomposeProvider(providerId);
+      await localModels.refresh({
+        allowNetwork: false,
+        providers: [providerId],
+        ...(interaction.signal ? { signal: interaction.signal } : {}),
+      });
+      await checkLocalAuth(providerId, interaction.signal ? { signal: interaction.signal } : undefined);
+      await base
+        .refresh({
+          allowNetwork: false,
+          providers: [providerId],
+          ...(interaction.signal ? { signal: interaction.signal } : {}),
+        })
+        .catch(() => undefined);
+      return credential;
+    },
+    logout: async (providerId: string, options?: AuthOperationOptions): Promise<void> => {
+      if (!hasLocalProvider(providerId)) {
+        return base.logout(providerId, options);
+      }
+      localRuntimeApiKeys.delete(providerId);
+      await localModels.logout(providerId, options);
+      localStoredProviders.delete(providerId);
+      recomposeProvider(providerId);
+      await localModels.refresh({
+        allowNetwork: false,
+        providers: [providerId],
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      await checkLocalAuth(providerId, options);
+      await base
+        .refresh({
+          allowNetwork: false,
+          providers: [providerId],
+          ...(options?.signal ? { signal: options.signal } : {}),
+        })
+        .catch(() => undefined);
     },
     refresh: async (options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> => {
       const errors = new Map<string, Error>();
@@ -1295,10 +1500,22 @@ export function createWindowModelRuntime(
         }
       }
 
+      for (const providerId of localTargets) {
+        recomposeProvider(providerId);
+      }
+      if (localTargets.length > 0) {
+        const localRefresh = await localModels.refresh({
+          ...options,
+          providers: localTargets,
+        });
+        aborted = aborted || localRefresh.aborted;
+        for (const [id, err] of localRefresh.errors) {
+          errors.set(id, err);
+        }
+      }
       await Promise.all(
         localTargets.map(async (providerId) => {
           try {
-            recomposeProvider(providerId);
             await checkLocalAuth(providerId, options.signal ? { signal: options.signal } : undefined);
           } catch (error) {
             if (!options.signal?.aborted) {
@@ -1330,9 +1547,10 @@ export function createWindowModelRuntime(
       const virtuals = [...(localVirtualModels.get(providerId)?.values() ?? [])].map((e) => e.model);
       const finalProvider = mergeVirtualModelsIntoProvider(providerId, composed, virtuals, isModelType)!;
       composedProviders.set(providerId, finalProvider);
+      localModels.setProvider(finalProvider);
       compositionErrors.delete(providerId);
       markProvisionalLocalAuth(providerId);
-      void checkLocalAuth(providerId).catch(() => undefined);
+      void syncLocalProviderOnRegister(providerId, finalProvider).catch(() => undefined);
     },
     registerNativeProvider: (provider: Provider): void => {
       if (!provider.id.trim()) {
@@ -1341,9 +1559,11 @@ export function createWindowModelRuntime(
       extensionConfigs.delete(provider.id);
       unregisteredProviders.delete(provider.id);
       nativeProviders.set(provider.id, provider);
-      recomposeProvider(provider.id);
+      const finalProvider = recomposeProvider(provider.id);
       markProvisionalLocalAuth(provider.id);
-      void checkLocalAuth(provider.id).catch(() => undefined);
+      if (finalProvider) {
+        void syncLocalProviderOnRegister(provider.id, finalProvider).catch(() => undefined);
+      }
     },
     unregisterProvider: (providerId: string): void => {
       const wasBaseExtension = base.getRegisteredProviderIds().includes(providerId);
@@ -1351,6 +1571,7 @@ export function createWindowModelRuntime(
       nativeProviders.delete(providerId);
       localRuntimeApiKeys.delete(providerId);
       localConfigured.delete(providerId);
+      localStoredProviders.delete(providerId);
       localAuth.delete(providerId);
       compositionErrors.delete(providerId);
       if (wasBaseExtension) {
@@ -1358,7 +1579,9 @@ export function createWindowModelRuntime(
       } else {
         unregisteredProviders.delete(providerId);
       }
-      recomposeProvider(providerId);
+      if (recomposeProvider(providerId)) {
+        markProvisionalLocalAuth(providerId);
+      }
     },
     registerVirtualModel: (definition: VirtualModelDefinition): void => {
       const { provider: providerId, id } = definition;
@@ -1387,7 +1610,9 @@ export function createWindowModelRuntime(
       if (!removedLocal && baseExisting && isVirtualModel(baseExisting)) {
         unregisteredVirtualModels.add(`${providerId}\0${id}`);
       }
-      recomposeProvider(providerId);
+      if (recomposeProvider(providerId)) {
+        markProvisionalLocalAuth(providerId);
+      }
     },
   };
 
