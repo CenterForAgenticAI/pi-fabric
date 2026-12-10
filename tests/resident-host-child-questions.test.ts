@@ -27,6 +27,12 @@ import {
   type FabricRunnerCapabilities,
 } from "../src/runners.js";
 import { FabricControlPlane } from "../src/topology/control-plane.js";
+import { externalQuestionDecisions } from "../src/decisions/external.js";
+import { DecisionsProvider } from "../src/providers/decisions-provider.js";
+import type { FabricInvocationContext } from "../src/protocol.js";
+import { ResidencyClient } from "../src/residency/client.js";
+import type { FabricMainAgentTarget } from "../src/main-agent.js";
+import type { FabricParticipantSource } from "../src/topology/types.js";
 import { rmTempSync } from "./fixtures/temp-cleanup.js";
 
 // A durable run's child dialog, routed by the resident host itself: the host
@@ -83,8 +89,8 @@ interface Harness {
   mesh: MeshStore;
 }
 
-const harness = async (agents: Partial<FabricAgentConfig>): Promise<Harness> => {
-  const state = writeHostConfig(agents);
+const harness = async (agents: Partial<FabricAgentConfig>, piBinary = fakePi): Promise<Harness> => {
+  const state = writeHostConfig(agents, piBinary);
   const controller = new AbortController();
   const running = runResidentHostFromConfigPath(state.configPath, controller.signal);
   cleanups.push(async () => {
@@ -96,7 +102,7 @@ const harness = async (agents: Partial<FabricAgentConfig>): Promise<Harness> => 
 };
 
 /** A resident host config and an answering mesh handle; no host is started. */
-const writeHostConfig = (agents: Partial<FabricAgentConfig>): Harness => {
+const writeHostConfig = (agents: Partial<FabricAgentConfig>, piBinary = fakePi): Harness => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-resident-question-"));
   cleanups.push(() => rmTempSync(root));
   const meshRoot = path.join(root, "mesh");
@@ -118,7 +124,7 @@ const writeHostConfig = (agents: Partial<FabricAgentConfig>): Harness => {
     retention: DEFAULT_FABRIC_CONFIG.retention,
     workerPath: path.resolve("src/worker.ts"),
     fabricExtensionPath: path.resolve("src/index.ts"),
-    piBinary: fakePi,
+    piBinary,
     claudeBinary: "claude",
     vedaBinary: "veda",
     piModels: {
@@ -334,6 +340,126 @@ describe("resident host routed child questions", () => {
       text: JSON.stringify({ cancelled: true }),
     });
     expect(await state.decisions.list()).toEqual([]);
+  });
+});
+
+// An external-record ask (for example pi-decision) raises no decision. A durable
+// worker writes it into the run's status file, which is all a session's
+// ResidencyClient reads; decisions.list({ includeExternal }) lists it from there.
+describe.skipIf(process.platform === "win32")("resident host external-record child question", () => {
+  const externalPi = path.resolve("tests/fixtures/fake-pi-rpc-question-external-admitted.mjs");
+  const detachedParticipants: FabricParticipantSource = {
+    list: () => [],
+    get: () => undefined,
+    self: () => {
+      throw new Error("not used by this test");
+    },
+    peers: () => [],
+    async refresh() {},
+    scheduleRefresh() {},
+  };
+  const mainTarget = (rootId: string): FabricMainAgentTarget => ({
+    id: rootId,
+    local: true,
+    matches: (id) => id === "main" || id === rootId,
+    info: () => {
+      throw new Error("not used by this test");
+    },
+    deliverAgent: () => ({ queued: true, messageId: "unused", routed: "main" }),
+  });
+
+  it("names the open ask in the run's record and decisions.list, never stores it, and clears it on withdraw and stop", { timeout: 60_000 }, async () => {
+    cleanups.push(() => {
+      delete process.env.FAKE_PI_EXTERNAL_ID;
+    });
+    const state = await harness({ childQuestions: "route", childQuestionTimeoutMs: 30_000 }, externalPi);
+    const client = new ResidencyClient({
+      config: state.config,
+      mesh: state.mesh,
+      participants: detachedParticipants,
+      mainAgent: mainTarget(state.config.rootId),
+      hostPath: path.resolve("dist/residency/launcher.js"),
+    });
+    cleanups.push(() => client.close());
+    const provider = new DecisionsProvider(
+      state.decisions,
+      { id: state.config.rootId, name: "main", kind: "main", sessionId: state.config.sessionId },
+      undefined,
+      () => externalQuestionDecisions(client.listAgents()),
+    );
+    const external = async (): Promise<Array<Record<string, unknown>>> =>
+      (await provider.invoke(
+        "list",
+        { status: "open", holder: "root", includeExternal: true },
+        { parentToolCallId: "call" } as FabricInvocationContext,
+      )) as Array<Record<string, unknown>>;
+
+    const peer: MeshIdentity = { id: `${state.config.rootId}:peer`, name: "peer", kind: "main", sessionId: "peer" };
+    const control = new FabricControlPlane(state.mesh, peer, {
+      enabled: true,
+      hostId: peer.id,
+      pollMs: 20,
+      acknowledgementTimeoutMs: 5_000,
+    });
+    control.start(() => ({ accepted: false }));
+    cleanups.push(() => control.close());
+    const hostId = residentHostId(state.config.rootId);
+
+    const askAndCheck = async (externalId: string): Promise<{ id: string; runDirectory: string }> => {
+      process.env.FAKE_PI_EXTERNAL_ID = externalId;
+      const run = await spawnDurable(state.config, { task: "ASK", runner: "pi", transport: "process" });
+      await waitFor(() => client.statusAgent(run.id) !== undefined &&
+        (client.statusAgent(run.id) as AgentRunRecord).blockedOn?.externalQuestion !== undefined);
+      // The structured surface a session reads: no events.jsonl scraping.
+      const record = client.statusAgent(run.id) as AgentRunRecord;
+      expect(record.blockedOn).toEqual({
+        since: expect.any(Number),
+        externalQuestion: {
+          requestId: "ext-1",
+          title: "Pick [31m DB now",
+          externalRecord: { system: "pi-decision", id: externalId },
+          // The run does not hold its questions, so the child's own hold request is ignored.
+          hold: false,
+          openedAt: expect.any(Number),
+          deadline: expect.any(Number),
+        },
+      });
+      expect(runRecord(run.runDirectory)?.blockedOn?.externalQuestion?.requestId).toBe("ext-1");
+      const [listed, ...rest] = await external();
+      expect(rest).toEqual([]);
+      expect(listed).toMatchObject({
+        id: `ext:pi-decision:${externalId}`,
+        kind: "question",
+        holder: "root",
+        status: "open",
+        external: true,
+        externalRecord: { system: "pi-decision", id: externalId },
+        raisedBy: { runId: run.id },
+        deadline: record.blockedOn!.externalQuestion!.deadline,
+      });
+      // Fabric made no copy: the store is empty while the ask is open.
+      expect(await state.decisions.list()).toEqual([]);
+      return run;
+    };
+    const expectCleared = async (id: string): Promise<void> => {
+      await waitFor(async () => (client.statusAgent(id) as AgentRunRecord).blockedOn === undefined && (await external()).length === 0);
+      expect(await state.decisions.list()).toEqual([]);
+    };
+
+    // Child withdraws the ask: the surface clears while the run keeps going.
+    const first = await askAndCheck("pi-dec-withdraw");
+    await control.request(hostId, first.id, "steer", { message: "WITHDRAW" }, hostId);
+    await expectCleared(first.id);
+    expect(client.statusAgent(first.id)).toMatchObject({ status: "running" });
+    await control.request(hostId, first.id, "steer", { message: "FINISH" }, hostId);
+    expect(await settledRecord(first.runDirectory)).toMatchObject({ status: "completed" });
+
+    // Stopping the run clears it too.
+    const second = await askAndCheck("pi-dec-stop");
+    await control.request(hostId, second.id, "stop", {}, hostId);
+    expect(await settledRecord(second.runDirectory)).toMatchObject({ status: "stopped" });
+    await expectCleared(second.id);
+    expect((await settledRecord(second.runDirectory)).blockedOn).toBeUndefined();
   });
 });
 

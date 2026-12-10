@@ -21,6 +21,7 @@ import {
   type DecisionRecord,
   type DecisionStatus,
 } from "../decisions/store.js";
+import type { ExternalQuestionDecision } from "../decisions/external.js";
 import { actionArgNormalizer } from "./arg-normalization.js";
 
 // Durable pending decisions: a program raises an approval, question, or
@@ -102,7 +103,7 @@ const descriptors: FabricActionDescriptor[] = [
   },
   {
     name: "list",
-    description: "List decisions newest first, optionally by status and current holder",
+    description: "List decisions newest first, optionally by status and current holder. includeExternal also lists the open child questions an outside record owns (system pi-decision, for example) as { id: \"ext:<system>:<id>\", externalRecord, external: true }; they are not stored decisions and cannot be answered here",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -110,6 +111,7 @@ const descriptors: FabricActionDescriptor[] = [
         status: { type: "string", enum: ["open", "answered", "expired", "cancelled"] },
         holder: holderSchema,
         limit: { type: "integer", minimum: 1, maximum: 200 },
+        includeExternal: { type: "boolean", description: "Also list open external-record child questions (default false)" },
       },
     },
     risk: "read",
@@ -181,6 +183,8 @@ export class DecisionsProvider implements FabricProvider {
      * (`executor.maxTimeoutMs`): `decisions.wait` pauses the program deadline,
      * so nothing else would end it in an unattended run. */
     readonly unboundedWaitMs?: number,
+    /** Open child questions backed by an outside record; read only by `list` with `includeExternal`. */
+    readonly externalQuestions?: () => ExternalQuestionDecision[],
   ) {}
 
   async list(request: FabricProviderListRequest): Promise<FabricActionDescriptor[]> {
@@ -221,12 +225,24 @@ export class DecisionsProvider implements FabricProvider {
           ...(context.signal ? { signal: context.signal } : {}),
         });
       }
-      case "list":
-        return this.store.list({
+      case "list": {
+        const filter = {
           ...(typeof args.status === "string" ? { status: args.status as DecisionStatus } : {}),
           ...(typeof args.holder === "string" ? { holder: args.holder } : {}),
           ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
-        });
+        };
+        const native = await this.store.list(filter);
+        if (args.includeExternal !== true || !this.externalQuestions) return native;
+        // External questions are always open and held by root; they are never stored.
+        const external = (filter.status === undefined || filter.status === "open") &&
+          (filter.holder === undefined || filter.holder === "root")
+          ? this.externalQuestions()
+          : [];
+        const limit = Math.max(1, Math.min(200, Math.floor(filter.limit ?? 50)));
+        return [...native, ...external]
+          .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id))
+          .slice(0, limit);
+      }
       case "answer": {
         const id = assertDecisionId(args.id);
         await this.#requireOpen(id);

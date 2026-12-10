@@ -93,6 +93,7 @@ import type { FabricSpeculationStreamTap } from "./speculation/stream-tap.js";
 import { MeshStore, type MeshIdentity } from "./mesh/store.js";
 import { DecisionStore } from "./decisions/store.js";
 import { DecisionChangeFeed } from "./decisions/changes.js";
+import { externalQuestionDecisions } from "./decisions/external.js";
 import { requestHeadlessApproval, routeChildQuestion } from "./decisions/host.js";
 import { LifecycleBroker } from "./lifecycle/broker.js";
 import type { FabricLifecycleEventType } from "./lifecycle/types.js";
@@ -776,7 +777,12 @@ export class FabricRuntimeState {
         ? { selfOwnerIdentityId: process.env.PI_FABRIC_OWNER_IDENTITY_ID }
         : {}),
     });
-    await builtins.mesh(this.#config, this.#mesh, identity, this.#participants);
+    // A session run, in this process or resident, names an open external-record child question in `blockedOn`.
+    await builtins.mesh(this.#config, this.#mesh, identity, this.#participants, () =>
+      externalQuestionDecisions([
+        ...(this.#agents?.list() ?? []),
+        ...(this.#residency?.listAgents() ?? []),
+      ]));
     this.#decisions = this.#config.mesh.enabled ? new DecisionStore(this.#mesh, identity) : undefined;
     this.#schema = new SchemaController(
       context.cwd,
