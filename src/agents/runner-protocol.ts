@@ -48,7 +48,23 @@ export const AgentRunRecordSchema = Type.Object(
     currentTool: Type.Optional(Type.String()),
     runnerSessionId: Type.Optional(Type.String()),
     /** Set while a routed dialog waits for an answer. */
-    blockedOn: Type.Optional(Type.Object({ since: Type.Number(), decisionId: Type.Optional(Type.String()) })),
+    blockedOn: Type.Optional(Type.Object({
+      since: Type.Number(),
+      decisionId: Type.Optional(Type.String()),
+      /** The oldest open child question backed by an outside record. */
+      externalQuestion: Type.Optional(Type.Object({
+        requestId: Type.String({ minLength: 1, maxLength: 256 }),
+        title: Type.String({ maxLength: 1_000 }),
+        externalRecord: Type.Object({
+          system: Type.String({ minLength: 1, maxLength: 64 }),
+          id: Type.String({ minLength: 1, maxLength: 128 }),
+        }),
+        hold: Type.Boolean(),
+        options: Type.Optional(Type.Array(Type.String(), { maxItems: 64 })),
+        openedAt: Type.Number(),
+        deadline: Type.Optional(Type.Number()),
+      })),
+    })),
     /** Hosted runs only. */
     hosted: Type.Optional(Type.Object({ locator: Type.Unknown() })),
     sleeping: Type.Optional(Type.Literal(true)),
