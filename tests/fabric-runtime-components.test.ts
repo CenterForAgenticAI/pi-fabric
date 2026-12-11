@@ -207,9 +207,7 @@ describe("Fabric runtime provider components", () => {
       for (const ref of ["tasks.wait", "tasks.watch"]) {
         expect(await runtime.registry.describe(ref, invocation)).toMatchObject({ ref, risk: "read" });
       }
-      expect(runtime.modelGuidance()).toContainEqual(expect.objectContaining({
-        label: "jev-programs", content: expect.stringContaining("tasks.wait/watch"),
-      }));
+      expect(runtime.modelGuidance().some((entry) => entry.label === "jev-programs")).toBe(false);
       const cacheProbe = await runtime.execution.execute({
         code: `const observation = await cache.status();
           const hold = await cache.hold({durationMs:1000});

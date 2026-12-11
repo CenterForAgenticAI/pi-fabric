@@ -62,7 +62,8 @@ it("uses native prepareLoadout to hide historical and late declarations without 
           const tools = getCurrentTools(context.messages);
           requests.push(tools.map(t => t.name));
           if (exclusive) {
-            expect(tools.find(t => t.name === "fabric_exec")?.description).toContain("guideline:fixture_deferred");
+            expect(tools.find(t => t.name === "fabric_exec")?.description).toBe("Public orchestrator");
+            expect(tools.find(t => t.name === "fabric_exec")?.description).not.toContain("guideline:fixture_deferred");
             expect(tools.find(t => t.name === "fabric_exec")?.description).not.toContain("guideline:fixture_hidden");
           }
           const call = emitCall; emitCall = false;
