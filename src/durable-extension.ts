@@ -121,20 +121,15 @@ const TEXT_OUTPUT_SCHEMA = { type: "string" } as const;
 /** pi-durable's diagnostic code for a nested call a restart interrupted after it may have started its effect. */
 const INTERRUPTED_CODE = "interrupted";
 
+import { FabricDurableRefusal, isFabricDurableRefusal } from "./core/durable-refusal.js";
+export { FabricDurableRefusal, isFabricDurableRefusal };
+
 /**
  * Names what replays a recorded run: the journal format, this package's version and the guest engine. A resume
  * recorded under another value is refused. tests/durable-extension-replay.test.ts checks it against package.json.
  * The manifest is bundled as data, keeping Worker imports host-free and release versions in sync.
  */
 export const FABRIC_DURABLE_ENGINE = `${FABRIC_DURABLE_JOURNAL_FORMAT}/pi-fabric@${packageJson.version}/quickjs-singlefile-0.32`;
-
-/**
- * Refusal raised to the program; its message reaches the program as an Error. A granted provider action may throw
- * it to show the program a message; any other error becomes the fixed `Fabric action <ref> failed`.
- */
-export class FabricDurableRefusal extends Error {
-  override readonly name = "FabricDurableRefusal";
-}
 
 /** Thrown into the program after the run was stopped; the model sees the stop report instead. */
 class ProgramStop extends Error {}
@@ -379,7 +374,9 @@ export function createFabricExtension(options: FabricExtensionOptions = {}): Ext
         const value = await action(copied, { api, context: withExecutionSignal(context, signal) });
         return value === undefined ? null : JSON.parse(JSON.stringify(value)) as unknown;
       } catch (error) {
-        if (error instanceof FabricDurableRefusal) throw new FabricDurableRefusal(error.message);
+        if (isFabricDurableRefusal(error)) {
+          throw new FabricDurableRefusal(error.message || `Fabric action ${resolved} failed`);
+        }
         report(error, info);
         throw new FabricDurableRefusal(`Fabric action ${resolved} failed`);
       }
