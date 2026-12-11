@@ -26,6 +26,7 @@ import {
   TOKEN_VALUES,
   formatTurns,
   TURN_VALUES,
+  TURN_CEILING_VALUES,
   formatMs,
 } from "./settings-values.js";
 import { thinkingLabel } from "../thinking.js";
@@ -301,13 +302,24 @@ export const buildAgentsSection = (
         }),
         setting("agents.maxTurnsPerChild", "Turn limit", formatTurns(config.agents.maxTurnsPerChild), {
           description:
-            "Maximum turns a single agent may take before it is stopped (0 disables). A turn that ends with an answer still completes. Stops a child that keeps calling tools.",
+            "Maximum turns a single agent may take before it is stopped (0 disables). A turn that ends with an answer still completes. Stops a child that keeps calling tools. A run may set its own maxTurns up to the turn ceiling.",
           submenu: numericSubmenu(
             theme,
             TURN_VALUES,
             formatTurns,
             "Agent turn limit",
             "Maximum turns a single agent may take before it is stopped (0 disables).",
+          ),
+        }),
+        setting("agents.maxTurnsPerChildCeiling", "Turn ceiling", String(config.agents.maxTurnsPerChildCeiling), {
+          description:
+            "Highest maxTurns a single agents.run/agents.spawn call may request for its child, even above the turn limit. A larger request is refused.",
+          submenu: numericSubmenu(
+            theme,
+            TURN_CEILING_VALUES,
+            String,
+            "Agent turn ceiling",
+            "Highest per-call maxTurns a child may be given.",
           ),
         }),
         setting("agents.timeoutMs", "Timeout", formatMs(config.agents.timeoutMs), {

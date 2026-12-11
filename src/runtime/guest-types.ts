@@ -74,6 +74,8 @@ interface FabricAgentRequest {
   thinkingBounds?: FabricThinkingBounds;
   tools?: string[];
   timeoutMs?: number;
+  /** Turn limit for this child alone (positive integer), replacing agents.maxTurnsPerChild; at most agents.maxTurnsPerChildCeiling (default 1000) or the global limit, whichever is higher. Pi runners only. */
+  maxTurns?: number;
   extensions?: boolean;
   recursive?: boolean;
   /** Filesystem execution directory; relative paths resolve from the parent agent cwd. */
