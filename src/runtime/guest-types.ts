@@ -261,6 +261,15 @@ interface FabricLifecycleSubscription {
   lastEventId?: string;
   lastError?: string;
 }
+interface FabricAgentExternalQuestion {
+  requestId: string;
+  title: string;
+  externalRecord: { system: string; id: string };
+  hold: boolean;
+  options?: string[];
+  openedAt: number;
+  deadline?: number;
+}
 interface FabricAgentHandle {
   /** Resolved Fabric kernel, absent for non-Fabric runners. */
   kernel?: FabricKernel;
@@ -290,6 +299,8 @@ interface FabricAgentHandle {
   value?: unknown;
   error?: string;
   logFile?: string;
+  currentTool?: string;
+  blockedOn?: { since: number; decisionId?: string; externalQuestion?: FabricAgentExternalQuestion };
   residency?: FabricParticipantResidency;
 }
 interface FabricRemoteControlResult {
@@ -1536,12 +1547,15 @@ interface FabricDecision {
   escalation?: { chain: string[]; hop: number; hopTimeoutMs: number; onFinal: "cancel" | "default" };
   history?: Array<{ holder: string; until: number; reason: "expired" | "escalated"; text?: string; by?: string }>;
   status: "open" | "answered" | "expired" | "cancelled";
+  /** True for open external-record asks returned when includeExternal: true; never in the decision store. */
+  external?: true;
+  externalRecord?: { system: string; id: string };
   answer?: { optionId?: string; text?: string; answeredBy: string; via: string; answererKind?: "person" | "agent"; at: number };
 }
 interface FabricDecisionsApi {
   raise(args: { title: string; kind?: FabricDecision["kind"]; body?: string; options?: Array<{ id: string; label: string }>; input?: FabricDecision["input"]; holder?: string; deadline?: number; timeoutMs?: number; onExpire?: "cancel" | "default" | "escalate"; defaultOptionId?: string; escalation?: { chain?: string[]; hopTimeoutMs?: number; onFinal?: "cancel" | "default" } }): Promise<{ id: string }>;
   wait(args: { id: string; timeoutMs?: number }): Promise<FabricDecision>;
-  list(args?: { status?: FabricDecision["status"]; holder?: string; limit?: number }): Promise<FabricDecision[]>;
+  list(args?: { status?: FabricDecision["status"]; holder?: string; limit?: number; includeExternal?: boolean }): Promise<FabricDecision[]>;
   answer(args: { id: string; optionId?: string; text?: string }): Promise<FabricDecision>;
   escalate(args: { id: string; reason?: string }): Promise<FabricDecision>;
   cancel(args: { id: string }): Promise<FabricDecision>;
