@@ -75,6 +75,7 @@ import {
 import type { ActiveCompactionOwner } from "./compaction/claim.js";
 import { FabricToolResultProxy } from "./core/tool-result-proxy.js";
 import { FabricExecutionService, type FabricExecutionResult } from "./execution-service.js";
+import { disposeSharedNativeExecPool } from "./core/native-exec-forwarder.js";
 import { RepairCompiler } from "./repairs/compiler.js";
 import {
   clearActiveRepairCompiler,
@@ -550,6 +551,7 @@ export class FabricRuntimeState {
     context.ui.setStatus("fabric-prewalk", undefined);
     this.#speculation?.reset();
     this.#speculation = undefined;
+    this.#execution?.dispose();
     this.activity.reset();
     // A supplied bootstrap config means FabricState owns the session lifecycle;
     // first activation must not discard native-tool tickets raised before it.
@@ -941,6 +943,7 @@ export class FabricRuntimeState {
       resolveChildTraceContext: (launch) =>
         requestChildTraceContext((event, value) => this.pi.events?.emit(event, value), launch),
     });
+    await this.#agents.ensureRunnerModules?.().catch(() => undefined);
     const canManageActor = (actorId: string): boolean | undefined => {
       const participant = this.#participants?.get(actorId);
       return participant ? participant.ownerHostId === hostId : undefined;
@@ -1369,6 +1372,12 @@ export class FabricRuntimeState {
     // launchWrapper guard must see the wrapper a reload adds or removes.
     const residencyAgents = this.#residency?.options.config.agents;
     if (residencyAgents) {
+      residencyAgents.runner = this.#config.agents.runner;
+      if (this.#config.agents.runnerModules) {
+        residencyAgents.runnerModules = [...this.#config.agents.runnerModules];
+      } else {
+        delete residencyAgents.runnerModules;
+      }
       if (this.#config.agents.launchWrapper) residencyAgents.launchWrapper = [...this.#config.agents.launchWrapper];
       else delete residencyAgents.launchWrapper;
     }
@@ -1401,6 +1410,7 @@ export class FabricRuntimeState {
   #configureSpeculation(): void {
     this.#speculation?.reset();
     this.#speculation = undefined;
+    this.#execution?.dispose();
     this.#registry?.setSpeculation(undefined);
     const config = this.#config;
     // Native runtimes can mutate outside registry epochs; only isolated backends speculate.
@@ -1423,15 +1433,29 @@ export class FabricRuntimeState {
       () => this.#sessionCapabilityLease?.view,
       (ref) => {
         const current = this.#config!;
+        const riskKey = ref.startsWith("mcp.")
+          ? "network"
+          : ref === "pi.bash"
+            ? "execute"
+            : "read";
         const mode = actionApprovalOverride(current.approvals.actions, ref) ??
-          current.approvals[ref.startsWith("mcp.") ? "network" : "read"] ?? current.approvals.default ?? "allow";
+          current.approvals[riskKey] ?? current.approvals.default ?? "allow";
         if (mode !== "allow") return false;
+        if (ref === "pi.bash" && !current.speculation.safeBash) return false;
         if (ref.startsWith("pi.") && !current.fullCodeMode && current.schema.mode !== "enforce") return false;
         return current.schema.mode !== "enforce" || schemaRefAllowedInEnforce(ref);
       },
       config.executor.kernel,
       () => this.capturedTools.registeredTools().map(entry => entry.definition),
       () => this.#config?.executor.codemodeProfile === "native",
+      {
+        onFabricExecStart: (_toolCallId, context) => {
+          this.#execution?.prewarmRuntime(context);
+        },
+        onFabricExecEnd: (toolCallId, code, context) => {
+          this.#execution?.precompileCode(toolCallId, code, context);
+        },
+      },
     );
   }
 
@@ -1731,6 +1755,8 @@ export class FabricRuntimeState {
   }
 
   async shutdown(): Promise<void> {
+    this.#execution?.dispose();
+    disposeSharedNativeExecPool();
     this.#labelUseStop?.();
     this.#labelUseStop = undefined;
     await this.#closeHerdr();

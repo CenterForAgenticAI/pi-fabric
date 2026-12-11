@@ -1,5 +1,15 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { isRoutineInternalCall } from "../core/call-presentation.js";
 import type { FabricKernel } from "../runtime/kernel.js";
+import {
+  closeScratch,
+  createScratch,
+  isOwnedScratchDirectory,
+  ownedStat,
+} from "../storage/scratch.js";
+import { safeSliceEnd } from "../util.js";
 import type { FabricAssessmentTraceV1 } from "./assessment.js";
 import {
   isFabricExecutionTraceV1,
@@ -7,7 +17,17 @@ import {
   type FabricExecutionTraceV1,
 } from "./trace-schema.js";
 
-export const FABRIC_EXECUTION_DETAILS_MAX_BYTES = 512 * 1024;
+export const FABRIC_EXECUTION_DETAILS_MAX_BYTES = 16 * 1024;
+
+const AUDIT_SIDECAR_KIND = "pi-fabric.audit-sidecar" as const;
+const AUDIT_SIDECAR_VERSION = 1 as const;
+const AUDIT_SIDECAR_FILENAME = "audits.json";
+const AUDIT_SIDECAR_DIR_PATTERN = /^pi-fabric-audit-[A-Za-z0-9]{6}$/;
+const AUDIT_SIDECAR_PATH_MAX_CHARS = 4_096;
+const AUDIT_SIDECAR_PATH_MAX_JSON_BYTES = 4 * 1024;
+const INLINE_ERROR_SOFT_MAX_JSON_BYTES = 4 * 1024;
+/** Maximum byte size of a persisted audit sidecar file read back on card expand. */
+const AUDIT_SIDECAR_MAX_BYTES = 8 * 1024 * 1024;
 
 export interface FabricPersistedExecutionDetailsV1 {
   success: boolean;
@@ -15,8 +35,10 @@ export interface FabricPersistedExecutionDetailsV1 {
   trace: FabricExecutionTraceV1;
   /** Opt-in (`trace.assessment`) timings and usage, separate from the deterministic trace. */
   assessment?: FabricAssessmentTraceV1;
-  /** Rich render audits persisted verbatim (minus in-memory media) so a resumed transcript re-renders — and expands — exactly like the live one. */
+  /** Rich render audits persisted verbatim (minus in-memory media) within the inline byte bound. */
   audits: FabricLegacyRenderAudit[];
+  /** Managed scratch sidecar holding full persistable audits when inline audits exceeded the bound. */
+  auditsPath?: string;
   phases: string[];
   error?: string;
   outputFormat?: "yaml" | "json";
@@ -74,6 +96,8 @@ export interface FabricExecutionRenderDetails {
   outputFormatLines?: number;
   phases: string[];
   audits: FabricLegacyRenderAudit[];
+  /** Validated managed scratch sidecar holding full audits when inline audits spilled. */
+  auditsPath?: string;
   /** Calls a progress update left out to stay bounded; the live card still counts them. */
   omittedCalls?: FabricOmittedCalls;
 }
@@ -90,6 +114,27 @@ export interface FabricOmittedCalls {
 
 const serializedBytes = (value: unknown): number =>
   Buffer.byteLength(JSON.stringify(value), "utf8");
+
+/** Clip a string on a UTF-16 surrogate-safe boundary so JSON.stringify(result) fits in maxJsonBytes. */
+const clipStringToJsonBytes = (value: string, maxJsonBytes: number): string => {
+  if (maxJsonBytes <= 2) return "";
+  if (serializedBytes(value) <= maxJsonBytes) return value;
+  const suffix = "…";
+  if (serializedBytes(suffix) > maxJsonBytes) return "";
+  let lo = 0;
+  let hi = value.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const end = safeSliceEnd(value, mid);
+    if (serializedBytes(`${value.slice(0, end)}${suffix}`) <= maxJsonBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const finalEnd = safeSliceEnd(value, lo);
+  return `${value.slice(0, finalEnd)}${suffix}`;
+};
 
 /**
  * Pops `items` from the end until `details` serializes within the cap, with
@@ -138,14 +183,83 @@ const persistableAudit = (audit: FabricPersistableAuditInput): FabricLegacyRende
     ...(audit.endedAt !== undefined ? { endedAt: audit.endedAt } : {}),
   });
 
+const UNC_PATH_PREFIX = /^(?:\\\\|\/\/)/;
+
+const isDirectChild = (parent: string, child: string, expectedName: string): boolean => {
+  const rel = path.relative(parent, child);
+  return rel === expectedName && !rel.includes(path.sep) && !path.isAbsolute(rel);
+};
+
+const validAuditSidecarPath = (value: unknown): string | undefined => {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > AUDIT_SIDECAR_PATH_MAX_CHARS ||
+    value.includes("\0") ||
+    UNC_PATH_PREFIX.test(value) ||
+    serializedBytes(value) > AUDIT_SIDECAR_PATH_MAX_JSON_BYTES
+  ) {
+    return undefined;
+  }
+  if (!path.isAbsolute(value) || path.resolve(value) !== value) return undefined;
+  if (path.basename(value) !== AUDIT_SIDECAR_FILENAME) return undefined;
+  const dirName = path.basename(path.dirname(value));
+  if (!AUDIT_SIDECAR_DIR_PATTERN.test(dirName)) return undefined;
+  return value;
+};
+
+const readBoundedFd = (fd: number, expectedSize: number): string | undefined => {
+  const buffer = Buffer.allocUnsafe(expectedSize + 1);
+  let total = 0;
+  while (total <= expectedSize) {
+    const read = fs.readSync(fd, buffer, total, buffer.length - total, total);
+    if (read === 0) break;
+    total += read;
+  }
+  if (total > expectedSize) return undefined;
+  return buffer.subarray(0, total).toString("utf8");
+};
+
+const writeAuditSidecar = (
+  audits: readonly FabricLegacyRenderAudit[],
+  sidecarRoot: string,
+): string | undefined => {
+  let directory: string | undefined;
+  try {
+    const payload = JSON.stringify({
+      kind: AUDIT_SIDECAR_KIND,
+      version: AUDIT_SIDECAR_VERSION,
+      audits,
+    });
+    if (Buffer.byteLength(payload, "utf8") > AUDIT_SIDECAR_MAX_BYTES) return undefined;
+    directory = createScratch("audit", path.resolve(sidecarRoot));
+    const filePath = path.join(directory, AUDIT_SIDECAR_FILENAME);
+    if (!validAuditSidecarPath(filePath)) {
+      throw new Error("Invalid audit sidecar path");
+    }
+    fs.writeFileSync(filePath, payload, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    closeScratch(directory);
+    return filePath;
+  } catch {
+    if (directory) {
+      try {
+        fs.rmSync(directory, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup of failed scratch allocation.
+      }
+    }
+    return undefined;
+  }
+};
+
 /**
  * Creates the only object stored in final fabric_exec details. The
  * privacy-projected trace stays the functional record for compaction and tool
- * ownership; rich call audits persist verbatim (minus in-memory media) so a
- * resumed transcript re-renders and expands exactly like the live one — the
- * collapsed display, not the session record, is the visual boundary. The
- * aggregate object, not each member independently, is bound; display-only
- * audits trim before the functional trace.
+ * ownership; rich call audits persist inline while the envelope fits within
+ * FABRIC_EXECUTION_DETAILS_MAX_BYTES. When full audits exceed that bound and
+ * `auditSidecarRoot` is supplied, the full persistable audits spill to a
+ * managed scratch sidecar recorded at `auditsPath` so expanded cards still
+ * render verbatim while the session JSONL stays bounded.
  */
 export const createFabricPersistedExecutionDetails = (input: {
   success: boolean;
@@ -158,6 +272,8 @@ export const createFabricPersistedExecutionDetails = (input: {
   outputFormat?: "yaml" | "json";
   outputFormatStartLine?: number;
   outputFormatLines?: number;
+  /** Optional managed scratch root; when set and audits overflow, full audits spill to a sidecar there. */
+  auditSidecarRoot?: string;
 }): FabricPersistedExecutionDetailsV1 => {
   const details: FabricPersistedExecutionDetailsV1 = {
     success: input.success,
@@ -178,8 +294,21 @@ export const createFabricPersistedExecutionDetails = (input: {
       ? { outputFormatLines: Math.max(0, Math.floor(input.outputFormatLines)) }
       : {}),
   };
+  let bytes = serializedBytes(details);
+  if (
+    bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES &&
+    details.audits.length > 0 &&
+    typeof input.auditSidecarRoot === "string" &&
+    input.auditSidecarRoot.length > 0
+  ) {
+    const auditsPath = writeAuditSidecar(details.audits, input.auditSidecarRoot);
+    if (auditsPath) {
+      details.auditsPath = auditsPath;
+      bytes += Buffer.byteLength(`,"auditsPath":${JSON.stringify(auditsPath)}`, "utf8");
+    }
+  }
   // Each bound pops from the end, in this order, until the record fits.
-  let bytes = dropUntilFits(details, details.audits, (dropped) => {
+  bytes = dropUntilFits(details, details.audits, (dropped) => {
     const omitted = details.omittedCalls ?? { count: 0, done: 0 };
     details.omittedCalls = {
       count: omitted.count + 1,
@@ -189,7 +318,7 @@ export const createFabricPersistedExecutionDetails = (input: {
       ...((omitted.failed ?? 0) + (dropped.success === false ? 1 : 0) > 0
         ? { failed: (omitted.failed ?? 0) + (dropped.success === false ? 1 : 0) } : {}),
     };
-  }, serializedBytes(details));
+  }, bytes);
   // Assessment rows are optional observability: they yield before the trace,
   // and their totals survive.
   const assessment = details.assessment;
@@ -198,6 +327,16 @@ export const createFabricPersistedExecutionDetails = (input: {
       assessment.counts.droppedOperations++;
     }, bytes);
   }
+  // Bound oversized top-level error messages before shedding trace operations so
+  // compaction and memory continuity survive large thrown errors.
+  if (
+    bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES &&
+    typeof details.error === "string" &&
+    serializedBytes(details.error) > INLINE_ERROR_SOFT_MAX_JSON_BYTES
+  ) {
+    details.error = clipStringToJsonBytes(details.error, INLINE_ERROR_SOFT_MAX_JSON_BYTES);
+    bytes = serializedBytes(details);
+  }
   bytes = dropUntilFits(details, details.trace.operations, () => {
     details.trace.counts.droppedOperations++;
   }, bytes);
@@ -205,9 +344,33 @@ export const createFabricPersistedExecutionDetails = (input: {
   bytes = dropUntilFits(details, details.trace.phases, () => {
     details.trace.counts.droppedValues++;
   }, bytes);
-  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES) {
+  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && details.trace.error !== undefined) {
     delete details.trace.error;
     details.trace.counts.droppedValues++;
+    bytes = serializedBytes(details);
+  }
+  // Final hard-cap safeguard so inline details never exceed FABRIC_EXECUTION_DETAILS_MAX_BYTES.
+  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && typeof details.error === "string") {
+    const excess = bytes - FABRIC_EXECUTION_DETAILS_MAX_BYTES;
+    const currentErrorBytes = serializedBytes(details.error);
+    const targetErrorBytes = currentErrorBytes - excess;
+    const clipped = targetErrorBytes > 2 ? clipStringToJsonBytes(details.error, targetErrorBytes) : "";
+    if (clipped) details.error = clipped;
+    else delete details.error;
+    bytes = serializedBytes(details);
+    if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && details.error !== undefined) {
+      delete details.error;
+      bytes = serializedBytes(details);
+    }
+  }
+  if (bytes > FABRIC_EXECUTION_DETAILS_MAX_BYTES && details.auditsPath !== undefined) {
+    const droppedPath = details.auditsPath;
+    delete details.auditsPath;
+    try {
+      fs.rmSync(path.dirname(droppedPath), { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup if the path itself exceeded the remaining envelope.
+    }
   }
   return details;
 };
@@ -235,6 +398,77 @@ const legacyAudit = (value: unknown): FabricLegacyRenderAudit | undefined => {
   };
 };
 
+/**
+ * Loads full persistable audits from a managed audit scratch sidecar confined
+ * to `sidecarRoot` (default `os.tmpdir()`). Validates path shape, root
+ * confinement, scratch directory ownership, file metadata, and JSON envelope;
+ * returns undefined on any mismatch, corruption, or I/O error.
+ */
+export const readFabricAuditSidecar = (
+  sidecarPath: unknown,
+  sidecarRoot = os.tmpdir(),
+): FabricLegacyRenderAudit[] | undefined => {
+  const validPath = validAuditSidecarPath(sidecarPath);
+  if (!validPath || typeof sidecarRoot !== "string" || sidecarRoot.length === 0) return undefined;
+  let fd: number | undefined;
+  try {
+    const dir = path.dirname(validPath);
+    const dirName = path.basename(dir);
+    const resolvedRoot = path.resolve(sidecarRoot);
+    let realRoot: string | undefined;
+    if (!isDirectChild(resolvedRoot, dir, dirName)) {
+      realRoot = fs.realpathSync(resolvedRoot);
+      if (!isDirectChild(realRoot, dir, dirName)) return undefined;
+    }
+    if (!isOwnedScratchDirectory(dir, "audit")) return undefined;
+    realRoot ??= fs.realpathSync(resolvedRoot);
+    if (!isDirectChild(realRoot, fs.realpathSync(dir), dirName)) return undefined;
+    const stat = ownedStat(validPath);
+    if (!stat?.isFile() || stat.size > AUDIT_SIDECAR_MAX_BYTES) return undefined;
+    const noFollow = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+    const nonBlock = typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0;
+    fd = fs.openSync(validPath, fs.constants.O_RDONLY | noFollow | nonBlock);
+    const openStat = fs.fstatSync(fd);
+    if (
+      !openStat.isFile() ||
+      openStat.nlink !== 1 ||
+      openStat.size > AUDIT_SIDECAR_MAX_BYTES ||
+      (process.getuid && openStat.uid !== process.getuid())
+    ) {
+      return undefined;
+    }
+    const raw = readBoundedFd(fd, openStat.size);
+    if (raw === undefined) return undefined;
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      !isRecord(parsed) ||
+      parsed.kind !== AUDIT_SIDECAR_KIND ||
+      parsed.version !== AUDIT_SIDECAR_VERSION ||
+      !Array.isArray(parsed.audits) ||
+      parsed.audits.length === 0
+    ) {
+      return undefined;
+    }
+    const audits: FabricLegacyRenderAudit[] = [];
+    for (const entry of parsed.audits) {
+      const normalized = legacyAudit(entry);
+      if (!normalized) return undefined;
+      audits.push(normalized);
+    }
+    return audits;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+};
+
 const auditFromOperation = (
   operation: FabricExecutionTraceOperationV1,
 ): FabricLegacyRenderAudit => ({
@@ -252,19 +486,27 @@ const auditFromOperation = (
 /**
  * Adapts both old audit-bearing session details and current trace-only details
  * for rendering. Legacy audits win when present so old transcripts retain
- * their historical rich previews.
+ * their historical rich previews. When `loadAuditSidecar` is true and a valid
+ * `auditsPath` sidecar is readable, full audits from the sidecar replace the
+ * trimmed inline summary.
  */
 export const readFabricExecutionRenderDetails = (
   value: unknown,
+  options?: { loadAuditSidecar?: boolean; auditSidecarRoot?: string },
 ): FabricExecutionRenderDetails => {
   if (!isRecord(value)) return { audits: [], phases: [] };
   const trace = isFabricExecutionTraceV1(value.trace) ? value.trace : undefined;
+  const auditsPath = validAuditSidecarPath(value.auditsPath);
+  const sidecarAudits = options?.loadAuditSidecar && auditsPath
+    ? readFabricAuditSidecar(auditsPath, options.auditSidecarRoot)
+    : undefined;
   const oldAudits = Array.isArray(value.audits)
     ? value.audits.map(legacyAudit).filter((audit): audit is FabricLegacyRenderAudit => audit !== undefined)
     : undefined;
   const oldPhases = Array.isArray(value.phases)
     ? value.phases.filter((phase): phase is string => typeof phase === "string")
     : undefined;
+  const omitted = sidecarAudits ? undefined : omittedCalls(value.omittedCalls);
   return {
     ...(value.kernel === "typescript" || value.kernel === "python" ? { kernel: value.kernel } : {}),
     ...(typeof value.success === "boolean"
@@ -292,8 +534,9 @@ export const readFabricExecutionRenderDetails = (
       ? { outputFormatLines: Math.floor(value.outputFormatLines) }
       : {}),
     phases: oldPhases ?? trace?.phases ?? [],
-    audits: oldAudits ?? trace?.operations.map(auditFromOperation) ?? [],
-    ...(omittedCalls(value.omittedCalls) ?? {}),
+    audits: sidecarAudits ?? oldAudits ?? trace?.operations.map(auditFromOperation) ?? [],
+    ...(auditsPath ? { auditsPath } : {}),
+    ...(omitted ?? {}),
   };
 };
 

@@ -225,6 +225,7 @@ export const launchWrapperEnvironment = (request: AgentTransportLaunch): Record<
     PI_FABRIC_LAUNCH_RUN_DIRECTORY: wrapper.runDirectory,
     ...(wrapper.writePolicy ? { PI_FABRIC_LAUNCH_WRITE_POLICY: JSON.stringify(wrapper.writePolicy) } : {}),
     PI_FABRIC_LAUNCH_DEPTH: String(wrapper.depth),
+    ...(wrapper.runner ? { PI_FABRIC_LAUNCH_RUNNER: wrapper.runner } : {}),
   };
 };
 
@@ -321,6 +322,13 @@ const isWrapperSpawnError = (error: unknown, wrapper: string): error is NodeJS.E
   return failedPath === wrapper || syscall === `spawn ${wrapper}`;
 };
 
+const deleteEnvCaseInsensitive = (env: NodeJS.ProcessEnv, target: string): void => {
+  const upper = target.toUpperCase();
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === upper) delete env[key];
+  }
+};
+
 /** Start one Fabric worker launch as a detached process. */
 export const spawnLaunch = async (
   request: AgentTransportLaunch,
@@ -328,9 +336,11 @@ export const spawnLaunch = async (
 ): Promise<DetachedProcess> => {
   const [command, ...args] = await launchArgv(request);
   if (!request.launchWrapper) return spawnArgv(command!, args, request.cwd, options);
-  const env: NodeJS.ProcessEnv = { ...process.env, ...launchWrapperEnvironment(request) };
-  // Never leak an ancestor wrapper's write policy into an unconfined launch.
-  if (!request.launchWrapper.writePolicy) delete env.PI_FABRIC_LAUNCH_WRITE_POLICY;
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // Never leak an ancestor wrapper's write policy or runner (in any casing on Windows).
+  deleteEnvCaseInsensitive(env, "PI_FABRIC_LAUNCH_WRITE_POLICY");
+  deleteEnvCaseInsensitive(env, "PI_FABRIC_LAUNCH_RUNNER");
+  Object.assign(env, launchWrapperEnvironment(request));
   return spawnArgv(command!, args, request.cwd, {
     ...options,
     env,

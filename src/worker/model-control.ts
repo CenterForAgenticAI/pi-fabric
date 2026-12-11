@@ -35,6 +35,7 @@ export class PiModelControl {
     send(frame: Record<string, unknown>): void;
     admitted(model?: string, thinking?: string): void;
     observed(model: string): void;
+    sessionId?: (sessionId: string) => void;
     fail(error: string): void;
   };
 
@@ -108,6 +109,10 @@ export class PiModelControl {
       return true;
     }
     if (this.#awaitingStartup) {
+      const startupState = object(event.data);
+      const trimmedStartup = typeof startupState?.sessionId === "string" ? startupState.sessionId.trim() : "";
+      const startupSessionId = trimmedStartup && trimmedStartup.length <= 256 ? trimmedStartup : undefined;
+      if (startupSessionId) this.io.sessionId?.(startupSessionId);
       this.#awaitingStartup = false;
       this.#resolveModel();
     } else if (command === "get_available_models") {
@@ -128,6 +133,9 @@ export class PiModelControl {
       this.#send("get_state");
     } else {
       const state = object(event.data);
+      const trimmedSession = typeof state?.sessionId === "string" ? state.sessionId.trim() : "";
+      const sessionId = trimmedSession && trimmedSession.length <= 256 ? trimmedSession : undefined;
+      if (sessionId) this.io.sessionId?.(sessionId);
       const actual = identity(state?.model);
       if (actual) this.io.observed(key(actual));
       // A virtual provider key resolves to a concrete backend at stream time.

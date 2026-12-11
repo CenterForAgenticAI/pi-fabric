@@ -243,6 +243,22 @@ export interface AgentRunResult extends AgentRunRecord {
   status: "completed" | "failed" | "stopped" | "timed_out";
 }
 
+export interface AgentWaitOptions {
+  timeoutMs?: number | undefined;
+  signal?: AbortSignal | undefined;
+}
+
+export type AgentWaitTimeoutSnapshot = (
+  | (Omit<AgentRunRecord, "status"> & { status: "queued" | "running" })
+  | (Omit<AgentHandleInfo, "status"> & { status: "queued" | "running" })
+) & {
+  timedOut: true;
+};
+
+export type AgentWaitResult =
+  | (AgentRunResult & { timedOut?: undefined })
+  | AgentWaitTimeoutSnapshot;
+
 export interface AgentHandleInfo {
   id: string;
   name: string;
@@ -367,6 +383,8 @@ export interface AgentLaunchWrapper {
   writePolicy?: FabricWritePolicy;
   /** Recursion depth of the child being launched (the root is 0). */
   depth: number;
+  /** Effective runner id (built-in or custom, e.g. "pi", "pi-durable", "claude", "veda", "agy"). */
+  runner?: string;
 }
 
 export interface AgentTransportLaunch {
@@ -439,6 +457,8 @@ export interface AgentChildQuestionRequest {
   runId: string;
   name: string;
   actorId?: string;
+  /** Real Pi session id of the asking child when observed by the worker. */
+  childSessionId?: string;
   question: Record<string, unknown>;
   /**
    * Set by the manager, never by the child: the run asked to hold questions and

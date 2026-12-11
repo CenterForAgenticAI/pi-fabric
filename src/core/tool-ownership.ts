@@ -26,8 +26,9 @@ export const fabricToolLoadout = (
   _options: { nativeProfile?: boolean } = {},
 ): ToolLoadoutChanges | undefined => {
   if (!exclusive) return undefined;
+  if (!loadout.declared.some((tool) => tool.name === FABRIC_TOOL_NAME)) return undefined;
   const hiddenDeclarations = loadout.registered.map((tool) => tool.name)
-    .filter((name) => name !== "fabric_exec" && !foreground.includes(name));
+    .filter((name) => name !== FABRIC_TOOL_NAME && !foreground.includes(name));
   return { hiddenDeclarations };
 };
 
@@ -47,7 +48,7 @@ export const fabricToolPlacement = (input: {
   foreground?: readonly string[];
 }): FabricToolPlacementResultV1 => {
   const active = new Set(input.active);
-  const exclusive = input.mode !== "orchestration";
+  const exclusive = input.mode !== "orchestration" && active.has(FABRIC_TOOL_NAME);
   const tools: Record<string, FabricToolPlacement> = {};
   const programCallable: string[] = [];
   for (const name of input.tools ?? input.registered) {
@@ -225,7 +226,7 @@ export class FabricToolOwnership {
     const active = this.host.getActiveTools();
     if (active.includes(FABRIC_TOOL_NAME)) return false;
     this.host.setActiveTools([...active, FABRIC_TOOL_NAME]);
-    return true;
+    return this.host.getActiveTools().includes(FABRIC_TOOL_NAME);
   }
 
   // Native prepareLoadout owns visibility. No active tools were removed, so

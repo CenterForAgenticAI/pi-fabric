@@ -22,6 +22,8 @@ import {
   type VerifiedIdleState,
   type VerifiedUiPromptPhase,
 } from "../verified/daemon.js";
+import { loadFabricConfigForScope } from "../config.js";
+import { loadRunnerModules } from "../agents/runner-modules.js";
 import { DaemonIndexDb } from "./index-db.js";
 import {
   DAEMON_OWNER_FORMAT,
@@ -433,6 +435,23 @@ async function spawnRemoteShard(options: {
   };
 }
 
+const isLiveUnixSocket = (socketPath: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    const probe = net.createConnection(socketPath);
+    let settled = false;
+    const finish = (live: boolean): void => {
+      if (settled) return;
+      settled = true;
+      probe.destroy();
+      resolve(live);
+    };
+    probe.setTimeout(500, () => finish(true));
+    probe.once("connect", () => finish(true));
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      finish(error.code !== "ECONNREFUSED" && error.code !== "ENOENT");
+    });
+  });
+
 /**
  * Shared sharded `pi-durable` daemon coordinator server.
  *
@@ -462,6 +481,7 @@ export class FabricDaemonServer {
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
   #closing = false;
+  #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
 
   private constructor(
@@ -496,6 +516,9 @@ export class FabricDaemonServer {
     }
 
     if (process.platform !== "win32" && fs.existsSync(paths.socketPath)) {
+      if (await isLiveUnixSocket(paths.socketPath)) {
+        throw new Error(`Fabric daemon is already running (socket ${paths.socketPath})`);
+      }
       fs.rmSync(paths.socketPath, { force: true });
     }
 
@@ -505,6 +528,22 @@ export class FabricDaemonServer {
     const daemon = new FabricDaemonServer(paths, token, indexDb, server, options);
 
     try {
+      // Preload global agents.runnerModules so custom runners are available
+      // inside the shared daemon without manual in-process registration.
+      try {
+        const startupConfig = loadFabricConfigForScope(
+          { cwd: process.cwd(), agentDir: paths.agentDir, projectTrusted: false },
+          "global",
+        );
+        if (startupConfig.agents.runnerModules?.length) {
+          await loadRunnerModules(startupConfig.agents.runnerModules);
+        }
+      } catch (error) {
+        process.stderr.write(
+          `[pi-fabric] daemon failed to preload agents.runnerModules: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+
       // Open Shard 0 eagerly in-process so model resolution and first submit are instant.
       await daemon.#ensureShard(0);
 
@@ -512,6 +551,7 @@ export class FabricDaemonServer {
         server.once("error", reject);
         server.listen(paths.socketPath, () => {
           server.off("error", reject);
+          daemon.#ownsSocket = true;
           resolve();
         });
       });
@@ -1412,6 +1452,7 @@ export class FabricDaemonServer {
       }
       this.#clients.clear();
 
+      const ownsSocket = this.#ownsSocket || this.#server.listening;
       await new Promise<void>((resolve) => {
         if (!this.#server.listening) return resolve();
         this.#server.close(() => resolve());
@@ -1429,7 +1470,7 @@ export class FabricDaemonServer {
       } catch {
         // Best-effort owner cleanup.
       }
-      if (process.platform !== "win32") {
+      if (process.platform !== "win32" && ownsSocket) {
         try { fs.rmSync(this.paths.socketPath, { force: true }); } catch {}
       }
     })();

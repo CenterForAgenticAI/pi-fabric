@@ -156,6 +156,8 @@ interface ResidentCreateActorCommand {
   requestId: string;
   rootId: string;
   request: FabricActorRequest;
+  /** A registered runner's residentModule, imported by the host before actor creation. */
+  runnerModule?: string;
   createdAt: number;
 }
 
@@ -176,6 +178,28 @@ export interface ResidentCommandResponse {
   /** Set when a claimed request was interrupted; the same concept as a run record's outcome. */
   outcome?: FabricRunOutcome;
   completedAt: number;
+}
+
+/** Error thrown by residency clients while preserving indeterminate outcomes and surviving actor/handle metadata. */
+export class ResidentCommandError extends Error {
+  readonly outcome?: FabricRunOutcome;
+  readonly actor?: FabricActorInfo;
+  readonly handle?: AgentHandleInfo;
+
+  constructor(
+    message: string,
+    details: {
+      outcome?: FabricRunOutcome | undefined;
+      actor?: FabricActorInfo | undefined;
+      handle?: AgentHandleInfo | undefined;
+    } = {},
+  ) {
+    super(message);
+    this.name = "ResidentCommandError";
+    if (details.outcome !== undefined) this.outcome = details.outcome;
+    if (details.actor !== undefined) this.actor = details.actor;
+    if (details.handle !== undefined) this.handle = details.handle;
+  }
 }
 
 export interface ResidentAgentMetadata {

@@ -8,6 +8,7 @@ import type { AgentSessionRuntime, ModelRuntime } from "@earendil-works/pi-codin
 import {
   ownerHeartbeatFields,
   startOwnerHeartbeat,
+  writeFileAtomic,
   writeJsonAtomic,
 } from "../../core/atomic-write.js";
 import {
@@ -19,12 +20,19 @@ import {
   resolveCliPathsFromCwd,
 } from "../compat-pi.js";
 import {
+  createBinaryClientFrameDecoder,
   DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS,
+  encodeBinaryHostMessage,
   encodeHostWireMessage,
+  formatInteractiveHostOwnerEnv,
   HostNdjsonDecoder,
+  INTERACTIVE_HOST_BINARY_MAGIC,
+  INTERACTIVE_HOST_BINARY_PROTOCOL_VERSION,
   INTERACTIVE_HOST_ENV_IDLE_MS,
   INTERACTIVE_HOST_OWNER_FORMAT,
   INTERACTIVE_HOST_PROTOCOL_VERSION,
+  resolveInteractiveHostMaxShards,
+  resolveInteractiveHostMaxWindows,
   resolveInteractiveHostPaths,
   type ClientToHostMessage,
   type HostToClientMessage,
@@ -34,6 +42,15 @@ import {
   type InteractiveHostWindowSummary,
 } from "./protocol.js";
 import { SocketTerminal } from "./socket-terminal.js";
+import {
+  hostedWindowArgv,
+  installWindowScopes,
+  runInWindowScope,
+  runOutsideWindowScope,
+  splitWindowEnvNames,
+  WINDOW_ENV_EXTRA,
+  WindowScope,
+} from "./window-scope.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -54,6 +71,8 @@ interface HostedInteractiveWindow {
   cwd: string;
   createdAt: number;
   terminal: SocketTerminal;
+  /** The window's `process.env` / `process.argv` identity; every call into the window runs inside it. */
+  scope: WindowScope;
   runtime: AgentSessionRuntime;
   closeActiveDurable: () => Promise<void>;
   shutdown: (options?: { fromSignal?: boolean; exitCode?: number; stderr?: string }) => Promise<void>;
@@ -68,6 +87,12 @@ export interface InteractiveHostServerOptions {
   agentDir?: string;
   runtimeDir?: string;
   buildHash?: string;
+  /** Shard index (0 = default primary host; 1..N-1 = lazy overflow shards). */
+  shardIndex?: number;
+  /** Maximum lazy UI host shards before accepting overflow locally. */
+  maxShards?: number;
+  /** Soft window capacity per shard before redirecting new windows to shardIndex + 1. */
+  maxWindows?: number;
   /** Idle auto-exit delay after last window closes (0 disables). Defaults to 10 minutes. */
   idleExitMs?: number;
   /** Optional ModelRuntime factory override for offline tests and benchmarks. */
@@ -117,12 +142,18 @@ export class InteractiveHostServer {
   readonly paths: InteractiveHostPaths;
   readonly token: string;
   readonly startedAt: number;
+  readonly #shardIndex: number;
+  readonly #maxShards: number;
+  readonly #maxWindows: number;
   readonly #idleExitMs: number;
+  readonly #hostWindowEnvNames: readonly string[];
   readonly #modelRuntimeFactory?: (agentDir: string) => Promise<ModelRuntime>;
 
   #server: net.Server | undefined;
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
+  #ownerRefreshTimer: NodeJS.Timeout | undefined;
+  #readyAt = 0;
   #closing: Promise<void> | undefined;
   #closed = false;
 
@@ -134,6 +165,8 @@ export class InteractiveHostServer {
   readonly #activeWindows = new Map<string, HostedInteractiveWindow>();
   readonly #detachedWindows = new Map<string, HostedInteractiveWindow>();
   readonly #connections = new Set<net.Socket>();
+  readonly #wireModes = new WeakMap<net.Socket, "ndjson" | "binary">();
+  #pendingAttaches = 0;
   #nextEditorReqId = 1;
 
   private constructor(
@@ -145,6 +178,9 @@ export class InteractiveHostServer {
     this.paths = paths;
     this.token = token;
     this.startedAt = startedAt;
+    this.#shardIndex = paths.shardIndex;
+    this.#maxShards = resolveInteractiveHostMaxShards(options.maxShards);
+    this.#maxWindows = resolveInteractiveHostMaxWindows(options.maxWindows);
     const envIdle = process.env[INTERACTIVE_HOST_ENV_IDLE_MS];
     const parsedEnvIdle = envIdle !== undefined ? Number.parseInt(envIdle, 10) : Number.NaN;
     this.#idleExitMs =
@@ -152,6 +188,7 @@ export class InteractiveHostServer {
       (Number.isFinite(parsedEnvIdle) && parsedEnvIdle >= 0
         ? parsedEnvIdle
         : DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS);
+    this.#hostWindowEnvNames = splitWindowEnvNames(process.env[WINDOW_ENV_EXTRA]);
     if (options.modelRuntimeFactory) {
       this.#modelRuntimeFactory = options.modelRuntimeFactory;
     }
@@ -159,10 +196,12 @@ export class InteractiveHostServer {
 
   static async start(options: InteractiveHostServerOptions = {}): Promise<InteractiveHostServer> {
     process.setMaxListeners(0);
+    installWindowScopes();
     const paths = resolveInteractiveHostPaths({
       ...(options.agentDir ? { agentDir: options.agentDir } : {}),
       ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
       ...(options.buildHash ? { buildHash: options.buildHash } : {}),
+      ...(options.shardIndex !== undefined ? { shardIndex: options.shardIndex } : {}),
     });
     ensurePrivateDir(paths.runtimeDir);
 
@@ -186,28 +225,30 @@ export class InteractiveHostServer {
   }
 
   async #getSharedModelRuntime(agentDir: string): Promise<ModelRuntime> {
-    const key = path.resolve(agentDir);
-    let pending = this.#sharedModelRuntimes.get(key);
-    if (!pending) {
-      pending = (async () => {
-        if (this.#modelRuntimeFactory) {
-          return this.#modelRuntimeFactory(key);
-        }
-        const sdk = await this.#loadSdk();
-        const runtime = await sdk.ModelRuntime.create({
-          authPath: path.join(key, "auth.json"),
-          modelsPath: path.join(key, "models.json"),
-          signal: AbortSignal.timeout(15_000),
+    return runOutsideWindowScope(async () => {
+      const key = path.resolve(agentDir);
+      let pending = this.#sharedModelRuntimes.get(key);
+      if (!pending) {
+        pending = (async () => {
+          if (this.#modelRuntimeFactory) {
+            return this.#modelRuntimeFactory(key);
+          }
+          const sdk = await this.#loadSdk();
+          const runtime = await sdk.ModelRuntime.create({
+            authPath: path.join(key, "auth.json"),
+            modelsPath: path.join(key, "models.json"),
+            signal: AbortSignal.timeout(15_000),
+          });
+          await runtime.refresh({ allowNetwork: false });
+          return runtime;
+        })().catch((error) => {
+          this.#sharedModelRuntimes.delete(key);
+          throw error;
         });
-        await runtime.refresh({ allowNetwork: false });
-        return runtime;
-      })().catch((error) => {
-        this.#sharedModelRuntimes.delete(key);
-        throw error;
-      });
-      this.#sharedModelRuntimes.set(key, pending);
-    }
-    return pending;
+        this.#sharedModelRuntimes.set(key, pending);
+      }
+      return pending;
+    });
   }
 
   async #boot(skipPrewarm: boolean): Promise<void> {
@@ -247,7 +288,18 @@ export class InteractiveHostServer {
     }
 
     const readyAt = Date.now();
-    const buildOwner = (heartbeatAt: number): InteractiveHostOwnerRecord => ({
+    this.#readyAt = readyAt;
+    this.#writeOwnerFiles(readyAt);
+    this.#stopHeartbeat = startOwnerHeartbeat((heartbeatAt) => {
+      if (this.#closed) return;
+      this.#writeOwnerFiles(heartbeatAt);
+    });
+
+    this.#armIdleTimer();
+  }
+
+  #buildOwnerRecord(heartbeatAt: number): InteractiveHostOwnerRecord {
+    return {
       format: INTERACTIVE_HOST_OWNER_FORMAT,
       protocolVersion: INTERACTIVE_HOST_PROTOCOL_VERSION,
       pid: process.pid,
@@ -255,18 +307,48 @@ export class InteractiveHostServer {
       socketPath: this.paths.socketPath,
       buildHash: this.paths.buildHash,
       agentDir: this.paths.agentDir,
+      shardIndex: this.#shardIndex,
+      activeWindows: this.#activeWindows.size + this.#detachedWindows.size + this.#pendingAttaches,
+      maxWindows: this.#maxWindows,
       startedAt: this.startedAt,
-      readyAt,
+      readyAt: this.#readyAt,
       ...ownerHeartbeatFields(heartbeatAt),
-    });
+    };
+  }
 
-    writeJsonAtomic(this.paths.ownerPath, buildOwner(readyAt), { mode: 0o600, space: 2, newline: true });
-    this.#stopHeartbeat = startOwnerHeartbeat((heartbeatAt) => {
-      if (this.#closed) return;
-      writeJsonAtomic(this.paths.ownerPath, buildOwner(heartbeatAt), { mode: 0o600, space: 2, newline: true });
-    });
+  #writeOwnerFiles(heartbeatAt = Date.now()): void {
+    const record = this.#buildOwnerRecord(heartbeatAt);
+    writeJsonAtomic(this.paths.ownerPath, record, { mode: 0o600, space: 2, newline: true });
+    writeFileAtomic(this.paths.ownerEnvPath, formatInteractiveHostOwnerEnv(record), { mode: 0o600 });
+  }
 
-    this.#armIdleTimer();
+  #scheduleOwnerRefresh(immediate = false): void {
+    if (this.#closed) return;
+    if (immediate) {
+      if (this.#ownerRefreshTimer) {
+        clearTimeout(this.#ownerRefreshTimer);
+        this.#ownerRefreshTimer = undefined;
+      }
+      try {
+        this.#writeOwnerFiles();
+      } catch {
+        // Best-effort owner count update.
+      }
+      return;
+    }
+    if (this.#ownerRefreshTimer) return;
+    runOutsideWindowScope(() => {
+      this.#ownerRefreshTimer = setTimeout(() => {
+        this.#ownerRefreshTimer = undefined;
+        if (this.#closed) return;
+        try {
+          this.#writeOwnerFiles();
+        } catch {
+          // Best-effort owner count update.
+        }
+      }, 25);
+      this.#ownerRefreshTimer.unref?.();
+    });
   }
 
   status(): InteractiveHostStatusSnapshot {
@@ -302,6 +384,8 @@ export class InteractiveHostServer {
       buildHash: this.paths.buildHash,
       socketPath: this.paths.socketPath,
       agentDir: this.paths.agentDir,
+      shardIndex: this.#shardIndex,
+      maxWindows: this.#maxWindows,
       startedAt: this.startedAt,
       uptimeMs: Math.max(0, Date.now() - this.startedAt),
       rssBytes: mem.rss,
@@ -324,18 +408,25 @@ export class InteractiveHostServer {
     this.#clearIdleTimer();
     if (this.#closed || this.#idleExitMs <= 0) return;
     if (this.#activeWindows.size > 0 || this.#detachedWindows.size > 0) return;
-    this.#idleTimer = setTimeout(() => {
-      if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0) {
-        void this.close();
-      }
-    }, this.#idleExitMs);
-    this.#idleTimer.unref?.();
+    runOutsideWindowScope(() => {
+      this.#idleTimer = setTimeout(() => {
+        if (this.#activeWindows.size === 0 && this.#detachedWindows.size === 0) {
+          void this.close();
+        }
+      }, this.#idleExitMs);
+      this.#idleTimer.unref?.();
+    });
   }
 
   #send(socket: net.Socket | undefined, message: HostToClientMessage): void {
     if (!socket || socket.destroyed || !socket.writable) return;
     try {
-      socket.write(encodeHostWireMessage(message));
+      const wireMode = this.#wireModes.get(socket) ?? "ndjson";
+      if (wireMode === "binary") {
+        socket.write(encodeBinaryHostMessage(message));
+      } else {
+        socket.write(encodeHostWireMessage(message));
+      }
     } catch {
       // Client socket dropped mid-write; close handler handles teardown.
     }
@@ -343,12 +434,17 @@ export class InteractiveHostServer {
 
   #onConnection(socket: net.Socket): void {
     this.#connections.add(socket);
-    const decoder = new HostNdjsonDecoder<ClientToHostMessage>();
+    let wireMode: "detecting" | "ndjson" | "binary" = "detecting";
+    let detectBuf: Buffer = Buffer.alloc(0);
+    let ndjsonDecoder: HostNdjsonDecoder<ClientToHostMessage> | undefined;
+    let binaryDecoder: ReturnType<typeof createBinaryClientFrameDecoder> | undefined;
     let authenticated = false;
     let attachedWindow: HostedInteractiveWindow | undefined;
     let attachInFlight = false;
     let pendingTerminal: SocketTerminal | undefined;
+    let pendingScope: WindowScope | undefined;
     let disconnectedBeforeReady = false;
+    const activeScope = () => attachedWindow?.scope ?? pendingScope;
 
     const authTimer = setTimeout(() => {
       if (!authenticated) {
@@ -361,7 +457,34 @@ export class InteractiveHostServer {
     socket.on("data", (chunk: Buffer) => {
       let messages: ClientToHostMessage[];
       try {
-        messages = decoder.push(chunk);
+        if (wireMode === "detecting") {
+          detectBuf = detectBuf.length === 0 ? chunk : Buffer.concat([detectBuf, chunk]);
+          if (detectBuf.length < 4 && detectBuf[0] === INTERACTIVE_HOST_BINARY_MAGIC[0]) {
+            return;
+          }
+          if (
+            detectBuf.length >= 4 &&
+            detectBuf.subarray(0, 4).equals(INTERACTIVE_HOST_BINARY_MAGIC)
+          ) {
+            wireMode = "binary";
+            this.#wireModes.set(socket, "binary");
+            binaryDecoder = createBinaryClientFrameDecoder();
+            const rest = detectBuf.subarray(4);
+            detectBuf = Buffer.alloc(0);
+            messages = rest.length > 0 ? binaryDecoder.push(rest) : [];
+          } else {
+            wireMode = "ndjson";
+            this.#wireModes.set(socket, "ndjson");
+            ndjsonDecoder = new HostNdjsonDecoder<ClientToHostMessage>();
+            const initial = detectBuf;
+            detectBuf = Buffer.alloc(0);
+            messages = ndjsonDecoder.push(initial);
+          }
+        } else if (wireMode === "binary") {
+          messages = binaryDecoder!.push(chunk);
+        } else {
+          messages = ndjsonDecoder!.push(chunk);
+        }
       } catch (error) {
         this.#send(socket, { type: "error", message: error instanceof Error ? error.message : String(error) });
         socket.destroy();
@@ -375,7 +498,9 @@ export class InteractiveHostServer {
             socket.destroy();
             return;
           }
-          if (msg.protocolVersion !== INTERACTIVE_HOST_PROTOCOL_VERSION || !tokensEqual(msg.token, this.token)) {
+          const expectedVersion =
+            wireMode === "binary" ? INTERACTIVE_HOST_BINARY_PROTOCOL_VERSION : INTERACTIVE_HOST_PROTOCOL_VERSION;
+          if (msg.protocolVersion !== expectedVersion || !tokensEqual(msg.token, this.token)) {
             this.#send(socket, { type: "error", message: "Invalid interactive host credentials or protocol version" });
             socket.destroy();
             return;
@@ -410,15 +535,26 @@ export class InteractiveHostServer {
           }
           attachInFlight = true;
           this.#clearIdleTimer();
-          void this.#handleAttach(socket, msg, {
-            onTerminalCreated: (terminal) => {
-              pendingTerminal = terminal;
-            },
-            isDisconnected: () => disconnectedBeforeReady,
-          })
+          // Everything the new window's session does (extension load, input handling,
+          // tools, child processes) runs inside this window's identity scope.
+          const scope = WindowScope.fromIdentity(
+            msg.windowIdentity,
+            hostedWindowArgv(Array.isArray(msg.argv) ? msg.argv : []),
+            this.#hostWindowEnvNames,
+          );
+          pendingScope = scope;
+          void runInWindowScope(scope, () =>
+            this.#handleAttach(socket, msg, scope, {
+              onTerminalCreated: (terminal) => {
+                pendingTerminal = terminal;
+              },
+              isDisconnected: () => disconnectedBeforeReady,
+            }),
+          )
             .then((win) => {
               attachInFlight = false;
               pendingTerminal = undefined;
+              pendingScope = undefined;
               if (!win) return;
               if (disconnectedBeforeReady) {
                 void win.shutdown({ fromSignal: true });
@@ -429,6 +565,7 @@ export class InteractiveHostServer {
             .catch((error: unknown) => {
               attachInFlight = false;
               pendingTerminal = undefined;
+              pendingScope = undefined;
               const message = error instanceof Error ? error.message : String(error);
               this.#send(socket, { type: "exit", code: 1, stderr: `pi-fabric: ${message}` });
               this.#armIdleTimer();
@@ -437,12 +574,14 @@ export class InteractiveHostServer {
         }
 
         if (msg.type === "input") {
-          (attachedWindow?.terminal ?? pendingTerminal)?.feedInput(msg.data);
+          const terminal = attachedWindow?.terminal ?? pendingTerminal;
+          if (terminal) runInWindowScope(activeScope(), () => terminal.feedInput(msg.data));
           continue;
         }
 
         if (msg.type === "resize") {
-          (attachedWindow?.terminal ?? pendingTerminal)?.updateSize(msg.columns, msg.rows);
+          const terminal = attachedWindow?.terminal ?? pendingTerminal;
+          if (terminal) runInWindowScope(activeScope(), () => terminal.updateSize(msg.columns, msg.rows));
           continue;
         }
 
@@ -456,13 +595,17 @@ export class InteractiveHostServer {
         }
 
         if (msg.type === "resumed") {
-          if (attachedWindow?.onResumed) {
-            const cb = attachedWindow.onResumed;
-            attachedWindow.onResumed = undefined;
-            cb(msg.columns, msg.rows);
-          } else {
-            attachedWindow?.terminal.updateSize(msg.columns, msg.rows);
-          }
+          const win = attachedWindow;
+          if (!win) continue;
+          runInWindowScope(win.scope, () => {
+            if (win.onResumed) {
+              const cb = win.onResumed;
+              win.onResumed = undefined;
+              cb(msg.columns, msg.rows);
+            } else {
+              win.terminal.updateSize(msg.columns, msg.rows);
+            }
+          });
           continue;
         }
 
@@ -528,6 +671,7 @@ export class InteractiveHostServer {
   async #handleAttach(
     socket: net.Socket,
     msg: Extract<ClientToHostMessage, { type: "attach" }>,
+    scope: WindowScope,
     hooks: {
       onTerminalCreated: (terminal: SocketTerminal) => void;
       isDisconnected: () => boolean;
@@ -550,8 +694,13 @@ export class InteractiveHostServer {
       this.#activeWindows.set(existing.windowId, existing);
       existing.detached = false;
       existing.socket = socket;
-      existing.terminal.attachClient((out) => this.#send(existing.socket, out), msg.columns, msg.rows);
-      existing.requestRender();
+      // The window now belongs to the reattaching terminal: adopt its terminal env
+      // while preserving the window's original launch argv.
+      existing.scope.assignEnv(msg.windowIdentity, this.#hostWindowEnvNames);
+      runInWindowScope(existing.scope, () => {
+        existing.terminal.attachClient((out) => this.#send(existing.socket, out), msg.columns, msg.rows);
+        existing.requestRender();
+      });
       this.#send(socket, {
         type: "ready",
         windowId: existing.windowId,
@@ -562,6 +711,44 @@ export class InteractiveHostServer {
       });
       return existing;
     }
+
+    // Spill new windows to the next shard once this shard reaches capacity.
+    const currentLoad = this.#activeWindows.size + this.#detachedWindows.size + this.#pendingAttaches;
+    if (currentLoad >= this.#maxWindows && this.#shardIndex + 1 < this.#maxShards) {
+      this.#scheduleOwnerRefresh(true);
+      this.#send(socket, { type: "redirect", shardIndex: this.#shardIndex + 1 });
+      return undefined;
+    }
+
+    this.#pendingAttaches += 1;
+    let admitted = false;
+    if (this.#activeWindows.size + this.#detachedWindows.size + this.#pendingAttaches >= this.#maxWindows) {
+      this.#scheduleOwnerRefresh(true);
+    } else {
+      this.#scheduleOwnerRefresh(false);
+    }
+    try {
+      const result = await this.#handleNewWindowAttach(socket, msg, scope, hooks, t0);
+      admitted = Boolean(result);
+      return result;
+    } finally {
+      this.#pendingAttaches = Math.max(0, this.#pendingAttaches - 1);
+      if (!admitted) {
+        this.#scheduleOwnerRefresh(false);
+      }
+    }
+  }
+
+  async #handleNewWindowAttach(
+    socket: net.Socket,
+    msg: Extract<ClientToHostMessage, { type: "attach" }>,
+    scope: WindowScope,
+    hooks: {
+      onTerminalCreated: (terminal: SocketTerminal) => void;
+      isDisconnected: () => boolean;
+    },
+    t0: number,
+  ): Promise<HostedInteractiveWindow | undefined> {
 
     const sdk = await this.#loadSdk();
     const { setCapabilityOverrides } = await this.#loadTui();
@@ -680,7 +867,9 @@ export class InteractiveHostServer {
     );
 
     if (!this.#themeInitialized) {
-      sdk.initTheme(settingsManager.getTheme(), true);
+      runOutsideWindowScope(() => {
+        sdk.initTheme(settingsManager.getTheme(), true);
+      });
       this.#themeInitialized = true;
     }
 
@@ -704,7 +893,7 @@ export class InteractiveHostServer {
       programResumeFlags: parsed.resumeFlags,
     });
 
-    const windowId = randomUUID().slice(0, 12);
+    const windowId = `s${this.#shardIndex}-${randomUUID().slice(0, 10)}`;
     let rejectWindowClosed!: (error: Error) => void;
     const windowClosedPromise = new Promise<never>((_resolve, reject) => {
       rejectWindowClosed = reject;
@@ -774,7 +963,9 @@ export class InteractiveHostServer {
     let shutdownPromise: Promise<void> | undefined;
     const shutdownWindow = (opts?: { fromSignal?: boolean; exitCode?: number; stderr?: string }): Promise<void> => {
       if (shutdownPromise) return shutdownPromise;
-      shutdownPromise = (async () => {
+      // Shutdown can be triggered from outside the window (socket close, host close); extension
+      // shutdown hooks still act for this window.
+      shutdownPromise = runInWindowScope(scope, async () => {
         mode.isShuttingDown = true;
         mode.onInputCallback = undefined;
         rejectWindowClosed(new HostedWindowClosedError());
@@ -833,9 +1024,10 @@ export class InteractiveHostServer {
           }
           if (win) win.socket = undefined;
           socketTerminal.detachClient();
+          this.#scheduleOwnerRefresh(false);
           this.#armIdleTimer();
         }
-      })();
+      });
       return shutdownPromise;
     };
 
@@ -914,6 +1106,7 @@ export class InteractiveHostServer {
       cwd: sessionCwd,
       createdAt: Date.now(),
       terminal: socketTerminal,
+      scope,
       runtime,
       closeActiveDurable,
       shutdown: shutdownWindow,
@@ -955,6 +1148,10 @@ export class InteractiveHostServer {
     this.#closing = (async () => {
       this.#closed = true;
       this.#clearIdleTimer();
+      if (this.#ownerRefreshTimer) {
+        clearTimeout(this.#ownerRefreshTimer);
+        this.#ownerRefreshTimer = undefined;
+      }
       this.#stopHeartbeat?.();
       this.#stopHeartbeat = undefined;
 
@@ -981,6 +1178,11 @@ export class InteractiveHostServer {
       }
       try {
         if (fs.existsSync(this.paths.ownerPath)) fs.unlinkSync(this.paths.ownerPath);
+      } catch {
+        // Best-effort cleanup.
+      }
+      try {
+        if (fs.existsSync(this.paths.ownerEnvPath)) fs.unlinkSync(this.paths.ownerEnvPath);
       } catch {
         // Best-effort cleanup.
       }

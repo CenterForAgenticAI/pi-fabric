@@ -33,6 +33,8 @@ const primaryEntryPoints = [
   "src/assessment.ts",
   // Public `pi-fabric/scope`; also the extension's first-use scope parser.
   "src/scope.ts",
+  // Public `pi-fabric/window`: a shared-host window's own terminal variables, for extensions.
+  "src/window.ts",
   "src/protocol.ts",
   "src/worker.ts",
   // Full Pi-compatible durable process host; never in extension registration.
@@ -63,10 +65,15 @@ const primaryEntryPoints = [
 // path lets a session that loaded the previous index resolve delayed modules
 // after the installed package is replaced, while preserving lazy evaluation.
 const lazyEntryPoints = [
+  "src/extension.ts",
   "src/extension-copy.ts",
   // Herdr agent status; loaded at the first agent run inside Herdr.
   "src/agents/herdr-status.ts",
+  // Configured custom runner module preloader; loaded lazily when agents.runnerModules is non-empty.
+  "src/agents/runner-modules.ts",
   "src/durable/worker-host.ts",
+  // Durable interactive session factory; loaded after compat-pi installs worker SDK hooks.
+  "src/durable/session.ts",
   "src/type-error-guidance.ts",
   "src/native-discovery.ts",
   "src/native-tool-catalog.ts",
@@ -145,6 +152,7 @@ const lazyEntryPoints = [
   "src/runtime/cpython-runtime.ts",
   "src/runtime/monty-runtime.ts",
   "src/runtime/quickjs-runtime.ts",
+  "src/runtime/zero-vm-bypass.ts",
   "src/runtime/exec-journal.ts",
   "src/runtime/type-checker.ts",
   "src/speculation/scanner.ts",

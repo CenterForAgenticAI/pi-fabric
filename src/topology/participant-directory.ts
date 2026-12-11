@@ -423,17 +423,13 @@ export class ParticipantDirectory implements FabricParticipantSource {
     });
   }
 
-  /** Publish every record and renew this host's lease, as the heartbeat does. */
+  /** Publish changed records and renew this host's lease, as the heartbeat does. */
   async refresh(): Promise<void> {
     return this.#run(true);
   }
 
-  // An event refresh (scheduleRefresh) publishes changed records only. Nested
-  // tool calls schedule one each, and re-stamping unchanged timestamps then
-  // rewrote the whole project mesh state three times per call, synchronously,
-  // on the interactive thread. Liveness stays with the heartbeat: a lease and
-  // its timestamps are renewed by refresh(), or by any refresh once the last
-  // renewal is a heartbeat old, so they are never older than before.
+  // Event refreshes publish changed records without writing a lease unless the
+  // last renewal is a heartbeat old. Explicit refreshes always renew the lease.
   async #run(renew: boolean): Promise<void> {
     if (this.#closed) return;
     if (this.#refreshing) {
@@ -484,8 +480,11 @@ export class ParticipantDirectory implements FabricParticipantSource {
       if (options.scope === "local" && participant.ownerHostId !== this.options.hostId) continue;
       if (options.scope === "lineage" && participant.rootId !== this.options.rootId) continue;
       if (options.kinds && !options.kinds.includes(participant.kind)) continue;
+      const owner = participant.kind === "root" ? hosts.get(participant.ownerHostId) : undefined;
+      const heartbeat = owner && owner.identity.id === participant.ownerIdentityId ? owner.updatedAt : 0;
       byId.set(participant.id, {
         ...participant,
+        ...(heartbeat > participant.updatedAt ? { updatedAt: heartbeat } : {}),
         local: participant.ownerHostId === this.options.hostId,
         stale,
       });
@@ -533,7 +532,16 @@ export class ParticipantDirectory implements FabricParticipantSource {
         const entry = this.mesh.get(keyFor(HOST_PREFIX, participant.ownerHostId));
         const owner = entry && hostFromEntry(entry);
         if (owner && liveOwner(participant, new Map([[owner.id, owner]]), now)) {
-          return { ...participant, local: participant.ownerHostId === this.options.hostId, stale: false };
+          const heartbeat =
+            participant.kind === "root" && owner.identity.id === participant.ownerIdentityId
+              ? owner.updatedAt
+              : 0;
+          return {
+            ...participant,
+            ...(heartbeat > participant.updatedAt ? { updatedAt: heartbeat } : {}),
+            local: participant.ownerHostId === this.options.hostId,
+            stale: false,
+          };
         }
       }
     }
@@ -759,6 +767,12 @@ export class ParticipantDirectory implements FabricParticipantSource {
     for (const [id, record] of desired) this.#localRecords.set(id, record);
     if (!this.options.enabled) return;
 
+    // A record write that fails, for example on mesh lock contention, must not
+    // also skip the lease below: peers would read this live host as stale.
+    let recordError: unknown;
+    const isMeshLockTimeout = (error: unknown): boolean =>
+      error instanceof Error && /Timed out waiting for the Fabric mesh lock/.test(error.message);
+
     const root = [...desired.values()].find(
       (participant) => participant.kind === "root" && participant.id === this.options.rootId,
     );
@@ -790,7 +804,11 @@ export class ParticipantDirectory implements FabricParticipantSource {
       };
       const legacy = renew ? undefined : this.mesh.get(legacySessionKey);
       if (!legacy || legacy.updatedBy.id !== this.options.identity.id || !sameExceptUpdatedAt(legacy.value, value)) {
-        await this.mesh.put({ key: legacySessionKey, value, identity: this.options.identity });
+        await this.mesh
+          .put({ key: legacySessionKey, value, identity: this.options.identity })
+          .catch((error: unknown) => {
+            recordError ??= error;
+          });
       }
     }
 
@@ -818,9 +836,9 @@ export class ParticipantDirectory implements FabricParticipantSource {
     );
     for (const record of desired.values()) {
       const current = existingById.get(record.id);
-      if (current && (renew
-        ? JSON.stringify(current.participant) === JSON.stringify(record)
-        : sameExceptUpdatedAt(current.participant, record))) continue;
+      // Liveness comes from the host lease written below, so a renew does not
+      // rewrite a participant whose only change is its updatedAt stamp.
+      if (current && sameExceptUpdatedAt(current.participant, record)) continue;
       const key = keyFor(PARTICIPANT_PREFIX, record.id);
       const occupied = current?.entry ?? this.mesh.get(key);
       const occupiedParticipant = occupied && participantFromEntry(occupied);
@@ -839,6 +857,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
           continue;
         }
       }
+      let lockTimedOut = false;
       await this.mesh.put({
         key,
         value: record,
@@ -849,14 +868,21 @@ export class ParticipantDirectory implements FabricParticipantSource {
         const latestParticipant = latest && participantFromEntry(latest);
         if (latestParticipant && latestParticipant.ownerHostId !== this.options.hostId) return;
         throw error;
+      }).catch((error: unknown) => {
+        recordError ??= error;
+        if (isMeshLockTimeout(error)) lockTimedOut = true;
       });
+      if (lockTimedOut) break;
     }
     for (const { entry, participant } of existing) {
       if (desired.has(participant.id)) continue;
       await this.mesh.delete({ key: entry.key, ifVersion: entry.version }).catch(() => undefined);
     }
 
-    if (!renew) return;
+    if (!renew) {
+      if (recordError !== undefined) throw recordError;
+      return;
+    }
     // Stamp this host's lease last, once every slower write above is done: a
     // refresh that outruns its own lease must not publish an already-expired
     // lease, which would make peers — and this host's own list() — read the
@@ -891,6 +917,7 @@ export class ParticipantDirectory implements FabricParticipantSource {
           this.#reaping = undefined;
         });
     }
+    if (recordError !== undefined) throw recordError;
   }
 
   /**

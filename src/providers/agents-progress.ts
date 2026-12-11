@@ -1,5 +1,6 @@
+import { isFabricRunnerId } from "../agents/runner-registry.js";
 import type { AgentManager } from "../agents/manager.js";
-import type { AgentRunRecord, AgentRunResult } from "../agents/types.js";
+import type { AgentRunRecord, AgentRunResult, AgentWaitOptions, AgentWaitResult } from "../agents/types.js";
 import type { FabricActorMessage } from "../actors/types.js";
 import type { FabricInvocationContext } from "../protocol.js";
 import {
@@ -53,7 +54,7 @@ export const collectAgentToolPreviewNodes = (
       id: record.id,
       name: record.actorName ?? record.name,
       status: record.status,
-      ...(record.runner === "pi" || record.runner === "pi-durable" || record.runner === "claude" || record.runner === "veda"
+      ...(isFabricRunnerId(record.runner)
         ? { runner: record.runner }
         : {}),
       owner: record.actorId ? "actor" : "agent",
@@ -172,14 +173,34 @@ const agentProgressRevision = (status: AgentProgressStatus): string =>
     "turns" in status ? status.turns : 0,
   ].join(":");
 
-export const waitWithProgress = async (
-  manager: Pick<AgentManager, "wait" | "status">,
+type AgentProgressManager = Pick<AgentManager, "status"> & {
+  wait(id: string, options?: AgentWaitOptions): Promise<AgentWaitResult>;
+};
+
+export async function waitWithProgress(
+  manager: Pick<AgentManager, "status"> & { wait(id: string): Promise<AgentRunResult> },
   transcripts: Pick<AgentTranscriptReader, "read">,
   id: string,
   context: AgentProgressSink,
   agentToolPreviewEnabled: () => boolean,
-): Promise<AgentRunResult> => {
-  const result = manager.wait(id);
+): Promise<AgentRunResult>;
+export async function waitWithProgress(
+  manager: AgentProgressManager,
+  transcripts: Pick<AgentTranscriptReader, "read">,
+  id: string,
+  context: AgentProgressSink,
+  agentToolPreviewEnabled: () => boolean,
+  options: AgentWaitOptions | undefined,
+): Promise<AgentWaitResult>;
+export async function waitWithProgress(
+  manager: AgentProgressManager,
+  transcripts: Pick<AgentTranscriptReader, "read">,
+  id: string,
+  context: AgentProgressSink,
+  agentToolPreviewEnabled: () => boolean,
+  options?: AgentWaitOptions,
+): Promise<AgentWaitResult> {
+  const result: Promise<AgentWaitResult> = options !== undefined ? manager.wait(id, options) : manager.wait(id);
   let lastPreviewRevision: string | undefined;
   try {
     const settled = await waitForResultWithProgress(result, () => {
@@ -207,12 +228,14 @@ export const waitWithProgress = async (
         });
       }
     });
-    context.activity?.({
-      type: "metrics",
-      tokens: settled.usage.input + settled.usage.output,
-      toolCalls: settled.toolCalls,
-      cost: settled.usage.cost,
-    });
+    if ("usage" in settled) {
+      context.activity?.({
+        type: "metrics",
+        tokens: settled.usage.input + settled.usage.output,
+        toolCalls: settled.toolCalls,
+        cost: settled.usage.cost,
+      });
+    }
     return settled;
   } finally {
     try {
@@ -224,7 +247,7 @@ export const waitWithProgress = async (
       // The run may have been cleaned up during cancellation.
     }
   }
-};
+}
 
 export const waitWithActorProgress = async (
   manager: Pick<AgentManager, "list">,

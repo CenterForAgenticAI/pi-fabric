@@ -55,6 +55,7 @@ import {
   effectiveAgentTimeoutMs,
   AgentManager,
 } from "../agents/manager.js";
+import { assertAgentWaitTimeoutMs, MAX_AGENT_WAIT_TIMEOUT_MS } from "../agents/constants.js";
 import { checkedHandoffCompaction } from "../agents/handoff.js";
 import { checkedSeed, completedBranchPrefix, snippetTask } from "../agents/fork-seed.js";
 import { readAgentLineage } from "../agents/child-env.js";
@@ -388,6 +389,16 @@ const nullModelSpelling = (args: Record<string, unknown>): boolean =>
  * here and after preparation deletes a null optional field, which would turn
  * the lookup into the full list, so the schema check cannot be relied on.
  */
+/** True when a null argument is timeoutMs or a spelling the normalizer repairs to timeoutMs. */
+const nullTimeoutSpelling = (
+  actionName: "wait" | "join",
+  args: Record<string, unknown>,
+): boolean =>
+  Object.entries(args).some(
+    ([key, value]) =>
+      value === null && "timeoutMs" in normalizeAgentsArgs(actionName, { [key]: 1 }),
+  );
+
 const refuseInvalidModelsModel = (
   args: Record<string, unknown>,
   prepared: Record<string, unknown>,
@@ -596,6 +607,15 @@ export class AgentsProvider implements FabricProvider {
   ): Record<string, unknown> {
     const prepared = normalizeAgentsArgs(actionName, args);
     if (actionName === "models") refuseInvalidModelsModel(args, prepared);
+    if (
+      (actionName === "wait" || actionName === "join") &&
+      prepared.timeoutMs === undefined &&
+      nullTimeoutSpelling(actionName, args)
+    ) {
+      throw new FabricTraceSafeError(
+        `Invalid agents.wait timeoutMs: expected an integer from 1 to ${MAX_AGENT_WAIT_TIMEOUT_MS}`,
+      );
+    }
     return prepared;
   }
 
@@ -705,6 +725,9 @@ export class AgentsProvider implements FabricProvider {
         return observeExisting(this.observations?.(), "participant", args, context);
       case "run": {
         const runArgs = await this.#applyAgentFile(args, context);
+        await this.manager.ensureRunnerModules?.(
+          typeof runArgs.runner === "string" ? runArgs.runner : this.manager.config.runner,
+        );
         const handle = await this.manager.spawn(
           await this.#applyChildSkills(
             runArgs,
@@ -737,6 +760,9 @@ export class AgentsProvider implements FabricProvider {
         return this.handoff(args, context);
       case "spawn": {
         const spawnArgs = await this.#applyAgentFile(args, context, args.residency);
+        await this.manager.ensureRunnerModules?.(
+          typeof spawnArgs.runner === "string" ? spawnArgs.runner : this.manager.config.runner,
+        );
         const request = await this.#applyChildSkills(
           spawnArgs,
           this.#applySeed(
@@ -790,11 +816,20 @@ export class AgentsProvider implements FabricProvider {
       case "join":
       case "wait": {
         const id = String(args.id);
+        const timeoutMs = assertAgentWaitTimeoutMs(args.timeoutMs);
+        const waitOptions = timeoutMs !== undefined || context.signal
+          ? {
+              ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+              ...(context.signal ? { signal: context.signal } : {}),
+            }
+          : undefined;
         if (this.residency?.hasAgent(id)) {
           const status = this.residency.statusAgent(id);
           context.activity?.({ type: "entity", id, kind: "agent", name: status.name });
           context.update(`Waiting for durable agent ${status.name}`);
-          return this.residency.waitAgent(id, context.signal);
+          return timeoutMs !== undefined
+            ? this.residency.waitAgent(id, context.signal, timeoutMs)
+            : this.residency.waitAgent(id, context.signal);
         }
         let status: ReturnType<AgentManager["status"]>;
         try {
@@ -806,7 +841,9 @@ export class AgentsProvider implements FabricProvider {
           const durable = this.residency.statusAgent(id);
           context.activity?.({ type: "entity", id, kind: "agent", name: durable.name });
           context.update(`Waiting for durable agent ${durable.name}`);
-          return this.residency.waitProjectAgent(id, context.signal);
+          return timeoutMs !== undefined
+            ? this.residency.waitProjectAgent(id, context.signal, timeoutMs)
+            : this.residency.waitProjectAgent(id, context.signal);
         }
         context.activity?.({ type: "entity", id, kind: "agent", name: status.name });
         return waitWithProgress(
@@ -815,6 +852,7 @@ export class AgentsProvider implements FabricProvider {
           id,
           context,
           this.agentToolPreviewEnabled,
+          waitOptions,
         );
       }
       case "status": {
@@ -923,6 +961,7 @@ export class AgentsProvider implements FabricProvider {
         return this.lifecycle.unsubscribe(String(args.id));
       case "models": {
         const runner = checkedRunner(args.runner, this.manager.config.runner);
+        await this.manager.ensureRunnerModules?.(runner);
         const exactKey = checkedModelKey(args.model);
         const runnerAdapter = requireAgentRunner(runner);
         const matching = <T extends { key: string }>(models: readonly T[]): T[] =>
@@ -1071,6 +1110,9 @@ export class AgentsProvider implements FabricProvider {
           : this.manager.cleanup(id, args.deleteBranch === true);
       }
       case "create": {
+        await this.manager.ensureRunnerModules?.(
+          typeof args.runner === "string" ? args.runner : this.manager.config.runner,
+        );
         const createArgs = this.#resolvePiModelArgs(args, context);
         if (createArgs.scope === "global") {
           return this.globalActors.create(actorRequest(createArgs, context, this.manager, false));
@@ -1272,6 +1314,7 @@ export class AgentsProvider implements FabricProvider {
         if (!key) throw new Error("Import requires a template id or name");
         const def = this.globalActors.resolve(key);
         if (!def) throw new Error(`Unknown global actor: ${key}`);
+        await this.manager.ensureRunnerModules?.(def.runner ?? this.manager.config.runner);
         const as =
           typeof args.as === "string" && args.as.trim() ? args.as.trim() : undefined;
         const request = this.globalActors.toRequest(def, as);
@@ -1294,6 +1337,7 @@ export class AgentsProvider implements FabricProvider {
         const actor = this.actorManager.status(String(args.id));
         const overwrite = args.overwrite === true;
         const def = this.actorManager.definition(actor.id);
+        await this.manager.ensureRunnerModules?.(def.runner);
         return this.globalActors.create(def, overwrite);
       }
       case "log": {
@@ -1406,6 +1450,11 @@ export class AgentsProvider implements FabricProvider {
     if (!this.residency) return this.#residentActorClient().createActor(request);
 
     await this.residency.ensureHost();
+    // Custom durable runners must go through ResidentHost.createActor so the
+    // host imports and records their residentModule under residencyRoot/actors.
+    if (request.runner && !BUILT_IN_RUNNER_IDS.has(request.runner) && !request.requires?.length) {
+      return this.residency.createActor(request);
+    }
     let actor: FabricActorInfo;
     try {
       actor = await this.actorManager.create(request);
@@ -1496,7 +1545,7 @@ export class AgentsProvider implements FabricProvider {
   }
 
   #residentActorClient(): ResidentActorClient {
-    const client = ResidentActorClient.fromEnv();
+    const client = ResidentActorClient.fromEnv({ defaultRunner: this.manager.config.runner });
     if (client) return client;
     throw new Error(
       "Durable residency requires a trusted project with Fabric mesh persistence enabled",

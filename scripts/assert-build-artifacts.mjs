@@ -21,6 +21,7 @@ const stable = [
   "jev.js",
   "protocol.js",
   "scope.js",
+  "window.js",
   "core/provider-operations.js",
   "worker.js",
   "durable/worker.js",
@@ -45,6 +46,7 @@ const stable = [
   "cli/host/bootstrap.js",
 ];
 const lazy = [
+  "extension.js",
   "extension-copy.js",
   "durable/worker-host.js",
   "native-discovery.js",
@@ -80,6 +82,7 @@ const lazy = [
   "agents/agent-files.js",
   "agents/child-skills.js",
   "agents/provider-bridge.js",
+  "agents/runner-modules.js",
   "agents/model-pin-guard.js",
   "core/host-sdk.js",
   "fabric-runtime-state.js",
@@ -95,6 +98,7 @@ const lazy = [
   "runtime/cpython-runtime.js",
   "runtime/monty-runtime.js",
   "runtime/quickjs-runtime.js",
+  "runtime/zero-vm-bypass.js",
   "runtime/exec-journal.js",
   "runtime/type-checker.js",
   "speculation/scanner.js",
@@ -225,12 +229,15 @@ const staticClosure = (roots) => {
 };
 
 // Bootstrap diagnostics must survive missing runtime dependencies.
+// cli/compat-pi.js must also stay free of static external imports so
+// runInteractivePiCli can install worker SDK resolve hooks first.
 for (const file of staticClosure([
   join(dist, "worker.js"),
   join(dist, "durable/worker.js"),
   join(dist, "daemon/bootstrap.js"),
   join(dist, "daemon/shard-bootstrap.js"),
   join(dist, "cli/host/bootstrap.js"),
+  join(dist, "cli/compat-pi.js"),
 ])) {
   for (const match of readFileSync(file, "utf8").matchAll(staticImport)) {
     if (!match[1].startsWith(".") && !match[1].startsWith("node:")) {
@@ -262,8 +269,9 @@ const validator = readFileSync(join(dist, "worker/result.js"), "utf8");
 if ([...validator.matchAll(staticImport)].length || /\bimport\s*\(/.test(validator)) {
   throw new Error("Worker validator must be self-contained");
 }
-// Measure the entry Pi actually loads, including every shared static chunk.
-const startupFiles = staticClosure(ownExtensions.map(inDist));
+// Measure the entry Pi actually loads, including its bootstrap target
+// (dist/extension.js) and every shared static chunk.
+const startupFiles = staticClosure([...ownExtensions.map(inDist), join(dist, "extension.js")]);
 const startupBytes = [...startupFiles].reduce((sum, file) => sum + Buffer.byteLength(readFileSync(file)), 0);
 if (startupBytes > 1000 * 1024 || startupFiles.size > 41) {
   throw new Error(`Startup static graph grew beyond its budget: ${startupBytes} bytes in ${startupFiles.size} files`);
@@ -285,6 +293,14 @@ for (const file of startupFiles) {
       throw new Error(`Startup imports the Pi SDK at runtime from ${file}; use import type or src/core/host-sdk.ts`);
     }
   }
+}
+// extension-bootstrap.js throws before chunk load on compiled hosts so jiti
+// re-enters its virtualModules realm for that tiny file alone (#342).
+const bootstrapStaticImports = [...readFileSync(join(dist, "extension-bootstrap.js"), "utf8").matchAll(staticImport)];
+if (bootstrapStaticImports.length > 0) {
+  throw new Error(
+    `extension-bootstrap.js must have no static imports (would evaluate before compiled-host jiti delegation): ${bootstrapStaticImports.map((match) => match[1]).join(", ")}`,
+  );
 }
 // The same holds after startup. Managed installs omit host peers, so a bare SDK
 // import in a natively loaded lazy module has nothing on disk to resolve: the
@@ -333,7 +349,7 @@ if ([...startupFiles].some(file => /class ProviderOperations|Fabric provider ope
 const initialSource = [...startupFiles]
   .map((file) => readFileSync(file, "utf8"))
   .join("\n");
-for (const forbidden of ["src/extension-copy.ts", "src/native-discovery.ts", "src/memory/extractive-history.ts", "src/memory/extractive-index.ts", "src/entropy/compiler.ts", "src/entropy/trial.ts", "src/fabric-runtime-state.ts", "src/core/model-resolution.ts", "src/core/host-sdk-runtime.ts", "src/prewalk/handoff.ts", "src/jev/client.ts", "src/ui/languages/bend.ts", "src/ui/settings.ts", "src/ui/conversation.ts", "src/ui/conversation-chrome.ts", "src/ui/image-overlays.ts", "src/ui/word-diff/line-emphasis.ts", "src/compaction/projections.ts", "src/commands/fabric-handler.ts", "src/core/system-guidance.ts", "src/audit/trace.ts", "src/ui/kitty-viewport.ts", "src/agents/agent-files.ts", "mcporter", "src/durable-host.ts", "src/durable/session.ts", "src/daemon.ts", "src/daemon/server.ts", "src/daemon/shard.ts"]) {
+for (const forbidden of ["src/extension-copy.ts", "src/native-discovery.ts", "src/memory/extractive-history.ts", "src/memory/extractive-index.ts", "src/entropy/compiler.ts", "src/entropy/trial.ts", "src/fabric-runtime-state.ts", "src/core/model-resolution.ts", "src/core/host-sdk-runtime.ts", "src/prewalk/handoff.ts", "src/jev/client.ts", "src/ui/languages/bend.ts", "src/ui/settings.ts", "src/ui/conversation.ts", "src/ui/conversation-chrome.ts", "src/ui/image-overlays.ts", "src/ui/word-diff/line-emphasis.ts", "src/compaction/projections.ts", "src/commands/fabric-handler.ts", "src/core/system-guidance.ts", "src/audit/trace.ts", "src/ui/kitty-viewport.ts", "src/agents/agent-files.ts", "src/agents/runner-modules.ts", "mcporter", "src/durable-host.ts", "src/durable/session.ts", "src/daemon.ts", "src/daemon/server.ts", "src/daemon/shard.ts"]) {
   if (initialSource.includes(forbidden)) {
     throw new Error(`Startup static graph contains lazy module marker: ${forbidden}`);
   }
@@ -342,6 +358,14 @@ for (const forbidden of ["src/extension-copy.ts", "src/native-discovery.ts", "sr
 const cliEntry = join(dist, "cli/index.js");
 if (!readFileSync(cliEntry, "utf8").startsWith("#!/usr/bin/env node\n")) {
   throw new Error("pi-fabric CLI entry lost its node shebang");
+}
+const posixLauncher = join(dist, "cli/pi-fabric");
+if (!existsSync(posixLauncher) || !readFileSync(posixLauncher, "utf8").startsWith("#!/bin/sh\n")) {
+  throw new Error("pi-fabric POSIX launcher missing or lost its /bin/sh shebang");
+}
+const buildHashStamp = join(dist, "cli/host/build-hash.txt");
+if (!existsSync(buildHashStamp) || !/^[0-9a-f]{12}$/.test(readFileSync(buildHashStamp, "utf8").trim())) {
+  throw new Error("pi-fabric interactive host build-hash.txt missing or invalid");
 }
 for (const file of [
   ...staticClosure([cliEntry]),

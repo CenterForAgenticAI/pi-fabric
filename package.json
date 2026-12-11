@@ -1,11 +1,12 @@
 {
   "name": "pi-fabric",
-  "version": "0.144.0",
+  "version": "0.149.5",
   "description": "A programmable tool and agent runtime for Pi",
   "type": "module",
   "main": "./dist/index.js",
   "bin": {
-    "pi-fabric": "./dist/cli/index.js"
+    "pi-fabric": "./dist/cli/pi-fabric",
+    "pi-fabric-node": "./dist/cli/index.js"
   },
   "types": "./dist/index.d.ts",
   "exports": {
@@ -64,10 +65,15 @@
     "./scope": {
       "types": "./dist/scope.d.ts",
       "import": "./dist/scope.js"
+    },
+    "./window": {
+      "types": "./dist/window.d.ts",
+      "import": "./dist/window.js"
     }
   },
   "files": [
     "dist/",
+    "native/",
     "skillsets/",
     "docs/",
     "README.md",
@@ -147,9 +153,9 @@
     "image": "https://raw.githubusercontent.com/fabric-runtime/pi-fabric/main/media/banner.svg"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.7.0",
-    "@earendil-works/pi-codemode": "1.7.0",
-    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/chord": "1.9.1",
+    "@earendil-works/pi-codemode": "1.9.1",
+    "@earendil-works/pi-durable": "1.9.1",
     "@jitl/quickjs-singlefile-mjs-release-sync": "^0.32.0",
     "@lezer/common": "^1.5.2",
     "@lezer/python": "^1.1.19",
@@ -159,7 +165,7 @@
     "cross-spawn": "^7.0.6",
     "diff": "^9.0.0",
     "mcporter": "^0.12.3",
-    "pi-fabric-worker-sdk": "npm:@earendil-works/pi-coding-agent@1.7.0",
+    "pi-fabric-worker-sdk": "npm:@earendil-works/pi-coding-agent@1.9.1",
     "quickjs-emscripten-core": "^0.32.0",
     "shiki": "4.4.3",
     "typescript": "^6.0.3",
@@ -176,10 +182,10 @@
     "@earendil-works/pi-durable": ">=1.4.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0",
+    "@earendil-works/pi-agent-core": "1.9.1",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.9.1",
+    "@earendil-works/pi-tui": "1.9.1",
     "@types/cross-spawn": "^6.0.6",
     "@types/node": "^26.1.2",
     "esbuild": "^0.25.12",

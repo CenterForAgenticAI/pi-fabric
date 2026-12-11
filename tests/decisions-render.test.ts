@@ -7,7 +7,8 @@ import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { DecisionStore, type DecisionRecord } from "../src/decisions/store.js";
 import { routeChildQuestion } from "../src/decisions/host.js";
 import { openFabricDecisions } from "../src/decisions/command.js";
-import type { FabricQuestionRenderers } from "../src/fabric-state.js";
+import { FabricQuestionRenderers } from "../src/fabric-state.js";
+import type { FabricQuestionRenderInputV1 } from "../src/protocol.js";
 import { normalizeFabricConfig } from "../src/config.js";
 import piFabric from "../src/index.js";
 import type { AgentChildQuestionRequest } from "../src/agents/types.js";
@@ -315,21 +316,163 @@ describe("question renderers for routed child questions", () => {
     expect((await store.get(seen[0]!.decision.id))?.status).toBe("cancelled");
   });
 
-  it("leaves a held question on the hold path: the renderer is not consulted", async () => {
+  it("offers a held question to registered renderers and answers it without ctx.ui dialogs", async () => {
     const store = decisionStore();
     const notify = vi.fn();
     const select = vi.fn();
     const context = { hasUI: true, ui: { select, notify } } as unknown as ExtensionContext;
-    const { renderers, seen } = withRenderer(() => undefined);
+    const { renderers, seen } = withRenderer((input) => ({
+      status: "answered",
+      decisionId: input.decision.id,
+      answer: { optionId: "o2" },
+    }));
     const routed = { ...request({ ...pick, hold: true }), hold: true as const };
-    const pending = routeChildQuestion(routed, { context, store, renderers });
-    await vi.waitFor(() => expect(routed.onDecision).toHaveBeenCalledTimes(1));
-    const id = routed.onDecision.mock.calls[0]![0];
-    expect(notify).toHaveBeenCalledWith(expect.stringContaining(id), "info");
-    await store.answer(id, { optionId: "o1" }, human);
-    expect(await pending).toEqual({ value: "Alpha" });
-    expect(seen).toHaveLength(0);
+    expect(await routeChildQuestion(routed, { context, store, renderers })).toEqual({ value: "Beta" });
+    expect(seen).toHaveLength(1);
     expect(select).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(await store.get(seen[0]!.decision.id)).toMatchObject({
+      status: "answered",
+      answer: { optionId: "o2", via: "tui" },
+    });
+  });
+
+  it("keeps a held decision open and notifies instead of opening ctx.ui when a renderer dismisses or declines", async () => {
+    for (const outcome of [
+      (input: RenderInput) => ({ status: "dismissed", decisionId: input.decision.id }),
+      () => undefined,
+      () => { throw new Error("renderer broke"); },
+    ]) {
+      const store = decisionStore();
+      const notify = vi.fn();
+      const select = vi.fn();
+      const context = { hasUI: true, ui: { select, notify } } as unknown as ExtensionContext;
+      const { renderers, seen } = withRenderer(outcome);
+      const routed = { ...request({ ...pick, hold: true }), hold: true as const };
+      const pending = routeChildQuestion(routed, { context, store, renderers });
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
+      const id = routed.onDecision.mock.calls[0]![0];
+      expect(seen).toHaveLength(1);
+      expect(select).not.toHaveBeenCalled();
+      expect(notify).toHaveBeenCalledWith(expect.stringContaining(id), "info");
+      expect((await store.get(id))?.status).toBe("open");
+      await store.answer(id, { optionId: "o1" }, human);
+      expect(await pending).toEqual({ value: "Alpha" });
+    }
+  });
+
+  it("offers an external-record question to renderers without creating a Fabric decision", async () => {
+    const store = decisionStore();
+    const notify = vi.fn();
+    const select = vi.fn();
+    const context = { hasUI: true, ui: { select, notify } } as unknown as ExtensionContext;
+    const { renderers, seen } = withRenderer((input) => ({
+      status: "answered",
+      decisionId: input.decision.id,
+      answer: { text: "handled externally" },
+    }));
+    const routed = {
+      ...request({
+        method: "external",
+        title: "External ask",
+        externalRecord: { system: "pi-decision", id: "dec_ext_42" },
+      }),
+      childSessionId: "child-session-42",
+      hold: true as const,
+    };
+    expect(await routeChildQuestion(routed, { context, store, renderers })).toEqual({ cancelled: true });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.decision).toMatchObject({
+      title: "worker: External ask",
+      externalRecord: { system: "pi-decision", id: "dec_ext_42" },
+      raisedBy: { participantId: "run-1", runId: "run-1", sessionId: "child-session-42" },
+    });
+    expect(await store.list()).toEqual([]);
+    expect(routed.onDecision).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("honors optional externalSystems filters, propagates deadlines, requires method=external, and forwards external asks in nested RPC children", async () => {
+    const store = decisionStore();
+    const notify = vi.fn();
+    const select = vi.fn(async () => "Alpha");
+    const context = { hasUI: true, ui: { select, notify } } as unknown as ExtensionContext;
+
+    // Renderer opted out of external systems (externalSystems: []) is skipped; second renderer handles pi-decision.
+    const seenFirst: unknown[] = [];
+    const seenSecond: FabricQuestionRenderInputV1[] = [];
+    const renderers = new FabricQuestionRenderers();
+    renderers.register(
+      "generic-ui",
+      (input) => {
+        seenFirst.push(input);
+        return { status: "answered", decisionId: input.decision.id, answer: { text: "wrong" } };
+      },
+      { externalSystems: [] },
+    );
+    renderers.register(
+      "pi-decision-ui",
+      (input) => {
+        seenSecond.push(input);
+        return { status: "answered", decisionId: input.decision.id, answer: { text: "ok" } };
+      },
+      { externalSystems: ["pi-decision"] },
+    );
+    const before = Date.now();
+    const nonHeldExternal = request({
+      method: "external",
+      title: "Timed external ask",
+      timeout: 15_000,
+      externalRecord: { system: "pi-decision", id: "dec_timed" },
+    });
+    expect(await routeChildQuestion(nonHeldExternal, { context, store, renderers })).toEqual({ cancelled: true });
+    expect(seenFirst).toHaveLength(0);
+    expect(seenSecond).toHaveLength(1);
+    expect(seenSecond[0]!.decision.deadline).toBeGreaterThanOrEqual(before + 15_000);
+
+    // A non-external method with a stray externalRecord does not hijack the external branch.
+    const stray = request({ ...pick, externalRecord: { system: "pi-decision", id: "dec_stray" } });
+    expect(await routeChildQuestion(stray, { context })).toEqual({ value: "Alpha" });
+    expect(select).toHaveBeenCalledTimes(1);
+
+    // Nested RPC child (no renderers, mode: "rpc", PI_FABRIC_CHILD_QUESTIONS=route) forwards upstream and withdraws on abort.
+    const previousRouteEnv = process.env.PI_FABRIC_CHILD_QUESTIONS;
+    process.env.PI_FABRIC_CHILD_QUESTIONS = "route";
+    try {
+      const setStatus = vi.fn();
+      const rpcContext = { hasUI: true, mode: "rpc", ui: { setStatus, notify } } as unknown as ExtensionContext;
+      const nestedAbort = new AbortController();
+      const nested = {
+        ...request({
+          requestId: "grand-1",
+          method: "external",
+          title: "Grandchild ask",
+          externalRecord: { system: "pi-decision", id: "dec_grand" },
+        }),
+        signal: nestedAbort.signal,
+        hold: true as const,
+      };
+      const pending = routeChildQuestion(nested, { context: rpcContext, store });
+      expect(setStatus).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(setStatus.mock.calls[0]![1] as string)).toMatchObject({
+        v: 1,
+        action: "open",
+        requestId: "run-1:grand-1",
+        externalRecord: { system: "pi-decision", id: "dec_grand" },
+        hold: true,
+      });
+      nestedAbort.abort();
+      expect(await pending).toEqual({ cancelled: true });
+      expect(setStatus).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(setStatus.mock.calls[1]![1] as string)).toEqual({
+        v: 1,
+        action: "withdraw",
+        requestId: "run-1:grand-1",
+      });
+    } finally {
+      if (previousRouteEnv === undefined) delete process.env.PI_FABRIC_CHILD_QUESTIONS;
+      else process.env.PI_FABRIC_CHILD_QUESTIONS = previousRouteEnv;
+    }
   });
 
   it("keeps a select with more options than a decision holds on the direct dialog, unrecorded", async () => {

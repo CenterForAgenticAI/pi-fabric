@@ -27,6 +27,7 @@ import {
   raceShellHang,
   trackShellOperations,
 } from "../core/shell-jobs.js";
+import { createNativeExecBashOperations } from "../core/native-exec-forwarder.js";
 import { parseShellMonitor, shellMonitorSchema } from "../core/shell-monitor.js";
 import { abortSafeReadOperations } from "./pi-read-operations.js";
 import { expandSkillDirMarkersForRead } from "../core/skill-dir.js";
@@ -144,6 +145,7 @@ interface PiToolsProviderHostCapabilities {
   powerShellToolDefinitionFactory: ShellDefinitionFactory | undefined;
   getShellHangMs?: () => number;
   shellJobs?: FabricShellJobStore;
+  nativeExecForwarder?: () => boolean;
 }
 
 const DEFAULT_HOST_CAPABILITIES: PiToolsProviderHostCapabilities = {
@@ -341,6 +343,7 @@ export class PiToolsProvider implements FabricProvider {
   readonly #ownsShellJobs: boolean;
   readonly #getShellHangMs: (() => number) | undefined;
   readonly #requireToolHooks: (() => boolean) | undefined;
+  readonly #nativeExecForwarder: (() => boolean) | undefined;
 
   constructor(
     cwd: string,
@@ -351,6 +354,7 @@ export class PiToolsProvider implements FabricProvider {
     this.#cwd = cwd;
     this.#requireCapturedOverrides = hostCapabilities.requireCapturedOverrides === true;
     this.#requireToolHooks = hostCapabilities.requireToolHooks;
+    this.#nativeExecForwarder = hostCapabilities.nativeExecForwarder;
     const powerShellFactory = hostCapabilities.powerShellToolDefinitionFactory;
     this.#powershellDefinitions = powerShellFactory
       ? new PowerShellCwdDefinitions(powerShellFactory)
@@ -569,6 +573,7 @@ export class PiToolsProvider implements FabricProvider {
     job: ReturnType<FabricShellJobStore["begin"]>,
     middleware: FabricBashMiddlewareV1 | undefined,
     notify?: { topic: string; kind?: string },
+    background = false,
   ): Promise<ToolDefinition<any, any, any>> {
     const cwd = typeof args[PI_BASH_CWD_KEY] === "string" ? args[PI_BASH_CWD_KEY] : this.#cwd;
     if (name === "bash") {
@@ -584,9 +589,18 @@ export class PiToolsProvider implements FabricProvider {
       if (!operations || typeof operations.exec !== "function") {
         throw new Error("Invalid Fabric bash middleware operations; refusing to bypass shell protection");
       }
+      const tracked = trackShellOperations(operations, job, "bash");
+      const finalOperations =
+        !job.durable
+        && !background
+        && !middleware
+        && options?.shellPath === undefined
+        && (this.#nativeExecForwarder?.() ?? true)
+          ? createNativeExecBashOperations(tracked, job)
+          : tracked;
       return PiCodingAgent.createBashToolDefinition(cwd, {
         ...options,
-        operations: trackShellOperations(operations, job, "bash"),
+        operations: finalOperations,
       });
     }
     const create = Reflect.get(PiCodingAgent, "createPowerShellToolDefinition");
@@ -655,7 +669,7 @@ export class PiToolsProvider implements FabricProvider {
     });
     let tool: ToolDefinition<any, any, any>;
     try {
-      tool = await this.#trackedShellDefinition(name, executeArgs, job, middleware, notify);
+      tool = await this.#trackedShellDefinition(name, executeArgs, job, middleware, notify, background);
     } catch (error) {
       await job.finish(null);
       throw error;

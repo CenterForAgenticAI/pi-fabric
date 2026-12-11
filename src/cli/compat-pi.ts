@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { modelsAreEqual, type ImageContent, type Model } from "@earendil-works/pi-ai";
+import type { ImageContent, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Terminal } from "@earendil-works/pi-tui";
 import type {
@@ -21,7 +21,6 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { openInteractiveDurableStorage } from "../durable/interactive-storage.js";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
-import { createDurableInteractiveSession } from "../durable/session.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
 
@@ -365,6 +364,12 @@ function shellQuoteArg(arg: string): string {
   return /^[a-zA-Z0-9._/:=-]+$/.test(arg) ? arg : JSON.stringify(arg);
 }
 
+function sameDirectoryPath(left: string, right: string): boolean {
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 /** Format a copyable `pi-fabric --session <id>` resume command without relying on daemon `process.stdout.isTTY`. */
 export function formatHostedResumeCommand(
   sessionManager: SessionManager,
@@ -375,13 +380,18 @@ export function formatHostedResumeCommand(
   const sessionFile = sessionManager.getSessionFile();
   if (!sessionFile || !fs.existsSync(sessionFile)) return undefined;
   const args = ["pi-fabric"];
-  if (path.resolve(agentDir) !== path.resolve(defaultAgentDir)) {
+  if (!sameDirectoryPath(agentDir, defaultAgentDir)) {
     args.push("--agent-dir", path.resolve(agentDir));
   }
-  if (!sessionManager.usesDefaultSessionDir()) {
-    args.push("--session-dir", sessionManager.getSessionDir());
+  const customSessionDir = typeof sessionManager.getCustomSessionDir === "function"
+    ? sessionManager.getCustomSessionDir()
+    : (!sessionManager.usesDefaultSessionDir() ? sessionManager.getSessionDir() : undefined);
+  if (customSessionDir) {
+    args.push("--session-dir", customSessionDir);
   }
-  args.push("--session", sessionManager.getSessionId());
+  // An ID only finds files in the session directory; a file opened from elsewhere is resumed by its path.
+  const inSessionDir = sameDirectoryPath(path.dirname(sessionFile), sessionManager.getSessionDir());
+  args.push("--session", inSessionDir ? sessionManager.getSessionId() : sessionFile);
   return args.map(shellQuoteArg).join(" ");
 }
 
@@ -527,6 +537,10 @@ export async function createDurableInteractiveRuntime(
     resolveCliModel,
     resolveModelScopeWithDiagnostics,
   } = sdk;
+  // Pi SDK and peer values load lazily so the caller's worker SDK hooks decide
+  // which copy they bind. A static import would evaluate the peer copy first.
+  const { modelsAreEqual } = await import("@earendil-works/pi-ai");
+  const { createDurableInteractiveSession } = await import("../durable/session.js");
 
   const { parsed } = options;
   const trustStore = new ProjectTrustStore(options.agentDir);

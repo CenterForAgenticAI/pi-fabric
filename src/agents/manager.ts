@@ -39,6 +39,8 @@ import {
   type FabricRunnerAdapter,
   type FabricRunnerLaunchContext,
 } from "./runner-registry.js";
+import { loadRunnerModules } from "./runner-modules.js";
+import { validateAgentResult } from "./result.js";
 import {
   HOSTED_STATE_FILE,
   HostedRun,
@@ -60,7 +62,7 @@ import {
   type FabricTraceContextV1,
 } from "./trace-context.js";
 import type { FabricTokenUsagePayload } from "../lifecycle/types.js";
-import { AgentAdmission, assertAgentTask, beginAgentSettlement, createAgentLifecycle, finishAgentSettlement, terminalAgentStatuses, type AgentLifecycleState } from "./lifecycle.js";
+import { AgentAdmission, assertAgentTask, beginAgentSettlement, createAgentLifecycle, finishAgentSettlement, terminalAgentStatuses, toWaitTimeoutSnapshot, type AgentLifecycleState } from "./lifecycle.js";
 import { removeTree } from "./rm.js";
 import {
   adoptedWorkerHandle,
@@ -100,8 +102,11 @@ import type {
   AgentTransportHandle,
   AgentTransportLaunch,
   AgentUsage,
+  AgentWaitOptions,
+  AgentWaitResult,
 } from "./types.js";
-import { WorktreeManager, type AgentWorktreeResult } from "./worktree-manager.js";
+import { WorktreeManager, type AgentWorktreeResult, type WorktreeCleanupPolicy } from "./worktree-manager.js";
+import type { DockerBindMountProbe } from "./worktree-mount-guard.js";
 import { worktreeRollbackError } from "./clone-first-worktree.js";
 import { writeForkSession, writeHandoffSession } from "./handoff.js";
 import {
@@ -147,6 +152,7 @@ import {
   AGENT_STARTUP_MAX_ATTEMPTS,
   AGENT_STARTUP_RETRY_BASE_DELAY_MS,
   AGENT_STATUS_POLL_INTERVAL_MS,
+  assertAgentWaitTimeoutMs,
 } from "./constants.js";
 const NESTED_SNAPSHOT_POLL_MS = 500;
 const TRANSPORT_EXIT_GRACE_MS = 1_000;
@@ -161,6 +167,56 @@ const MAX_RETAINED_RUN_HANDLES = 1_000;
 const MAX_LOG_SUMMARY_CHARS = 7_000;
 const MAX_LOG_DETAIL_CHARS = 900;
 const RETENTION_SWEEP_INTERVAL_MS = 15 * 60 * 1_000;
+
+const raceSubscribed = <T>(
+  subscribe: (listener: (value: T) => void) => () => void,
+  deadline: number | undefined,
+  signal: AbortSignal | undefined,
+): Promise<{ settled: true; value: T } | { settled: false }> => {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error("Operation aborted"));
+  }
+  if (deadline !== undefined && deadline <= Date.now()) {
+    return Promise.resolve({ settled: false });
+  }
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe: (() => void) | undefined;
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener("abort", onAbort);
+      unsubscribe?.();
+      unsubscribe = undefined;
+    };
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(signal?.reason ?? new Error("Operation aborted"));
+    };
+    unsubscribe = subscribe((value) => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve({ settled: true, value });
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (deadline !== undefined) {
+      const remaining = Math.max(0, deadline - Date.now());
+      timer = setTimeout(() => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve({ settled: false });
+      }, remaining);
+      timer.unref?.();
+    }
+  });
+};
 
 export const effectiveAgentTimeoutMs = (
   configuredTimeoutMs: number,
@@ -263,15 +319,17 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   capabilityRequirements?: string[];
   capabilityDigest?: string;
   runnerSessionId?: string;
+  schema?: Record<string, unknown>;
   branch?: string;
   worktree?: string;
   worktreeResult?: AgentWorktreeResult;
+  worktreeCapture?: Promise<void>;
   nestedSnapshot?: AgentRunRecord[];
   nestedSnapshotAt?: number;
   /** Routed child dialogs in flight; aborted at settlement and when a durable hosted run is detached. */
   questions?: AbortController;
   /** Open routed dialogs, oldest first: each title, and the decision behind it once raised. */
-  openQuestions?: Array<{ title: string; decisionId?: string }>;
+  openQuestions?: Array<{ requestId?: string; title: string; decisionId?: string; abort?: AbortController }>;
   /** Routed dialogs not yet answered; close awaits a detached run's cancellations. */
   asks?: Set<Promise<AgentChildQuestionResponse>>;
   latestRecord?: AgentRunRecord;
@@ -620,10 +678,40 @@ const failedRecord = (
   };
 };
 
+const WINDOWS_EXTENDED_PREFIX_RE = /^\\\\\?\\(?=[A-Za-z]:\\)/;
+
+const realFsPath = (targetPath: string): string | undefined => {
+  try {
+    const nativeReal = process.platform === "win32"
+      ? fs.realpathSync.native(targetPath).replace(WINDOWS_EXTENDED_PREFIX_RE, "")
+      : fs.realpathSync.native(targetPath);
+    if (!(process.platform === "win32" && nativeReal.startsWith("\\\\"))) return nativeReal;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return undefined;
+  }
+  try {
+    const real = fs.realpathSync(targetPath);
+    if (!(process.platform === "win32" && real.startsWith("\\\\"))) return real;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+const canonicalWorkerPath = (workerPath: string): string => {
+  const resolved = path.resolve(workerPath);
+  const direct = realFsPath(resolved);
+  if (direct !== undefined) return direct;
+  const parent = realFsPath(path.dirname(resolved));
+  const normalized = parent !== undefined ? path.join(parent, path.basename(resolved)) : resolved;
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+};
+
 export class AgentManager {
   readonly #runs = new Map<string, ManagedAgent>();
   readonly #semaphore: AgentAdmission;
-  readonly #worktrees = new WorktreeManager();
+  readonly #worktrees: WorktreeManager;
   readonly #runRoot: string;
   readonly #managedTempRoot: boolean;
   readonly #parentOwnedRunRoot: boolean;
@@ -678,6 +766,9 @@ export class AgentManager {
   readonly #budget: BudgetLedgerState | undefined;
   readonly #budgetOwned: boolean;
   readonly #uiListeners = new Set<() => void>();
+  readonly #activeWaiters = new Map<string, number>();
+  readonly #runWaiters = new Map<string, Set<(result: AgentRunResult) => void>>();
+  readonly #queuedWaiters = new Map<string, Set<(outcome: QueuedOutcome) => void>>();
   #retentionTimer: NodeJS.Timeout | undefined;
   #retentionSweep: Promise<void> | undefined;
   #budgetSummaryCache: { at: number; value: FabricBudgetSummary } | undefined;
@@ -736,9 +827,14 @@ export class AgentManager {
       executorRuntime?: () => string | undefined;
       /** Optional shared pi-durable daemon client override (paths/client for CLI & tests). */
       sharedDaemon?: import("../daemon/client.js").DaemonClientOptions & { client?: import("../daemon/client.js").FabricDaemonClient };
+      /** Test seam for overriding the Docker bind-mount safety probe before worktree removal. */
+      dockerMountProbe?: DockerBindMountProbe;
     } = {},
   ) {
     this.#semaphore = new AgentAdmission(config.maxConcurrent, Infinity, config.maxDepth);
+    this.#worktrees = new WorktreeManager(
+      options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : undefined,
+    );
     this.#managedTempRoot = options.runRoot === undefined && process.env.PI_FABRIC_RUN_ROOT === undefined;
     this.#runRoot =
       options.runRoot ?? process.env.PI_FABRIC_RUN_ROOT ?? fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-runs-"));
@@ -749,10 +845,15 @@ export class AgentManager {
       path.basename(this.#runRoot) === "nested" &&
       path.basename(path.dirname(this.#runRoot)) === this.#parentLineage.runId;
     this.#retention = options.retention ?? DEFAULT_FABRIC_CONFIG.retention;
-    this.#hasCustomWorkerPath = options.workerPath !== undefined;
+    const defaultWorkerPath = fileURLToPath(new URL("../worker.js", import.meta.url));
+    this.#workerPath = options.workerPath ?? defaultWorkerPath;
+    // The Pi extension and resident host pass Fabric's own packaged worker.js
+    // explicitly; only a path resolving to a different file counts as custom
+    // for shared-daemon eligibility (#504).
+    this.#hasCustomWorkerPath =
+      options.workerPath !== undefined &&
+      canonicalWorkerPath(options.workerPath) !== canonicalWorkerPath(defaultWorkerPath);
     this.#sharedDaemonOptions = options.sharedDaemon;
-    this.#workerPath =
-      options.workerPath ?? fileURLToPath(new URL("../worker.js", import.meta.url));
     this.#fabricExtensionPath =
       options.fabricExtensionPath ?? fileURLToPath(new URL("../index.js", import.meta.url));
     this.#piBinary = resolvePiBinary(options.piBinary);
@@ -853,6 +954,21 @@ export class AgentManager {
       if (fromEnv.length > 0) return fromEnv;
     }
     return undefined;
+  }
+
+  /** Preload any custom runner modules configured in `agents.runnerModules`. */
+  async ensureRunnerModules(runner?: string): Promise<void> {
+    if (runner !== undefined && (BUILT_IN_RUNNER_IDS.has(runner) || getAgentRunner(runner))) {
+      return;
+    }
+    try {
+      await loadRunnerModules(this.config.runnerModules);
+    } catch (error) {
+      // If another module in runnerModules registered the requested runner,
+      // let this run proceed despite an unrelated broken module.
+      if (runner !== undefined && getAgentRunner(runner)) return;
+      throw error;
+    }
   }
 
   /** Resolve once at the caller boundary, before launch or resident/trajectory handoff. */
@@ -993,6 +1109,7 @@ export class AgentManager {
           const managed = this.#runs.get(id);
           if (managed && entry.background) this.#detach(managed, "queued run started detached");
           entry.settle({ launched: true });
+          this.#notifyWaiters(this.#queuedWaiters, id, { launched: true });
           this.#invalidateUiList();
         },
         (error: unknown) => {
@@ -1010,6 +1127,7 @@ export class AgentManager {
           entry.result = result;
           this.#runTransition(id, result.status);
           entry.settle({ result });
+          this.#notifyWaiters(this.#queuedWaiters, id, { result });
           this.#invalidateUiList();
           this.#notifyBackgroundComplete(entry, result);
         },
@@ -1038,6 +1156,10 @@ export class AgentManager {
     if (!this.config.enabled) throw new Error("Agents are disabled in Fabric configuration");
     if (this.#currentDepth >= this.config.maxDepth) {
       throw new Error(`Fabric agent depth limit reached (${this.config.maxDepth})`);
+    }
+    if (this.config.runnerModules?.length) {
+      await this.ensureRunnerModules(request.runner ?? this.config.runner);
+      if (this.#closing) throw new Error("Fabric agent manager is closing");
     }
     request = this.applyRecursiveDefault(request);
     assertAgentTask(request);
@@ -1076,8 +1198,15 @@ export class AgentManager {
     if (request.childSkills && runner !== "pi" && runner !== "pi-durable") {
       throw new Error(`The skills option is supported only by the Pi runners, not ${runner}`);
     }
-    if (request.persistSession === true && runner !== "claude") {
-      throw new Error("persistSession is only supported by the Claude runner");
+    if (request.persistSession === true) {
+      if (BUILT_IN_RUNNER_IDS.has(runner)) {
+        if (runner !== "claude") throw new Error("persistSession is only supported by the Claude runner");
+      } else if (!capabilities.persistentSessions) {
+        throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
+      }
+    }
+    if (request.runnerSessionId !== undefined && !capabilities.persistentSessions) {
+      throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
     }
     if (request.recursive && !capabilities.recursiveFabric) {
       throw new Error(
@@ -1360,6 +1489,9 @@ export class AgentManager {
         ...(request.schema ? { schema: request.schema } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         ...(sessionFile ? { sessionFile } : {}),
+        extensions,
+        ...(request.persistSession === true ? { persistSession: true } : {}),
+        ...(request.runnerSessionId ? { runnerSessionId: request.runnerSessionId } : {}),
         ...(writePolicy ? { writePolicy } : {}),
         ...(request.actorId ? { actorId: request.actorId } : {}),
         ...(request.actorName ? { actorName: request.actorName } : {}),
@@ -1551,6 +1683,7 @@ export class AgentManager {
                 runDirectory,
                 ...(writePolicy ? { writePolicy } : {}),
                 depth: this.#currentDepth + 1,
+                runner,
               },
             }
           : {}),
@@ -1602,6 +1735,7 @@ export class AgentManager {
           : {}),
         ...(request.capabilityDigest ? { capabilityDigest: request.capabilityDigest } : {}),
         ...(request.runnerSessionId ? { runnerSessionId: request.runnerSessionId } : {}),
+        ...(request.schema ? { schema: request.schema } : {}),
         ...(request.traceOrigin ? { traceOrigin: request.traceOrigin } : {}),
         ...(branch ? { branch } : {}),
         ...(worktree ? { worktree } : {}),
@@ -1814,6 +1948,9 @@ export class AgentManager {
    * cannot vouch for settles failed with outcome "indeterminate".
    */
   async recoverHostedRuns(): Promise<string[]> {
+    if (this.config.runnerModules?.length) {
+      await this.ensureRunnerModules().catch(() => undefined);
+    }
     let entries: string[];
     try {
       entries = fs.readdirSync(this.#runRoot);
@@ -2145,30 +2282,164 @@ export class AgentManager {
     return this.wait(handle.id);
   }
 
-  async wait(id: string): Promise<AgentRunResult> {
-    const queued = this.#queued.get(id);
-    if (queued) {
-      queued.background = false;
-      const outcome = await queued.outcome;
-      if ("result" in outcome) {
-        this.#onResultConsumed?.(id);
-        return structuredClone(outcome.result);
+  #enterWait(id: string): void {
+    this.#activeWaiters.set(id, (this.#activeWaiters.get(id) ?? 0) + 1);
+  }
+
+  #leaveWait(id: string): void {
+    const remaining = (this.#activeWaiters.get(id) ?? 1) - 1;
+    if (remaining <= 0) this.#activeWaiters.delete(id);
+    else this.#activeWaiters.set(id, remaining);
+  }
+
+  #subscribeWaiter<T>(
+    map: Map<string, Set<(value: T) => void>>,
+    id: string,
+    listener: (value: T) => void,
+  ): () => void {
+    let listeners = map.get(id);
+    if (!listeners) {
+      listeners = new Set();
+      map.set(id, listeners);
+    }
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0 && map.get(id) === listeners) {
+        map.delete(id);
       }
+    };
+  }
+
+  #notifyWaiters<T>(
+    map: Map<string, Set<(value: T) => void>>,
+    id: string,
+    value: T,
+  ): void {
+    const listeners = map.get(id);
+    if (!listeners) return;
+    map.delete(id);
+    for (const listener of [...listeners]) {
+      listener(value);
     }
-    const managed = this.#requireRun(id);
+  }
+
+  #consumeSettled(managed: ManagedAgent): AgentRunResult {
     managed.background = false;
-    if (!managed.settled) {
-      if (!managed.result) throw new Error(`Agent ${id} has no pending result`);
-      const result = await managed.result;
-      this.#onResultConsumed?.(id);
-      return result;
-    }
     const record = this.#readManagedRecord(managed);
     if (!record || !terminalStatuses.has(record.status)) {
-      throw new Error(`Agent ${id} settled without a result`);
+      throw new Error(`Agent ${managed.id} settled without a result`);
     }
-    this.#onResultConsumed?.(id);
+    this.#onResultConsumed?.(managed.id);
     return this.#withTransportMetadata(record, managed) as AgentRunResult;
+  }
+
+  #flushUnconsumedBackgroundCompletion(id: string): void {
+    if (this.#activeWaiters.has(id)) return;
+    const managed = this.#runs.get(id);
+    if (managed?.settled && managed.background && !managed.completionNotified) {
+      const record = this.#readManagedRecord(managed);
+      if (record && terminalStatuses.has(record.status)) {
+        this.#notifyBackgroundComplete(
+          managed,
+          this.#withTransportMetadata(record, managed) as AgentRunResult,
+        );
+      }
+      return;
+    }
+    const queued = this.#queued.get(id);
+    if (queued?.result && queued.background && !queued.completionNotified) {
+      this.#notifyBackgroundComplete(queued, queued.result);
+    }
+  }
+
+  async wait(id: string): Promise<AgentRunResult>;
+  async wait(
+    id: string,
+    options: { timeoutMs?: undefined; signal?: AbortSignal | undefined },
+  ): Promise<AgentRunResult>;
+  async wait(
+    id: string,
+    options: { timeoutMs: number; signal?: AbortSignal | undefined },
+  ): Promise<AgentWaitResult>;
+  async wait(id: string, options?: AgentWaitOptions): Promise<AgentWaitResult>;
+  async wait(id: string, options?: AgentWaitOptions): Promise<AgentWaitResult> {
+    const timeoutMs = assertAgentWaitTimeoutMs(options?.timeoutMs);
+    const signal = options?.signal;
+    if (signal?.aborted) {
+      throw (signal.reason ?? new Error("Operation aborted"));
+    }
+    const initialQueued = this.#queued.get(id);
+    if (initialQueued?.result) {
+      initialQueued.background = false;
+      this.#onResultConsumed?.(id);
+      return structuredClone(initialQueued.result);
+    }
+    if (!initialQueued) {
+      const existing = this.#requireRun(id);
+      if (existing.settled) {
+        return this.#consumeSettled(existing);
+      }
+    }
+    const deadline = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+    this.#enterWait(id);
+    try {
+      const queued = this.#queued.get(id);
+      if (queued) {
+        if (queued.result) {
+          queued.background = false;
+          this.#onResultConsumed?.(id);
+          return structuredClone(queued.result);
+        }
+        const raced = await raceSubscribed<QueuedOutcome>(
+          (listener) => this.#subscribeWaiter(this.#queuedWaiters, id, listener),
+          deadline,
+          signal,
+        );
+        if (!raced.settled) {
+          if (queued.result) {
+            queued.background = false;
+            this.#onResultConsumed?.(id);
+            return structuredClone(queued.result);
+          }
+          const launched = this.#runs.get(id);
+          if (launched?.settled) {
+            return this.#consumeSettled(launched);
+          }
+          return toWaitTimeoutSnapshot(this.status(id));
+        }
+        if ("result" in raced.value) {
+          queued.background = false;
+          this.#onResultConsumed?.(id);
+          return structuredClone(raced.value.result);
+        }
+      }
+      const managed = this.#requireRun(id);
+      if (managed.settled) {
+        return this.#consumeSettled(managed);
+      }
+      if (!managed.result) throw new Error(`Agent ${id} has no pending result`);
+      if (deadline !== undefined && deadline <= Date.now()) {
+        return toWaitTimeoutSnapshot(this.status(id));
+      }
+      const raced = await raceSubscribed<AgentRunResult>(
+        (listener) => this.#subscribeWaiter(this.#runWaiters, managed.id, listener),
+        deadline,
+        signal,
+      );
+      if (!raced.settled) {
+        if (managed.settled) {
+          return this.#consumeSettled(managed);
+        }
+        return toWaitTimeoutSnapshot(this.status(id));
+      }
+      managed.background = false;
+      this.#onResultConsumed?.(id);
+      return raced.value;
+    } finally {
+      this.#leaveWait(id);
+      this.#flushUnconsumedBackgroundCompletion(id);
+    }
   }
 
   markForeground(id: string): void {
@@ -2254,9 +2525,13 @@ export class AgentManager {
     if (managed.settled && !managed.hosted && managed.unpersistedResult) {
       return managed.unpersistedResult;
     }
-    return managed.settled
+    const record = managed.settled
       ? readRecord(managed.statusFile) ?? managed.latestRecord
       : managed.latestRecord ?? readRecord(managed.statusFile);
+    if (record && !managed.settled && terminalStatuses.has(record.status)) {
+      this.#validateCustomWorkerResult(managed, record);
+    }
+    return record;
   }
 
   status(id: string): AgentRunRecord | AgentHandleInfo {
@@ -2557,6 +2832,17 @@ export class AgentManager {
     );
     const transports = [...all.map((managed) => managed.transport), ...this.#unregisteredTransports];
     const alive = await Promise.all(transports.map((transport) => transport.isAlive().catch(() => true)));
+    if (this.#worktreeCleanupPolicy() !== "manual") {
+      const sweepProbe = this.#worktrees.createSweepMountProbe();
+      for (let index = 0; index < all.length; index++) {
+        const managed = all[index]!;
+        if (!managed.settled || managed.residency === "durable" || managed.workerDetached || alive[index]) continue;
+        await this.#autoCleanupWorktree(managed, undefined, {
+          transportDead: true,
+          dockerMountProbe: sweepProbe,
+        });
+      }
+    }
     // A failed stop is not authority to delete a child's working files.
     if (detached.length === 0 && !alive.some(Boolean)) {
       this.#unregisteredTransports.clear();
@@ -2614,7 +2900,14 @@ export class AgentManager {
       const finishedAt = record?.finishedAt ?? record?.updatedAt;
       return typeof finishedAt === "number" && now - finishedAt >= this.#retention.oneShotRunMs;
     });
+    const sweepProbe =
+      expired.length > 0 && this.#worktreeCleanupPolicy() !== "manual"
+        ? this.#worktrees.createSweepMountProbe()
+        : undefined;
     for (const managed of expired) {
+      if (sweepProbe) {
+        await this.#autoCleanupWorktree(managed, undefined, { dockerMountProbe: sweepProbe });
+      }
       await removeTree(managed.runDirectory).catch(() => undefined);
       if (!fs.existsSync(managed.runDirectory)) this.#runs.delete(managed.id);
     }
@@ -2644,8 +2937,11 @@ export class AgentManager {
     return liveness;
   }
 
-  async #waitForTransportExit(managed: ManagedAgent): Promise<void> {
-    const deadline = Date.now() + TRANSPORT_EXIT_GRACE_MS * 7;
+  async #waitForTransportExit(
+    managed: ManagedAgent,
+    maxWaitMs = TRANSPORT_EXIT_GRACE_MS * 7,
+  ): Promise<void> {
+    const deadline = Date.now() + maxWaitMs;
     const pollIntervalMs =
       managed.transport.livenessPollIntervalMs ?? AGENT_STATUS_POLL_INTERVAL_MS;
     while (Date.now() < deadline && (await managed.transport.isAlive())) {
@@ -2798,6 +3094,12 @@ export class AgentManager {
       // the journal it landed in.
       this.#drainLifecycle(managed);
       if (managed.settled || this.#closing || managed.stopRequested) return false;
+      // Abort any routed questions left open by the previous worker attempt so
+      // they cannot strand the relaunched run in "waiting" / blocked state.
+      if (managed.questions) {
+        managed.questions.abort(new Error("Worker relaunched"));
+        delete managed.questions;
+      }
       fs.rmSync(managed.statusFile, { force: true });
       // Reset the journal before the new child exists: a failure here must not
       // leave a relaunched child running behind a run that settles failed.
@@ -2865,6 +3167,7 @@ export class AgentManager {
         // even if a readable but stale running record remains on disk.
         if (!managed.hosted) managed.unpersistedResult = failed;
       }
+      await this.#captureWorktree(managed).catch(() => undefined);
       this.#settle(managed, failed);
     }
   }
@@ -2879,6 +3182,9 @@ export class AgentManager {
       this.#drainLifecycle(managed);
       const record = readRecord(managed.statusFile);
       if (record) {
+        if (terminalStatuses.has(record.status)) {
+          this.#validateCustomWorkerResult(managed, record);
+        }
         this.#observeProgress(managed, record);
         const previous = managed.latestRecord;
         managed.latestRecord = record;
@@ -2886,14 +3192,16 @@ export class AgentManager {
           !previous ||
           previous.updatedAt !== record.updatedAt ||
           previous.status !== record.status ||
-          previous.currentTool !== record.currentTool
+          previous.currentTool !== record.currentTool ||
+          previous.blockedOn?.since !== record.blockedOn?.since ||
+          previous.blockedOn?.decisionId !== record.blockedOn?.decisionId
         ) {
           managed.latestUiRecord = compactUiRecord(record);
           this.#invalidateUiList();
         }
       }
       if (managed.recursive) this.#nestedAgents(managed);
-      if (record?.runnerSessionId && !managed.runnerSessionId) {
+      if (typeof record?.runnerSessionId === "string" && record.runnerSessionId.length > 0) {
         managed.runnerSessionId = record.runnerSessionId;
       }
       if (record && terminalStatuses.has(record.status)) {
@@ -2989,16 +3297,109 @@ export class AgentManager {
     }
   }
 
-  /** Bounded worktree diff, captured once before settlement. */
-  async #captureWorktree(managed: ManagedAgent): Promise<void> {
-    if (!managed.worktree || managed.worktreeResult || managed.settled) return;
-    // summarize() reports git failures as diffError; anything else leaves the result unset.
-    const summary = await this.#worktrees.summarize(managed.id).catch(() => undefined);
-    if (summary) managed.worktreeResult = summary;
+  #worktreeCleanupPolicy(): WorktreeCleanupPolicy {
+    return this.config.worktree?.cleanup ?? "on-close";
+  }
+
+  /**
+   * Automatically remove a settled, session-owned worktree only when the child
+   * transport is no longer alive, the worktree has no tracked/untracked changes
+   * or commits ahead of baseRef, branch ownership is intact, and no Docker bind
+   * mount overlaps the path.
+   */
+  async #autoCleanupWorktree(
+    managed: ManagedAgent,
+    summary?: AgentWorktreeResult,
+    options: { transportDead?: boolean; dockerMountProbe?: DockerBindMountProbe } = {},
+  ): Promise<boolean> {
+    if (!managed.worktree || managed.residency === "durable" || managed.workerDetached) return false;
+    if (!this.#worktrees.get(managed.id)) return false;
+    if (!options.transportDead && (await managed.transport.isAlive().catch(() => true))) return false;
+    try {
+      const removed = await this.#worktrees.cleanupIfClean(
+        managed.id,
+        summary,
+        options.dockerMountProbe ? { dockerMountProbe: options.dockerMountProbe } : undefined,
+      );
+      if (removed && managed.worktreeResult) managed.worktreeResult.kept = false;
+      return removed;
+    } catch {
+      // Refused (e.g. Docker bind mount, probe failure, or locked worktree) or
+      // transient error: leave the worktree and lease intact for explicit cleanup.
+      return false;
+    }
+  }
+
+  /** Bounded worktree diff, captured once before settlement (single-flight). */
+  #captureWorktree(managed: ManagedAgent): Promise<void> {
+    if (!managed.worktree || managed.worktreeResult || managed.settled) return Promise.resolve();
+    if (managed.worktreeCapture) return managed.worktreeCapture;
+    const capture = (async () => {
+      // summarize() reports git failures as diffError; anything else leaves the result unset.
+      const summary = await this.#worktrees.summarize(managed.id).catch(() => undefined);
+      if (summary) {
+        if (
+          this.#worktreeCleanupPolicy() === "on-settle" &&
+          managed.residency !== "durable" &&
+          !summary.diffError &&
+          summary.diffstat.files === 0 &&
+          summary.changedFiles.length === 0 &&
+          (await this.#worktrees.isClean(managed.id, summary))
+        ) {
+          // Wait briefly for an exiting worker to release its cwd before removing
+          // the worktree; lingering workers stay for on-close cleanup.
+          await this.#waitForTransportExit(managed, TRANSPORT_EXIT_GRACE_MS).catch(() => undefined);
+          const removed = await this.#autoCleanupWorktree(managed, summary);
+          if (removed) summary.kept = false;
+        }
+        managed.worktreeResult = summary;
+      }
+    })().finally(() => {
+      if (managed.worktreeCapture === capture) delete managed.worktreeCapture;
+    });
+    managed.worktreeCapture = capture;
+    return capture;
+  }
+
+  #validateCustomWorkerResult(managed: ManagedAgent, result: AgentRunRecord): void {
+    if (
+      !managed.schema ||
+      managed.hosted ||
+      BUILT_IN_RUNNER_IDS.has(managed.runner) ||
+      result.status !== "completed"
+    ) {
+      return;
+    }
+    const MAX_STRUCTURED_BYTES = 1024 * 1024;
+    if (typeof result.text !== "string") result.text = "";
+    const beforeStatus = result.status;
+    const hadValue = result.value !== undefined;
+    try {
+      validateAgentResult(result, managed.schema);
+      if (result.status === "completed" && result.value !== undefined) {
+        const serialized = JSON.stringify(result.value);
+        if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") > MAX_STRUCTURED_BYTES) {
+          result.status = "failed";
+          result.error = `Structured agent output was invalid: structured value exceeds the ${MAX_STRUCTURED_BYTES}-byte limit`;
+        }
+      }
+    } catch (error) {
+      result.status = "failed";
+      result.error = `Structured agent output was invalid: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (result.status !== beforeStatus) delete result.value;
+    if (result.status !== beforeStatus || (!hadValue && result.value !== undefined)) {
+      try {
+        writeRecord(managed.statusFile, result);
+      } catch {
+        managed.unpersistedResult = result as AgentRunResult;
+      }
+    }
   }
 
   #settle(managed: ManagedAgent, result: AgentRunResult): void {
     if (managed.settled) return;
+    this.#validateCustomWorkerResult(managed, result);
     // Settled by this host: no later host may recover it. Removed before the
     // terminal record lands, so a recovery file never sits beside a host-written
     // terminal status.
@@ -3040,6 +3441,7 @@ export class AgentManager {
     this.#pruneRetainedUiRecords();
     this.#invalidateUiList();
     finishAgentSettlement(managed, result);
+    this.#notifyWaiters(this.#runWaiters, managed.id, result);
     managed.task = "";
     this.#notifyBackgroundComplete(managed, result);
   }
@@ -3048,6 +3450,7 @@ export class AgentManager {
     if (
       managed.background &&
       !managed.completionNotified &&
+      !this.#activeWaiters.has(result.id) &&
       !this.#closing &&
       this.config.notifyOnComplete &&
       this.#onBackgroundComplete
@@ -3090,6 +3493,10 @@ export class AgentManager {
           this.#routeChildQuestion(managed, parsed.data);
           continue;
         }
+        if (parsed.event === "question_cancelled") {
+          this.#cancelChildQuestion(managed, parsed.data);
+          continue;
+        }
         if (parsed.event === "tokens.usage") {
           if (!Object.prototype.hasOwnProperty.call(parsed, "data")) continue;
           const usage = tokenUsagePayloadFromValue(parsed.data);
@@ -3117,7 +3524,15 @@ export class AgentManager {
   #routeChildQuestion(managed: ManagedAgent, data: unknown): void {
     if (typeof data !== "object" || data === null || typeof (data as { requestId?: unknown }).requestId !== "string") return;
     const question = data as Record<string, unknown>;
-    const requestId = question.requestId as string;
+    const requestId = (question.requestId as string).trim();
+    if (!requestId) return;
+    if (
+      typeof question.childSessionId === "string" &&
+      question.childSessionId.trim() &&
+      !managed.runnerSessionId
+    ) {
+      managed.runnerSessionId = question.childSessionId.trim();
+    }
     const steer = (command: Record<string, unknown>): void => {
       try {
         fs.appendFileSync(
@@ -3130,18 +3545,46 @@ export class AgentManager {
       }
     };
     const respond = (response: AgentChildQuestionResponse): void =>
-      steer({ type: "ui_response", requestId, ...response });
+      steer({ type: "ui_response", requestId: question.requestId as string, ...response });
     if (!managed.runnerAdapter.capabilities.questions) {
       respond({ cancelled: true });
       return;
     }
+    const questionAbort = new AbortController();
+    const runQuestions = (managed.questions ??= new AbortController());
     // The worker records the decision in the run's status file, where a session
     // reading a durable run finds it.
-    void this.#askParent(managed, question, (decisionId) => {
-      if (!managed.settled) steer({ type: "ui_decision", requestId, decisionId });
-    }).then((response) => {
-      if (!managed.settled) respond(response);
+    void this.#askParent(
+      managed,
+      question,
+      (decisionId) => {
+        if (!managed.settled && !questionAbort.signal.aborted && !runQuestions.signal.aborted) {
+          steer({ type: "ui_decision", requestId: question.requestId as string, decisionId });
+        }
+      },
+      questionAbort,
+    ).then((response) => {
+      // Do not append a stale ui_response if the worker already withdrew this
+      // question or the attempt was aborted/relaunched (avoids racing a reused requestId).
+      if (!managed.settled && !questionAbort.signal.aborted && !runQuestions.signal.aborted) {
+        respond(response);
+      }
     });
+  }
+
+  #cancelChildQuestion(managed: ManagedAgent, data: unknown): void {
+    if (typeof data !== "object" || data === null) return;
+    const requestId = (data as { requestId?: unknown }).requestId;
+    if (typeof requestId !== "string" || !requestId.trim()) return;
+    // Match only a live (non-aborted) entry so a reused requestId is never
+    // shadowed by an earlier withdrawn entry whose async cleanup is still settling.
+    const open = managed.openQuestions?.find(
+      (entry) => entry.requestId === requestId && entry.abort && !entry.abort.signal.aborted,
+    );
+    if (!open?.abort) return;
+    const error = new Error("Child withdrew question");
+    error.name = "ChildQuestionWithdrawnError";
+    open.abort.abort(error);
   }
 
   /** One routed dialog for a worker or hosted run; any failure cancels it. */
@@ -3149,13 +3592,31 @@ export class AgentManager {
     managed: ManagedAgent,
     question: Record<string, unknown>,
     onDecision?: (decisionId: string) => void,
+    questionAbort = new AbortController(),
   ): Promise<AgentChildQuestionResponse> {
     if (!this.#onChildQuestion || managed.settled) return Promise.resolve({ cancelled: true });
     managed.questions ??= new AbortController();
+    const requestId =
+      typeof question.requestId === "string" && question.requestId.trim() ? question.requestId : undefined;
     const title =
       typeof question.title === "string" && question.title.trim() ? question.title.trim() : "question";
-    // A run can have several questions open; each answer removes only its own.
-    const open: { title: string; decisionId?: string } = { title };
+    const signal = AbortSignal.any([managed.questions.signal, questionAbort.signal]);
+    const statusSessionId = readRecord(managed.statusFile)?.runnerSessionId?.trim();
+    const childSessionId =
+      (typeof question.childSessionId === "string" && question.childSessionId.trim()
+        ? question.childSessionId.trim()
+        : undefined) ??
+      managed.runnerSessionId ??
+      (statusSessionId || undefined);
+    if (childSessionId && !managed.runnerSessionId) {
+      managed.runnerSessionId = childSessionId;
+    }
+    // A run can have several questions open; each answer or withdrawal removes only its own.
+    const open: { requestId?: string; title: string; decisionId?: string; abort?: AbortController } = {
+      ...(requestId ? { requestId } : {}),
+      title,
+      abort: questionAbort,
+    };
     (managed.openQuestions ??= []).push(open);
     if (managed.openQuestions.length === 1) this.#runTransition(managed.id, "waiting");
     this.#invalidateUiList();
@@ -3163,18 +3624,20 @@ export class AgentManager {
       runId: managed.id,
       name: managed.actorName ?? managed.name,
       ...(managed.actorId ? { actorId: managed.actorId } : {}),
+      ...(childSessionId ? { childSessionId } : {}),
       // Both sides must agree: the run asked to hold, and this question carries no deadline of its own.
       ...(managed.holdQuestions && question.hold === true ? { hold: true as const } : {}),
       question,
-      signal: managed.questions.signal,
+      signal,
       onDecision: (decisionId) => {
         open.decisionId = decisionId;
         onDecision?.(decisionId);
         this.#invalidateUiList();
       },
     }).catch((): AgentChildQuestionResponse => ({ cancelled: true })).then((response) => {
-      managed.openQuestions!.splice(managed.openQuestions!.indexOf(open), 1);
-      if (managed.openQuestions!.length === 0 && !managed.settled) this.#runTransition(managed.id, "running");
+      const idx = managed.openQuestions?.indexOf(open) ?? -1;
+      if (idx >= 0) managed.openQuestions!.splice(idx, 1);
+      if (managed.openQuestions?.length === 0 && !managed.settled) this.#runTransition(managed.id, "running");
       managed.asks?.delete(asked);
       this.#invalidateUiList();
       return response;
@@ -3426,7 +3889,9 @@ export class AgentManager {
         : {}),
       ...(managed.capabilityDigest ? { capabilityDigest: managed.capabilityDigest } : {}),
       ...(managed.recursive ? { recursive: true } : {}),
-      ...(managed.runnerSessionId ? { runnerSessionId: managed.runnerSessionId } : {}),
+      ...(managed.latestRecord?.runnerSessionId ?? managed.runnerSessionId
+        ? { runnerSessionId: managed.latestRecord?.runnerSessionId ?? managed.runnerSessionId }
+        : {}),
       ...(managed.transport.sessionId ? { sessionId: managed.transport.sessionId } : {}),
       ...(managed.transport.attachCommand
         ? { attachCommand: managed.transport.attachCommand }
@@ -3490,7 +3955,9 @@ export class AgentManager {
         : {}),
       ...(managed.capabilityDigest ? { capabilityDigest: managed.capabilityDigest } : {}),
       ...(managed.recursive ? { recursive: true } : {}),
-      ...(managed.runnerSessionId ? { runnerSessionId: managed.runnerSessionId } : {}),
+      ...(record.runnerSessionId ?? managed.runnerSessionId
+        ? { runnerSessionId: record.runnerSessionId ?? managed.runnerSessionId }
+        : {}),
       ...(managed.transport.sessionId ? { sessionId: managed.transport.sessionId } : {}),
       ...(managed.transport.attachCommand
         ? { attachCommand: managed.transport.attachCommand }

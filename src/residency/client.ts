@@ -7,10 +7,14 @@ import {
   recordOwnerLiveness,
 } from "../core/atomic-write.js";
 import type { FabricActorInfo, FabricActorRequest } from "../actors/types.js";
-import type { FabricAgentLog, AgentHandleInfo, AgentRunRecord, AgentRunRequest, AgentRunResult } from "../agents/types.js";
+import type { FabricAgentLog, AgentHandleInfo, AgentRunRecord, AgentRunRequest, AgentRunResult, AgentWaitResult } from "../agents/types.js";
+import { assertAgentWaitTimeoutMs } from "../agents/constants.js";
+import { toWaitTimeoutSnapshot } from "../agents/lifecycle.js";
 import { constrainChildToolSelection, readChildToolAllowlist } from "../core/child-tool-allowlist.js";
 import { resolveAgentCwd } from "../agents/manager.js";
-import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
+import { BUILT_IN_RUNNER_IDS, getAgentRunner, requireAgentRunner } from "../agents/runner-registry.js";
+import { loadRunnerModules } from "../agents/runner-modules.js";
+import { assertWorktreeNotDockerMounted } from "../agents/worktree-mount-guard.js";
 import { assertWorktreePathSafe, isFabricWorktreePath } from "../agents/worktree-paths.js";
 import { isValidOvnfsCheckoutName, preserveOvnfsBranch, removeOvnfsWorktree } from "../agents/ovnfs-worktree.js";
 import { hasWorkerRecovery } from "../agents/worker-recovery.js";
@@ -24,6 +28,7 @@ import { scopeCovers, sessionScope, type FabricScope } from "../scope.js";
 import {
   abandonResidentRequest,
   RESIDENT_HOST_FORMAT,
+  ResidentCommandError,
   residentDeliveryPrefix,
   residentHostId,
   residentRoot,
@@ -71,6 +76,62 @@ const untilAborted = <T>(promise: Promise<T>, signal: AbortSignal | undefined, a
     if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+};
+
+const untilAbortedOrDeadline = <T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  deadline: number | undefined,
+  aborted: () => Error,
+): Promise<{ timedOut: false; value: T } | { timedOut: true }> => {
+  if (deadline === undefined) {
+    return untilAborted(promise, signal, aborted).then((value) => ({ timedOut: false as const, value }));
+  }
+  promise.catch(() => undefined);
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      cleanup();
+      reject(aborted());
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const remaining = Math.max(0, deadline - Date.now());
+    timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve({ timedOut: true });
+    }, remaining);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        resolve({ timedOut: false, value });
+      },
+      (error) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        reject(error);
+      },
+    );
   });
 };
 
@@ -264,14 +325,32 @@ export class ResidencyClient {
     await this.#waitForParticipant(id, "actor");
   }
 
+  async #ensureRunnerRegistered(runner: string): Promise<void> {
+    if (BUILT_IN_RUNNER_IDS.has(runner) || getAgentRunner(runner)) return;
+    if (!this.options.config.agents.runnerModules?.length) return;
+    try {
+      await loadRunnerModules(this.options.config.agents.runnerModules);
+    } catch (error) {
+      if (!getAgentRunner(runner)) throw error;
+    }
+  }
+
   async createActor(request: FabricActorRequest): Promise<FabricActorInfo> {
+    const runner = request.runner ?? this.options.config.agents.runner;
+    await this.#ensureRunnerRegistered(runner);
+    const runnerModule = BUILT_IN_RUNNER_IDS.has(runner) ? undefined : requireAgentRunner(runner).residentModule;
+    if (!BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
+      throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
+    }
+    const forwardedRequest = request.runner === undefined ? { ...request, runner } : request;
     await this.ensureHost();
     const response = await this.#command({
       format: RESIDENT_HOST_FORMAT,
       operation: "createActor",
       requestId: randomUUID(),
       rootId: this.options.config.rootId,
-      request,
+      request: forwardedRequest,
+      ...(runnerModule ? { runnerModule } : {}),
       createdAt: Date.now(),
     });
     if (!response.actor) throw new Error("Fabric resident host returned no actor");
@@ -285,6 +364,7 @@ export class ResidencyClient {
       : { ...request, cwd: resolveAgentCwd(this.options.config.cwd, request.cwd) };
     // Registration is process-local: the resident host must import the runner too.
     const runner = request.runner ?? this.options.config.agents.runner;
+    await this.#ensureRunnerRegistered(runner);
     const runnerModule = BUILT_IN_RUNNER_IDS.has(runner) ? undefined : requireAgentRunner(runner).residentModule;
     if (!BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
       throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
@@ -387,7 +467,12 @@ export class ResidencyClient {
       typeof directory === "string" && hasWorkerRecovery(directory);
   }
 
-  async waitAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult> {
+  async waitAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult>;
+  async waitAgent(id: string, signal: AbortSignal | undefined, timeoutMs: number): Promise<AgentWaitResult>;
+  async waitAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult>;
+  async waitAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult> {
+    const validatedTimeoutMs = assertAgentWaitTimeoutMs(timeoutMs);
+    const deadline = validatedTimeoutMs !== undefined ? Date.now() + validatedTimeoutMs : undefined;
     const aborted = (): Error => new Error(`Waiting for durable Fabric agent ${id} was aborted`);
     let hostStarts = 0;
     while (true) {
@@ -403,6 +488,9 @@ export class ResidencyClient {
       if (!this.#liveOwner()) {
         const current = this.statusAgent(id);
         if (terminal(current.status) && "startedAt" in current && !this.#workerStopNeedsRecovery(id, current)) continue;
+        if (deadline !== undefined && deadline <= Date.now()) {
+          return toWaitTimeoutSnapshot(current);
+        }
         // A new host reattaches hosted runs and opted-in durable workers.
         // Preserve main's explicit settlement for runs with no recovery owner.
         const runDirectory = this.#metadata(id)?.runDirectory;
@@ -420,10 +508,24 @@ export class ResidencyClient {
         hostStarts += 1;
         // A start failure rejects the wait. An aborted wait stops waiting; the
         // host start itself runs on and the next host idles out if unused.
-        await untilAborted(this.ensureHost(), signal, aborted);
+        const ensured = await untilAbortedOrDeadline(this.ensureHost(), signal, deadline, aborted);
+        if (ensured.timedOut) {
+          const latest = this.statusAgent(id);
+          if (terminal(latest.status) && "startedAt" in latest && !this.#workerStopNeedsRecovery(id, latest)) {
+            this.acknowledgeCompletion(id);
+            return latest as AgentRunResult;
+          }
+          return toWaitTimeoutSnapshot(latest);
+        }
         continue;
       }
-      await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return toWaitTimeoutSnapshot(status);
+        await sleepUnlessAborted(Math.min(STATUS_POLL_MS, remaining), signal).catch(() => undefined);
+      } else {
+        await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      }
     }
   }
 
@@ -449,30 +551,38 @@ export class ResidencyClient {
    * host is not running. It reads only: the completion receipt stays with the
    * owning session.
    */
-  async waitProjectAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult> {
-    const settled = (metadata: ResidentAgentMetadata): AgentRunResult | undefined => {
-      const status = this.#statusFrom(metadata);
-      return terminal(status.status) && "startedAt" in status ? status as AgentRunResult : undefined;
-    };
+  async waitProjectAgent(id: string, signal?: AbortSignal): Promise<AgentRunResult>;
+  async waitProjectAgent(id: string, signal: AbortSignal | undefined, timeoutMs: number): Promise<AgentWaitResult>;
+  async waitProjectAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult>;
+  async waitProjectAgent(id: string, signal?: AbortSignal, timeoutMs?: number): Promise<AgentWaitResult> {
+    const validatedTimeoutMs = assertAgentWaitTimeoutMs(timeoutMs);
+    const deadline = validatedTimeoutMs !== undefined ? Date.now() + validatedTimeoutMs : undefined;
+    const isSettled = (status: AgentRunRecord | AgentHandleInfo): status is AgentRunResult =>
+      terminal(status.status) && "startedAt" in status;
     // Find the owning root once; each poll re-reads and re-checks the record there.
     const found = this.#projectAgent(id);
     while (true) {
       if (signal?.aborted) throw new Error(`Waiting for durable Fabric agent ${id} was aborted`);
       const project = found && this.#projectAgentAt(found.residencyRoot, id);
       if (!project) throw new Error(`Unknown durable Fabric agent: ${id}`);
-      const result = settled(project.metadata);
-      if (result) return result;
+      const status = this.#statusFrom(project.metadata);
+      if (isSettled(status)) return status;
       if (!this.#liveOwner(path.join(project.residencyRoot, "owner.json"), project.hostId)) {
         // The host may have settled the run and exited between the two reads.
-        const late = settled(project.metadata);
-        if (late) return late;
+        const late = this.#statusFrom(project.metadata);
+        if (isSettled(late)) return late;
         // A restarted host re-attaches only hosted runs (see waitAgent).
-        const current = this.#statusFrom(project.metadata);
-        throw new Error("hosted" in current && current.hosted
+        throw new Error("hosted" in late && late.hosted
           ? `Durable Fabric agent ${id} is unfinished and the resident host of the session that started it is not running; resume that session to re-attach it`
           : `Durable Fabric agent ${id} is unfinished and the resident host of the session that started it is not running, so it cannot finish`);
       }
-      await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return toWaitTimeoutSnapshot(status);
+        await sleepUnlessAborted(Math.min(STATUS_POLL_MS, remaining), signal).catch(() => undefined);
+      } else {
+        await sleepUnlessAborted(STATUS_POLL_MS, signal).catch(() => undefined);
+      }
     }
   }
 
@@ -544,6 +654,7 @@ export class ResidencyClient {
       const gitRoot = metadata.worktreeGitRoot ?? this.options.config.projectRoot;
       if (metadata.worktreeBackend === "ovnfs" && metadata.ovnfsName) {
         const worktree = metadata.handle.worktree;
+        await assertWorktreeNotDockerMounted(worktree);
         if (deleteBranch && metadata.handle.branch && fs.existsSync(path.join(worktree, ".git"))) {
           const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree, timeoutMs: 30_000 })).stdout.trim();
           if (actualBranch !== metadata.handle.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
@@ -565,6 +676,7 @@ export class ResidencyClient {
         // a root recorded through a symlink (macOS /var, /tmp) still owns its worktrees.
         const canonicalGitRoot = fs.existsSync(gitRoot) ? fs.realpathSync.native(gitRoot) : gitRoot;
         assertWorktreePathSafe(canonicalGitRoot, worktree);
+        await assertWorktreeNotDockerMounted(worktree);
         if (deleteBranch && metadata.handle.branch) {
           const actualBranch = (await executeFile("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktree, timeoutMs: 30_000 })).stdout.trim();
           if (actualBranch !== metadata.handle.branch) throw new Error("Refusing cleanup: worktree branch ownership changed");
@@ -601,7 +713,13 @@ export class ResidencyClient {
         const response = readJson<ResidentCommandResponse>(responsePath);
         if (response?.format === RESIDENT_HOST_FORMAT && response.requestId === command.requestId) {
           fs.rmSync(responsePath, { force: true });
-          if (!response.ok) throw new Error(response.error ?? "Fabric resident host rejected request");
+          if (!response.ok) {
+            throw new ResidentCommandError(response.error ?? "Fabric resident host rejected request", {
+              outcome: response.outcome,
+              actor: response.actor,
+              handle: response.handle,
+            });
+          }
           return response;
         }
         const owner = this.#liveOwner();
