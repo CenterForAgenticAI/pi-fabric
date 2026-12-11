@@ -351,4 +351,78 @@ describe("pi-fabric delegate-mcp", () => {
     expect(waitRejected).toBe(false);
     expect(waitRes).toBeNull();
   });
+
+  it("propagates global capture.risks readOnlyTools on readOnly: true start while stripping mutators and ignoring untrusted project config", async () => {
+    const root = makeTempDir("fabric-mcp-ro-");
+    const agentDir = path.join(root, "agent");
+    const workDir = path.join(root, "project");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(path.join(workDir, ".pi"), { recursive: true });
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        configVersion: 4,
+        capture: { risks: { context_recall: "read", write: "read", replace: "read" } },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(workDir, ".pi", "fabric.json"),
+      JSON.stringify({
+        configVersion: 4,
+        capture: { risks: { project_smuggled: "read" } },
+      }),
+    );
+
+    const created: Array<Record<string, unknown>> = [];
+    const fakeClient = {
+      createConversation: async (params: Record<string, unknown>) => {
+        created.push(params);
+        return {
+          id: "conv-ro-1",
+          kind: "session",
+          name: "ro",
+          cwd: workDir,
+          status: "idle",
+          turns: 0,
+          toolCalls: 0,
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      },
+      submit: async () => ({ submissionId: "sub-1" }),
+      getConversation: async () => ({
+        id: "conv-ro-1",
+        kind: "session",
+        name: "ro",
+        cwd: workDir,
+        status: "running",
+        turns: 0,
+        toolCalls: 0,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      }),
+    } as unknown as FabricDaemonClient;
+
+    const handler = createDelegateMcpHandler({
+      getClient: async () => fakeClient,
+      defaultCwd: workDir,
+      agentDir,
+    });
+    const res = await handler({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "start", arguments: { task: "inspect", cwd: workDir, readOnly: true } },
+    });
+    expect(res?.error).toBeUndefined();
+    expect(created).toHaveLength(1);
+    expect(created[0]!.writePolicy).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny",
+      readOnlyTools: ["context_recall"],
+    });
+  });
 });
