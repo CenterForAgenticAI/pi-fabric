@@ -1427,6 +1427,9 @@ export async function createPiExtensionBridge(
     };
     return {
       ui,
+      // Pi's ExtensionMode: "tui" only while an interactive client answers
+      // dialogs; otherwise "print", which like a headless daemon has no dialog UI.
+      mode: interactive ? "tui" : "print",
       hasUI: interactive,
       cwd,
       sessionManager,
