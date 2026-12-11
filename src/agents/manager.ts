@@ -120,6 +120,7 @@ import {
   type FabricWritePolicy,
 } from "./child-env.js";
 import { launchScope, normalizeScope } from "../scope.js";
+import { effectiveChildMaxTurns } from "./child-limits.js";
 import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
 import type { FabricCompactionBudget } from "../compaction/hook.js";
 
@@ -1254,6 +1255,8 @@ export class AgentManager {
     const scope = asDurableRefusal(() => launchScope(request.scope, request.inheritedScope));
     asDurableRefusal(() => checkedTraceContext(request));
     const thinkingBounds = asDurableRefusal(() => this.childThinkingBounds(request.thinkingBounds));
+    // The run's own turn limit (or agents.maxTurnsPerChild); 0 means none. Checked before launch side effects.
+    const maxTurns = asDurableRefusal(() => effectiveChildMaxTurns(request.maxTurns, this.config));
     const requiresFabricKernel = kernel === "python" || request.kernel === "typescript";
     let tools = asDurableRefusal(() => this.#childTools(request, runnerAdapter, requiresFabricKernel));
     if (runner === "claude") asDurableRefusal(() => mapClaudeTools(tools));
@@ -1462,6 +1465,7 @@ export class AgentManager {
         runDirectory,
         residency,
         deadlineAt: Date.now() + timeoutMs,
+        ...(maxTurns > 0 ? { maxTurns } : {}),
         depth: this.#currentDepth + 1,
         lineage,
         ...(traceContext ? { traceContext } : {}),
@@ -1568,9 +1572,7 @@ export class AgentManager {
         ...(this.config.maxTokensPerChild > 0
           ? ["--max-tokens", String(this.config.maxTokensPerChild)]
           : []),
-        ...(this.config.maxTurnsPerChild > 0
-          ? ["--max-turns", String(this.config.maxTurnsPerChild)]
-          : []),
+        ...(maxTurns > 0 ? ["--max-turns", String(maxTurns)] : []),
         "--transport",
         adapter.kind,
         ...(recursive || inheritedFullCodeMode || requiresFabricKernel
@@ -2641,9 +2643,7 @@ export class AgentManager {
       this.#settle(managed, result);
       return result;
     }
-    await this.#stopWorkerRunner(managed);
-    await managed.transport.stop();
-    await this.#waitForTransportExit(managed);
+    await this.#stopTransportBounded(managed);
     const terminal = readRecord(managed.statusFile);
     const record =
       terminal && terminalStatuses.has(terminal.status)
@@ -2901,6 +2901,37 @@ export class AgentManager {
       this.#pruneRetainedUiRecords();
       this.#invalidateUiList();
     }
+  }
+
+  /** Bound worker-runner stop, transport.stop, and exit wait so agents.stop never hangs (#797). */
+  async #stopTransportBounded(
+    managed: ManagedAgent,
+    maxWaitMs = TRANSPORT_EXIT_GRACE_MS * 7,
+  ): Promise<void> {
+    const withinBudget = async (budgetMs: number, operation: () => Promise<unknown>): Promise<void> => {
+      if (budgetMs <= 0) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(operation).catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, budgetMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const runnerBudget = Math.min(2_000, Math.floor(maxWaitMs / 3));
+    const transportBudget = Math.min(3_000, Math.floor(maxWaitMs / 2));
+    const started = Date.now();
+    await withinBudget(runnerBudget, () => this.#stopWorkerRunner(managed));
+    // Always run transport.stop with its own budget even if #stopWorkerRunner hung,
+    // so the underlying OS process is still killed.
+    await withinBudget(transportBudget, () => managed.transport.stop());
+    const remaining = Math.max(0, maxWaitMs - (Date.now() - started));
+    if (remaining > 0) await this.#waitForTransportExit(managed, remaining);
   }
 
   /** A custom worker runner's own stop hook, before the transport kills the process. */

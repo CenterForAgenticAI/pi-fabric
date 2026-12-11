@@ -75,6 +75,8 @@ export interface FabricRunnerLaunchContext {
   residency: "session" | "durable";
   /** Run deadline in epoch milliseconds. */
   deadlineAt: number;
+  /** Effective turn limit of this run (request `maxTurns` or agents.maxTurnsPerChild); absent means none. */
+  maxTurns?: number;
   depth: number;
   lineage: FabricAgentLineage;
   /** W3C trace context an extension supplied for this run; export it as TRACEPARENT/TRACESTATE. */
