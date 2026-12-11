@@ -3,6 +3,7 @@ import { registerJevAuth } from "./jev/auth.js";
 import type {
   ExtensionAPI,
   ExtensionContext,
+  ExtensionToolContext,
 } from "@earendil-works/pi-coding-agent";
 import { defaultCodePreviewSettings } from "./ui/code-preview.js";
 import {
@@ -83,6 +84,7 @@ import {
   FABRIC_COMPACTION_OWNER_EVENT,
   FABRIC_COMPONENT_REGISTER_EVENT,
   FABRIC_PROGRAM_RUN_EVENT,
+  PI_AGY_HOST_BRIDGE_QUERY_EVENT,
   FABRIC_PROVIDER_REGISTER_EVENT,
   FABRIC_PROVIDER_WITHDRAW_EVENT,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
@@ -615,6 +617,210 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   });
   registerHandoffCompletionRenderer(pi);
   pi.registerTool(fabricTool);
+
+  // @caair/pi-agy asks each window for a fabric_exec adapter on this channel
+  // and calls it from its MCP bridge. Only named fields cross the boundary and
+  // every run uses this window's live session context.
+  let agyCallSeq = 0;
+  const forbiddenAgyPayloadKeys = new Set(["__proto__", "constructor", "prototype"]);
+  const sanitizeAgyBridgeText = (raw: string): string => {
+    const line = raw.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim();
+    return line.length > 500 ? `${line.slice(0, 500)}… [truncated]` : line;
+  };
+  const copyAgyBridgePayloads = (value: unknown): Record<string, string> | undefined | null => {
+    if (value === undefined) return undefined;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return null;
+    const out: Record<string, string> = {};
+    for (const key of Object.keys(value)) {
+      if (forbiddenAgyPayloadKeys.has(key)) return null;
+      const entry = (value as Record<string, unknown>)[key];
+      if (typeof entry !== "string") return null;
+      out[key] = entry;
+    }
+    return out;
+  };
+  const unsubscribeAgyHostBridge = pi.events.on(PI_AGY_HOST_BRIDGE_QUERY_EVENT, (value: unknown) => {
+    let register: unknown;
+    try {
+      register = typeof value === "object" && value !== null ? (value as { register?: unknown }).register : undefined;
+    } catch {
+      return;
+    }
+    if (typeof register !== "function") return;
+    const executeFabricExec = async (args: unknown, signal?: AbortSignal): Promise<{ text: string; isError?: boolean }> => {
+      let code: unknown;
+      let timeoutMs: unknown;
+      let description: unknown;
+      let background: unknown;
+      let rawPayloads: unknown;
+      let payloads: Record<string, string> | undefined | null;
+      try {
+        if (typeof args === "object" && args !== null && !Array.isArray(args)) {
+          const record = args as Record<string, unknown>;
+          code = record.code;
+          timeoutMs = record.timeoutMs;
+          description = record.description;
+          background = record.background;
+          rawPayloads = record.payloads;
+        }
+      } catch {
+        code = undefined;
+      }
+      if (typeof code !== "string" || code.trim().length === 0) {
+        return { text: 'fabric_exec: "code" must be a non-empty string.', isError: true };
+      }
+      if (background !== undefined && typeof background !== "boolean") {
+        return { text: 'fabric_exec: "background" must be a boolean.', isError: true };
+      }
+      try {
+        payloads = copyAgyBridgePayloads(rawPayloads);
+      } catch {
+        payloads = null;
+      }
+      if (payloads === null) {
+        return { text: 'fabric_exec: "payloads" must be an object of string values.', isError: true };
+      }
+      const context = programRunContext;
+      if (!context) return { text: "fabric_exec: no active Pi session in this window.", isError: true };
+      const safeSignal = signal instanceof AbortSignal ? signal : undefined;
+      if (safeSignal?.aborted) {
+        return { text: "fabric_exec aborted.", isError: true };
+      }
+      const params: {
+        code: string;
+        timeoutMs?: number;
+        background?: boolean;
+        payloads?: Record<string, string>;
+        display?: { description: string };
+      } = { code };
+      if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 1) {
+        params.timeoutMs = Math.floor(timeoutMs);
+      }
+      if (background === true) params.background = true;
+      if (payloads !== undefined) params.payloads = payloads;
+      if (typeof description === "string") {
+        const cleanDescription = sanitizeAgyBridgeText(description);
+        if (cleanDescription.length > 0) params.display = { description: cleanDescription };
+      }
+      let runner = capturedTools.runner;
+      const toolInput = params as Record<string, unknown>;
+      let callId = "";
+      let preflightEmitted = false;
+      try {
+        if (!state.bootstrapped) await state.bootstrap(context);
+        if (safeSignal?.aborted) {
+          return { text: "fabric_exec aborted.", isError: true };
+        }
+        runner = capturedTools.runner;
+        callId = `agy-mcp-${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${++agyCallSeq}`}`;
+        // Keep the out-of-band toolContext stub (never runner.createToolContext):
+        // @caair/pi-agy calls fabric_exec mid-streamSimple before message_end pushes an
+        // assistant message into agent.state.messages, so AgentSession._executeNestedToolCall
+        // fails turn-1 calls with "No assistant message issued this call" and tags background
+        // nested calls with "${callId}/0" instead of fabric-nested-*. Staying on the stub
+        // keeps CapturedToolsProvider on its direct runner.emitToolCall/emitToolResult path.
+        const toolContext: ExtensionToolContext = "executeTool" in context && "tools" in context
+          ? context as ExtensionToolContext
+          : Object.defineProperties(Object.create(context), {
+            tools: { get: () => [] },
+            executeTool: { value: async () => { throw new Error("Nested tool calls require a Pi tool execution context"); } },
+          });
+        if (runner) {
+          preflightEmitted = true;
+          const preflight = await runner.emitToolCall({
+            type: "tool_call",
+            toolCallId: callId,
+            toolName: "fabric_exec",
+            input: toolInput,
+          });
+          if (preflight?.block) {
+            const reason = sanitizeAgyBridgeText(typeof preflight.reason === "string" ? preflight.reason : "") || "blocked by hook";
+            const text = `fabric_exec blocked: ${reason}`;
+            preflightEmitted = false;
+            await runner.emitToolResult({
+              type: "tool_result",
+              toolCallId: callId,
+              toolName: "fabric_exec",
+              input: toolInput,
+              content: [{ type: "text", text }],
+              details: { blocked: true },
+              isError: true,
+            }).catch(() => undefined);
+            return { text, isError: true };
+          }
+          if (safeSignal?.aborted) {
+            const text = "fabric_exec aborted.";
+            preflightEmitted = false;
+            await runner.emitToolResult({
+              type: "tool_result",
+              toolCallId: callId,
+              toolName: "fabric_exec",
+              input: toolInput,
+              content: [{ type: "text", text }],
+              details: { aborted: true },
+              isError: true,
+            }).catch(() => undefined);
+            return { text, isError: true };
+          }
+        }
+        const result = await fabricTool.execute(
+          callId,
+          params as Parameters<typeof fabricTool.execute>[1],
+          safeSignal,
+          undefined,
+          toolContext,
+        );
+        let content = result.content ?? [];
+        let isError = (result as { isError?: unknown }).isError === true;
+        if (runner) {
+          preflightEmitted = false;
+          const patch = await runner.emitToolResult({
+            type: "tool_result",
+            toolCallId: callId,
+            toolName: "fabric_exec",
+            input: toolInput,
+            content,
+            details: result.details,
+            isError,
+          }).catch(() => undefined);
+          if (patch) {
+            if (Array.isArray(patch.content)) content = patch.content;
+            if (typeof patch.isError === "boolean") isError = patch.isError;
+          }
+        }
+        const text = content
+          .flatMap((part) => part?.type === "text" && typeof part.text === "string" ? [part.text] : [])
+          .join("\n");
+        return isError ? { text, isError: true } : { text };
+      } catch (error) {
+        let raw: string;
+        try {
+          raw = error instanceof Error ? error.message : String(error);
+        } catch {
+          raw = "";
+        }
+        const text = `fabric_exec failed: ${sanitizeAgyBridgeText(raw) || "unknown error"}`;
+        if (runner && preflightEmitted && callId) {
+          preflightEmitted = false;
+          await runner.emitToolResult({
+            type: "tool_result",
+            toolCallId: callId,
+            toolName: "fabric_exec",
+            input: toolInput,
+            content: [{ type: "text", text }],
+            details: {},
+            isError: true,
+          }).catch(() => undefined);
+        }
+        return { text, isError: true };
+      }
+    };
+    try {
+      (register as (adapter: unknown) => void).call(undefined, { executeFabricExec });
+    } catch {}
+  });
 
   const applyFabricMode = (): void => {
     // Re-applying the persistent policy ends any suspension window; do it
@@ -1568,6 +1774,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     unsubscribeToolPlacement();
     unsubscribeHostPolicy();
     unsubscribeProgramRun();
+    unsubscribeAgyHostBridge();
     unsubscribeActionPolicyRegistration();
     state.sessionApprovals.clear();
     state.actionPolicyHooks.clear();
