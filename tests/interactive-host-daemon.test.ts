@@ -22,6 +22,12 @@ const makeTempDir = (prefix: string): string => {
   return dir;
 };
 
+// Pi 1.9.1 plays a one-time Radius intro on first start whose Enter handler opens
+// the Radius login, swallowing the first submitted prompt. Mark it as shown.
+const skipRadiusIntro = (agentDir: string): void => {
+  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ radiusIntroShown: true }));
+};
+
 async function createOfflineModelRuntime(agentDir: string): Promise<ModelRuntime> {
   const modelRuntime = await ModelRuntime.create({
     authPath: path.join(agentDir, "auth.json"),
@@ -653,6 +659,7 @@ export default function (pi) {
     const cwd1 = path.join(root, "win-alpha");
     const cwd2 = path.join(root, "win-beta");
     fs.mkdirSync(agentDir, { recursive: true });
+    skipRadiusIntro(agentDir);
     fs.mkdirSync(cwd1, { recursive: true });
     fs.mkdirSync(cwd2, { recursive: true });
 
@@ -838,6 +845,7 @@ export default function (pi) {
     const cwd1 = path.join(root, "win-one");
     const cwd2 = path.join(root, "win-two");
     fs.mkdirSync(agentDir, { recursive: true });
+    skipRadiusIntro(agentDir);
     fs.mkdirSync(cwd1, { recursive: true });
     fs.mkdirSync(cwd2, { recursive: true });
 
