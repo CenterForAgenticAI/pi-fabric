@@ -296,7 +296,12 @@ describe("ChildQuestionRelay structured control frames and withdrawal", () => {
       hold: true,
       externalRecord: { system: "pi-decision", id: "dec_123" },
     }));
-    expect(io.blocked).toHaveBeenCalledWith(100);
+    // The first external ask is also named in the blocked report.
+    expect(io.blocked).toHaveBeenCalledWith(100, undefined, expect.objectContaining({
+      requestId: "ext-1",
+      externalRecord: { system: "pi-decision", id: "dec_123" },
+      hold: true,
+    }));
 
     // Parent ui_response clears pending without writing extension_ui_response to stdin.
     expect(relay.respond({ requestId: "ext-1", cancelled: true })).toBe(true);

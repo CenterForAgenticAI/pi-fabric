@@ -571,10 +571,14 @@ const main = async (): Promise<void> => {
         emit: (question) => emitLifecycle("question", { ...question, ...(record.runnerSessionId ? { childSessionId: record.runnerSessionId } : {}) }),
         cancel: (requestId) => emitLifecycle("question_cancelled", { requestId }),
         send: (frame) => child.stdin?.write(`${JSON.stringify(frame)}\n`),
-        blocked: (since, decisionId) => {
+        blocked: (since, decisionId, externalQuestion) => {
           stallWatchdog.blocked(since !== undefined);
           if (since === undefined) delete record.blockedOn;
-          else record.blockedOn = { since, ...(decisionId ? { decisionId } : {}) };
+          else record.blockedOn = {
+            since,
+            ...(decisionId ? { decisionId } : {}),
+            ...(externalQuestion ? { externalQuestion } : {}),
+          };
           update();
         },
       }, Date.now, { hold: options.childQuestionHold === true })

@@ -8,11 +8,11 @@ import {
   watchDecision,
   type DecisionBy,
 } from "./render.js";
+import { externalQuestionRecord } from "./external.js";
 import type { FabricQuestionRenderers } from "../fabric-state.js";
 import {
   FABRIC_CHILD_QUESTION_STATUS_KEY,
   readFabricQuestionExternalRecordV1,
-  type FabricQuestionDecisionV1,
   type FabricQuestionExternalRecordV1,
 } from "../protocol.js";
 import {
@@ -416,12 +416,9 @@ const routeExternalRecordQuestion = async (
     typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 1
       ? Math.min(Math.floor(rawTimeout), MAX_DECISION_DEADLINE_MS)
       : undefined;
-  const decision: FabricQuestionDecisionV1 = {
-    id: `ext:${externalRecord.system}:${externalRecord.id}`,
-    kind: "question",
-    title: clip(label, MAX_DECISION_TITLE_CHARS),
-    input: "text",
-    holder: "root",
+  const decision = externalQuestionRecord({
+    label,
+    externalRecord,
     raisedBy: {
       participantId: request.actorId ?? request.runId,
       runId: request.runId,
@@ -429,8 +426,7 @@ const routeExternalRecordQuestion = async (
     },
     createdAt,
     ...(request.hold !== true && timeout !== undefined ? { deadline: createdAt + timeout } : {}),
-    externalRecord,
-  };
+  });
   if (deps.context?.hasUI && deps.renderers) {
     const outcome = await renderExternalQuestion({
       renderers: deps.renderers,
