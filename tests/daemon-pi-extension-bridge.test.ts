@@ -1643,4 +1643,85 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(capturedExecResult).toContain('"hasVisibleTool": true');
     expect(capturedExecResult).toContain("visible-ok");
   });
+
+  it("binds loader-created runtime actions to the bridged pi for file-loaded .ts extensions (getCommands/appendEntry)", async () => {
+    const root = makeTempDir("pf-bridge-bind-runtime-");
+    const workDir = path.join(root, "work");
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.mkdirSync(agentDir, { recursive: true });
+    // A `.ts` file takes the Pi loader path (`loadExtensionsCached` with a fresh runtime),
+    // unlike `.js`, which is imported directly.
+    const extFile = path.join(root, "runtime-actions-ext.ts");
+    fs.writeFileSync(
+      extFile,
+      `export default function (pi: any) {
+        pi.registerCommand("probe-cmd", { description: "probe", handler: async () => {} });
+        pi.registerTool({
+          name: "runtime_probe",
+          label: "Runtime Probe",
+          description: "Calls pi.getCommands() and pi.appendEntry() at run time",
+          parameters: { type: "object", properties: {} },
+          async execute(_id: string, _params: unknown, _sig: AbortSignal, _upd: unknown, ctx: any) {
+            const names = pi.getCommands().map((c: any) => c.name);
+            pi.appendEntry("runtime.probe", { names });
+            const entries = ctx.sessionManager.getEntries().filter((e: any) => e.customType === "runtime.probe").length;
+            return { content: [{ type: "text", text: "cmds=" + names.join(",") + ";entries=" + entries }], details: {} };
+          },
+        });
+      }`,
+    );
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "test", reasoning: false }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+    faux.setResponses(
+      Array.from({ length: 4 }, () => (ctx: { messages: Array<{ role?: string; content?: unknown }> }) => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult") {
+          const text = Array.isArray(last.content)
+            ? last.content
+                .filter((b): b is { type: "text"; text: string } => typeof b === "object" && b !== null && (b as { type?: unknown }).type === "text")
+                .map((b) => b.text)
+                .join("")
+            : "";
+          return fauxAssistantMessage(`OUT:${text}`);
+        }
+        return fauxAssistantMessage([fauxToolCall("runtime_probe", {})], { stopReason: "toolUse" });
+      }),
+    );
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgebindrt1",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models,
+      defaultModel: () => ({ provider: "offline", modelId: "test" }),
+      piExtensionPaths: [extFile],
+    });
+    cleanups.push(() => server.close());
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir: path.join(root, "run"),
+      stateDir: path.join(root, "state"),
+      buildHash: "bridgebindrt1",
+    });
+    cleanups.push(() => client!.close());
+
+    const conv = await client!.createConversation({ cwd: workDir, fullCodeMode: false, piExtensionsEnabled: true });
+    await client!.submit({ conversationId: conv.id, content: "probe" });
+    const done = await client!.wait(conv.id, 15_000);
+    expect(done.status).toBe("done");
+    // getCommands() reached the bridged pi (returns the registered command) and
+    // appendEntry() was appended durably (visible to the session manager).
+    expect(done.text).toBe("OUT:cmds=probe-cmd;entries=1");
+  });
 });
