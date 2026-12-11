@@ -8,6 +8,7 @@ import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ConversationView } from "@earendil-works/pi-durable";
 import { FabricDaemonClient } from "../src/daemon/client.js";
+import { PANE_ATTACHMENT_ENV_VARS, stripPaneAttachmentEnv } from "../src/core/pane-env.js";
 import { encodeWireMessage, NdjsonDecoder, type DaemonPendingApproval } from "../src/daemon/protocol.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
@@ -529,4 +530,108 @@ describe("Shared sharded pi-durable daemon", () => {
     expect((await lateClient!.status()).pid).toBe([...pids][0]);
     lateClient!.close();
   }, 30_000);
+
+  it.skipIf(!fs.existsSync(path.resolve("dist/daemon/client.js")))(
+    "strips pane-attachment environment variables when cold-starting the shared daemon via ensureConnected",
+    async () => {
+    const root = makeTempDir("pf-daemon-env-strip-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const distClientModule = (await import(pathToFileURL(path.resolve("dist/daemon/client.js")).href)) as {
+      FabricDaemonClient: typeof FabricDaemonClient;
+    };
+
+    const paneVars = [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "PI_HERDR_HANDOFF",
+      "PI_HERDR_HANDOFF_FILE",
+      "TMUX_PANE",
+    ] as const;
+    const keepKey = "PF_TEST_NON_PANE_KEEP";
+    const allVars = [...paneVars, keepKey];
+    const saved = new Map<string, string | undefined>(allVars.map((name) => [name, process.env[name]]));
+    for (const name of paneVars) process.env[name] = `parent-${name}`;
+    process.env[keepKey] = "keep-me";
+
+    let client: FabricDaemonClient | undefined;
+    try {
+      client = await distClientModule.FabricDaemonClient.ensureConnected({
+        agentDir,
+        runtimeDir,
+        stateDir,
+        buildHash: "test-strip-pane-env",
+        idleExitMs: 30_000,
+      });
+      cleanups.push(async () => {
+        if (!client) return;
+        try {
+          await client.shutdown();
+        } catch {
+          // Already shut down.
+        }
+        client.close();
+      });
+
+      const probeScript = `console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(allVars)}.map((k) => [k, process.env[k] ?? null]))))`;
+      const bash = await client.execBash({
+        cwd: workDir,
+        command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(probeScript)}`,
+      });
+      expect(bash.exitCode).toBe(0);
+      const observed = JSON.parse(bash.output.trim()) as Record<string, string | null>;
+      for (const name of paneVars) {
+        expect(observed[name], `daemon inherited ${name}`).toBeNull();
+      }
+      expect(observed[keepKey]).toBe("keep-me");
+
+      await client.shutdown();
+      client.close();
+      client = undefined;
+    } finally {
+      for (const [name, prev] of saved) {
+        if (prev === undefined) delete process.env[name];
+        else process.env[name] = prev;
+      }
+    }
+  }, 30_000);
+
+  it("strips all contracted pane-attachment vars without mutating the source env object", () => {
+    const expected = [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "PI_HERDR_HANDOFF",
+      "PI_HERDR_HANDOFF_FILE",
+      "TMUX_PANE",
+    ];
+    expect(new Set(PANE_ATTACHMENT_ENV_VARS)).toEqual(new Set(expected));
+
+    const source: NodeJS.ProcessEnv = {
+      KEEP_ME: "yes",
+      ...Object.fromEntries(expected.map((name) => [name, `val-${name}`])),
+    };
+    const stripped = stripPaneAttachmentEnv(source);
+    expect(stripped.KEEP_ME).toBe("yes");
+    for (const name of expected) {
+      expect(name in stripped).toBe(false);
+      expect(source[name]).toBe(`val-${name}`);
+    }
+  });
 });
