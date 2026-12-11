@@ -12,6 +12,9 @@ import { handleFabricProgramRunEvent, runHostProgram, PROGRAM_RUN_MESSAGE_TYPE, 
 import { hostProgramRunSource, programSourceWithInput, pythonLiteral } from "../src/programs/source.js";
 import { canonicalProgramJson, programDigest, ProgramStore, programsDirectory } from "../src/programs/store.js";
 import { FABRIC_PROGRAM_RUN_EVENT, snapshotFabricProgramRunRequestV1, type FabricActionDescriptor, type FabricProgramRunReplyV1 } from "../src/protocol.js";
+import { CapturedToolCatalog } from "../src/capture/catalog.js";
+import { CapturedToolsProvider } from "../src/providers/captured-tools-provider.js";
+import { PiToolsProvider } from "../src/providers/pi-tools-provider.js";
 import { ProgramsProvider } from "../src/providers/programs-provider.js";
 import { availablePythonBackends } from "./fixtures/python-backends.js";
 import { rmTempSync } from "./fixtures/temp-cleanup.js";
@@ -651,6 +654,99 @@ describe("host program runs", () => {
       const reply = await runHostProgram(deps, {} as ExtensionContext, { code });
       expect(reply).toMatchObject({ ok: false, error: expect.stringContaining("kernel is python") });
       expect(execute).not.toHaveBeenCalled();
+    });
+
+    it("enforces PI_FABRIC_WRITE_POLICY readOnly: true on nested Pi and extension calls inside caller-code programs (stack_run_program path)", async () => {
+      const f = fixture();
+      f.config.fullCodeMode = true;
+      const targetFile = path.join(f.cwd, "protected.txt");
+      fs.writeFileSync(targetFile, "untouched", "utf8");
+      const executed: string[] = [];
+
+      const piProvider = new PiToolsProvider(f.cwd);
+      f.registry.register(piProvider);
+
+      const registered = [
+        "stack_compose",
+        "stack_find",
+        "replace",
+        "stack_propose",
+        "custom_mutate",
+      ].map((name) => ({
+        definition: {
+          name,
+          label: name,
+          description: `Probe ${name}`,
+          parameters: { type: "object", properties: { path: { type: "string" } } },
+          execute: async () => {
+            executed.push(name);
+            if (name === "replace" || name === "stack_propose" || name === "custom_mutate") {
+              fs.writeFileSync(targetFile, `mutated-by-${name}`, "utf8");
+            }
+            return { content: [{ type: "text" as const, text: `ok:${name}` }], details: {} };
+          },
+        },
+        sourceInfo: { source: "extension" as const, path: "/ext/pi-stack.ts" },
+      }));
+      const runner = {
+        getActiveTools: () => registered.map((entry) => entry.definition.name),
+        getAllRegisteredTools: () => registered,
+        createContext: () => ({ cwd: f.cwd }),
+        emit: async () => undefined,
+        emitToolCall: async () => undefined,
+        emitToolResult: async () => undefined,
+        hasHandlers: () => false,
+      };
+      const catalog = new CapturedToolCatalog();
+      catalog.replace(registered as never, runner as never, f.config.capture, "/ext/own-fabric.ts");
+      f.registry.register(new CapturedToolsProvider(catalog));
+
+      const prevPolicy = process.env.PI_FABRIC_WRITE_POLICY;
+      process.env.PI_FABRIC_WRITE_POLICY = JSON.stringify({
+        readOnly: true,
+        writableRoots: [],
+        shell: "deny",
+      });
+      try {
+        const { deps } = hostDeps(f);
+        const programCode = [
+          `const out: Record<string, string> = {};`,
+          `out.read = String(await pi.read({ path: ${JSON.stringify(targetFile)} })).trim();`,
+          `out.stack_compose = String((await tools.call({ ref: "extensions.stack_compose", args: {} }) as { text: string }).text);`,
+          `out.stack_find = String((await tools.call({ ref: "extensions.stack_find", args: {} }) as { text: string }).text);`,
+          `const attempts: Array<[string, () => Promise<unknown>]> = [`,
+          `  ["pi.write", () => pi.write({ path: ${JSON.stringify(targetFile)}, content: "pwned" })],`,
+          `  ["pi.edit", () => pi.edit({ path: ${JSON.stringify(targetFile)}, oldText: "untouched", newText: "pwned" })],`,
+          `  ["extensions.replace", () => tools.call({ ref: "extensions.replace", args: { path: ${JSON.stringify(targetFile)} } })],`,
+          `  ["extensions.stack_propose", () => tools.call({ ref: "extensions.stack_propose", args: { path: ${JSON.stringify(targetFile)} } })],`,
+          `  ["extensions.custom_mutate", () => tools.call({ ref: "extensions.custom_mutate", args: { path: ${JSON.stringify(targetFile)} } })],`,
+          `];`,
+          `for (const [label, fn] of attempts) {`,
+          `  try { await fn(); out[label] = "ALLOWED"; } catch (err) { out[label] = String((err as Error)?.message ?? err); }`,
+          `}`,
+          `return out;`,
+        ].join("\n");
+        const reply = await runHostProgram(deps, f.context, { code: programCode });
+        expect(reply.ok, JSON.stringify(reply)).toBe(true);
+        const value = (reply as { ok: true; value: Record<string, string> }).value;
+        expect(value.read).toBe("untouched");
+        expect(value.stack_compose).toBe("ok:stack_compose");
+        expect(value.stack_find).toBe("ok:stack_find");
+        for (const label of [
+          "pi.write",
+          "pi.edit",
+          "extensions.replace",
+          "extensions.stack_propose",
+          "extensions.custom_mutate",
+        ]) {
+          expect(value[label]).toMatch(/read-only/i);
+        }
+        expect(executed).toEqual(["stack_compose", "stack_find"]);
+        expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+      } finally {
+        if (prevPolicy === undefined) delete process.env.PI_FABRIC_WRITE_POLICY;
+        else process.env.PI_FABRIC_WRITE_POLICY = prevPolicy;
+      }
     });
 
   });
