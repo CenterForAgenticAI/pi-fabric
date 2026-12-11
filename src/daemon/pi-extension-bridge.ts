@@ -1179,12 +1179,27 @@ export async function createPiExtensionBridge(
       if (!state || !options.onUiPrompt || !options.hasInteractiveUi?.(state.conversationId)) {
         return { cancelled: true };
       }
+      if (prompt.signal?.aborted) {
+        return { cancelled: true };
+      }
       await emitUiPromptEventToState(state, meta, "start", prompt.kind, prompt.title);
+      let onAbort: (() => void) | undefined;
       try {
-        return await options.onUiPrompt(state.conversationId, prompt);
+        const pending = options.onUiPrompt(state.conversationId, prompt);
+        if (!prompt.signal) return await pending;
+        return await Promise.race([
+          pending,
+          new Promise<DaemonUiPromptResult>((resolve) => {
+            onAbort = () => resolve({ cancelled: true });
+            prompt.signal!.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
       } catch {
         return { cancelled: true };
       } finally {
+        if (onAbort && prompt.signal) {
+          prompt.signal.removeEventListener("abort", onAbort);
+        }
         await emitUiPromptEventToState(state, meta, "end", prompt.kind, prompt.title);
       }
     };
