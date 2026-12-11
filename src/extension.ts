@@ -15,7 +15,6 @@ import { isPiMcpResourceToolName, isSelectedNativeMcpTool } from "./core/native-
 import { installRegisteredToolCapture } from "./capture/interceptor.js";
 import { registerFabricCommand } from "./commands/fabric.js";
 import { resolveAgentDir } from "./core/agent-dir.js";
-import { FileLockTimeoutError } from "./core/file-lock.js";
 import { settleLifecyclePublication } from "./core/lifecycle-settlement.js";
 import { setActiveCompiledSurface } from "./entropy/active.js";
 import {
@@ -749,16 +748,33 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     epoch: number;
   }
 
+  const isStaleExtensionContextError = (error: unknown): boolean =>
+    error instanceof Error && /extension ctx is stale/i.test(error.message);
+
+  const isExtensionContextActive = (context: ExtensionContext): boolean => {
+    try {
+      void context.cwd;
+      void context.sessionManager;
+      return true;
+    } catch (error) {
+      if (isStaleExtensionContextError(error)) return false;
+      throw error;
+    }
+  };
+
   const compileEntropyNow = async (
     context: ExtensionContext,
     epoch: number,
   ): Promise<boolean> => {
     const current = (): boolean =>
-      epoch === entropyLifecycleEpoch && state.initialized && state.config.entropy.compile;
+      epoch === entropyLifecycleEpoch &&
+      state.initialized &&
+      state.config.entropy.compile &&
+      isExtensionContextActive(context);
     if (!current()) return false;
     const entropy = await import("./entropy/index.js");
     if (!current()) return false;
-    const { entropyRepairRows,
+    const { entropyRepairRows, FileLockTimeoutError,
       liveSurfaceSnapshot, loadCompiledSurfaceAsync, saveCompiledSurfaceAsync,
       sessionWindowEvidenceAsync } = entropy;
     let retry = false;
@@ -821,6 +837,13 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
         }
         retry = await compileEntropyNow(request.context, request.epoch);
       } catch (error) {
+        if (isStaleExtensionContextError(error)) {
+          retry = false;
+          if (entropyCompilePending?.epoch === request.epoch) {
+            entropyCompilePending = undefined;
+          }
+          return;
+        }
         console.warn(
           `[pi-fabric] entropy compile failed: ${
             error instanceof Error ? error.message : String(error)
@@ -855,7 +878,10 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   const scheduleEntropyCompile = (
     context: ExtensionContext,
     delayMs = 250,
+    allowWhileStopping = false,
   ): void => {
+    if (entropyStopping && !allowWhileStopping) return;
+    if (!isExtensionContextActive(context)) return;
     clearEntropyRetry(false);
     const request = { context, delayMs, epoch: entropyLifecycleEpoch };
     if (entropyCompileInFlight) {
@@ -869,16 +895,26 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     while (entropyCompileInFlight) await entropyCompileInFlight;
   };
 
+  pi.on("session_before_switch", () => {
+    clearEntropyRetry();
+  });
+
+  pi.on("session_before_fork", () => {
+    clearEntropyRetry();
+  });
+
   pi.on("session_start", async (_event, context) => {
     stopHistoryPaging();
-    await sealScope();
+    // Invalidate previous-session entropy timers and epoch before awaiting
+    // sealScope() so an old captured context cannot fire across replacement (#309).
     clearEntropyRetry();
-    entropyStopping = false;
     entropyLifecycleEpoch += 1;
     void entropyCaches?.pool.close();
     entropyCaches = undefined;
     entropyEvidenceThisTurn = false;
     entropyCompilePending = undefined;
+    await sealScope();
+    entropyStopping = false;
     pendingHandoffs.clear();
     directToolApproval.clear();
     state.sessionApprovals.clear();
@@ -1441,7 +1477,10 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // Commit only after all fallible rendering/resolution has succeeded. Pi
     // catches hook errors without rolling back in-place option mutations.
     if (sections) {
+      // Missing metadata preserves whatever catalog another handler left;
+      // a supplied list is authoritative, so an empty render clears it.
       if (catalog) sections.skills = catalog;
+      else if (skills.length > 0) delete sections.skills;
       sections.fabric = guidance;
     }
     if (executionRules.remaining !== undefined && event.systemPromptOptions.toolGuidelines) {
@@ -1516,7 +1555,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
     // finish before teardown; the TUI event loop remains responsive.
     if (entropyEvidenceThisTurn) {
       entropyEvidenceThisTurn = false;
-      scheduleEntropyCompile(context, 0);
+      scheduleEntropyCompile(context, 0, true);
     }
     await settleEntropyCompiles();
     entropyLifecycleEpoch += 1;
@@ -1562,6 +1601,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   let foregroundNoticeSession: string | undefined;
   pi.on("before_agent_start", (_event, context) => {
     reassertToolOwnership();
+    if (!pi.getActiveTools().includes("fabric_exec")) return;
     const foreground = state.foregroundTools();
     if (foreground.refused.length === 0) return;
     const sessionId = context.sessionManager?.getSessionId?.() ?? "";
@@ -1577,7 +1617,7 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // setting that does declare a tool beside fabric_exec.
   let keepVisibleNoticeKey: string | undefined;
   pi.on("before_agent_start", (_event, context) => {
-    if (!state.bootstrapped) return;
+    if (!state.bootstrapped || !pi.getActiveTools().includes("fabric_exec")) return;
     const ignored = ineffectiveKeepVisible(state.config, state.foregroundTools().tools);
     if (ignored.length === 0) return;
     const enforce = state.config.schema.mode === "enforce";
@@ -1592,17 +1632,35 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   // A configured custom runner is kept even before its extension registers it
   // (load order), so launches fail closed. Say so before the first turn instead
   // of at the first agents.run. Registrations live on a globalThis map, so this
-  // check never loads the runner module.
+  // check never loads the runner module unless a configured custom runner is
+  // actually unregistered and agents.runnerModules can supply it.
   let runnerNoticeKey: string | undefined;
-  pi.on("before_agent_start", (_event, context) => {
+  let runnerModulesErrorKey: string | undefined;
+  const registeredRunnerKeys = (): Iterable<string> =>
+    (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
+      Symbol.for("pi-fabric.runnerRegistry.v1")
+    ]?.keys() ?? [];
+
+  pi.on("before_agent_start", async (_event, context) => {
     if (!state.bootstrapped) return;
     const runner = state.config.agents.runner;
-    const notice = unregisteredRunnerNotice(
-      runner,
-      (globalThis as Record<symbol, Map<string, unknown> | undefined>)[
-        Symbol.for("pi-fabric.runnerRegistry.v1")
-      ]?.keys() ?? [],
-    );
+    let notice = unregisteredRunnerNotice(runner, registeredRunnerKeys());
+    if (notice && state.config.agents.runnerModules?.length) {
+      const modules = state.config.agents.runnerModules;
+      const errorKey = `${context.sessionManager?.getSessionId?.() ?? ""}\0${modules.join("\0")}`;
+      try {
+        const { loadRunnerModules } = await import("./agents/runner-modules.js");
+        await loadRunnerModules(modules);
+      } catch (error) {
+        if (runnerModulesErrorKey !== errorKey) {
+          runnerModulesErrorKey = errorKey;
+          const message = `Failed to load configured agents.runnerModules: ${error instanceof Error ? error.message : String(error)}`;
+          console.warn(`[pi-fabric] ${message}`);
+          if (context.hasUI) context.ui.notify(message, "warning");
+        }
+      }
+      notice = unregisteredRunnerNotice(runner, registeredRunnerKeys());
+    }
     if (!notice) return;
     const key = `${context.sessionManager?.getSessionId?.() ?? ""}\0${runner}`;
     if (runnerNoticeKey === key) return;
@@ -1614,7 +1672,13 @@ return async function piFabric(pi: ExtensionAPI, options: { managedHost?: Fabric
   pi.on("context_with_system", (event) => {
     if (!fabricOwnsModelTools()) return;
     reassertToolOwnership();
-    const foreground = state.foregroundTools().tools;
+    const activeTools = pi.getActiveTools();
+    // Respect session tool allowlists/exclusions: if the host refused to
+    // activate fabric_exec, keep the session's own model-facing tool surface
+    // intact instead of replacing it with an uncallable fabric_exec (#441).
+    if (!activeTools.includes("fabric_exec")) return;
+    const activeSet = new Set(activeTools);
+    const foreground = state.foregroundTools().tools.filter((name) => activeSet.has(name));
     const registered = foreground.length === 0 ? [] : pi.getAllTools();
     const declared = foreground.flatMap((name) => registered.filter((tool) => tool.name === name)
       .map(({ description, parameters }) => ({ name, description, parameters })));

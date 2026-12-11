@@ -3,9 +3,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../core/atomic-write.js";
 import type { FabricActorInfo, FabricActorRequest } from "../actors/types.js";
+import { BUILT_IN_RUNNER_IDS, getAgentRunner, requireAgentRunner } from "../agents/runner-registry.js";
+import {
+  isValidRunnerModuleSpecifier,
+  loadRunnerModules,
+  MAX_RUNNER_MODULE_ENTRIES,
+} from "../agents/runner-modules.js";
 import {
   abandonResidentRequest,
   RESIDENT_HOST_FORMAT,
+  ResidentCommandError,
   residentRoot,
   sleepUnlessAborted,
   type ResidentCommand,
@@ -30,32 +37,73 @@ const readJson = <T>(filePath: string): T | undefined => {
  */
 export class ResidentActorClient {
   readonly #rootId: string;
+  readonly #configPath: string;
   readonly #requestsPath: string;
   readonly #responsesPath: string;
   readonly #ownerPath: string;
+  readonly #defaultRunner: string | undefined;
 
-  constructor(meshRoot: string, rootId: string) {
+  constructor(meshRoot: string, rootId: string, options: { defaultRunner?: string } = {}) {
     this.#rootId = rootId;
     const residencyDir = residentRoot(meshRoot, rootId);
+    this.#configPath = path.join(residencyDir, "config.json");
     this.#requestsPath = path.join(residencyDir, "requests");
     this.#responsesPath = path.join(residencyDir, "responses");
     this.#ownerPath = path.join(residencyDir, "owner.json");
+    this.#defaultRunner = options.defaultRunner;
   }
 
-  static fromEnv(): ResidentActorClient | undefined {
+  static fromEnv(options: { defaultRunner?: string } = {}): ResidentActorClient | undefined {
     const rootId = process.env.PI_FABRIC_MAIN_AGENT_ID;
     const meshRoot = process.env.PI_FABRIC_MESH_ROOT;
     if (!rootId || !meshRoot) return undefined;
-    return new ResidentActorClient(meshRoot, rootId);
+    return new ResidentActorClient(meshRoot, rootId, options);
   }
 
   async createActor(request: FabricActorRequest, signal?: AbortSignal): Promise<FabricActorInfo> {
+    const rawConfig = readJson<{
+      format?: unknown;
+      rootId?: unknown;
+      agents?: { runner?: unknown; runnerModules?: unknown };
+    }>(this.#configPath);
+    const hostConfig =
+      rawConfig?.format === RESIDENT_HOST_FORMAT && rawConfig.rootId === this.#rootId
+        ? rawConfig
+        : undefined;
+    const configuredRunner =
+      typeof hostConfig?.agents?.runner === "string" ? hostConfig.agents.runner : undefined;
+    const runner = request.runner ?? this.#defaultRunner ?? configuredRunner;
+    if (runner && !BUILT_IN_RUNNER_IDS.has(runner) && !getAgentRunner(runner)) {
+      const rawModules = hostConfig?.agents?.runnerModules;
+      if (
+        Array.isArray(rawModules) &&
+        rawModules.length > 0 &&
+        rawModules.length <= MAX_RUNNER_MODULE_ENTRIES &&
+        rawModules.every((entry) => isValidRunnerModuleSpecifier(entry))
+      ) {
+        try {
+          await loadRunnerModules(rawModules);
+        } catch (error) {
+          if (!getAgentRunner(runner)) throw error;
+        }
+      }
+    }
+    const runnerModule =
+      runner && !BUILT_IN_RUNNER_IDS.has(runner) ? requireAgentRunner(runner).residentModule : undefined;
+    if (runner && !BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
+      throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
+    }
+    const forwardedRequest =
+      request.runner === undefined && runner !== undefined
+        ? { ...request, runner }
+        : request;
     const response = await this.#send({
       format: RESIDENT_HOST_FORMAT,
       operation: "createActor",
       requestId: randomUUID(),
       rootId: this.#rootId,
-      request,
+      request: forwardedRequest,
+      ...(runnerModule ? { runnerModule } : {}),
       createdAt: Date.now(),
     }, signal);
     if (!response.actor) throw new Error("Resident host returned no actor from createActor");
@@ -85,7 +133,13 @@ export class ResidentActorClient {
         const response = readJson<ResidentCommandResponse>(responsePath);
         if (response?.format === RESIDENT_HOST_FORMAT && response.requestId === command.requestId) {
           fs.rmSync(responsePath, { force: true });
-          if (!response.ok) throw new Error(response.error ?? "Resident host rejected actor request");
+          if (!response.ok) {
+            throw new ResidentCommandError(response.error ?? "Resident host rejected actor request", {
+              outcome: response.outcome,
+              actor: response.actor,
+              handle: response.handle,
+            });
+          }
           return response;
         }
         const owner = readJson<{ pid?: number }>(this.#ownerPath);

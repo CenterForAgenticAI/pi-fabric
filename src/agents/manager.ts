@@ -39,6 +39,8 @@ import {
   type FabricRunnerAdapter,
   type FabricRunnerLaunchContext,
 } from "./runner-registry.js";
+import { loadRunnerModules } from "./runner-modules.js";
+import { validateAgentResult } from "./result.js";
 import {
   HOSTED_STATE_FILE,
   HostedRun,
@@ -317,6 +319,7 @@ interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
   capabilityRequirements?: string[];
   capabilityDigest?: string;
   runnerSessionId?: string;
+  schema?: Record<string, unknown>;
   branch?: string;
   worktree?: string;
   worktreeResult?: AgentWorktreeResult;
@@ -675,6 +678,36 @@ const failedRecord = (
   };
 };
 
+const WINDOWS_EXTENDED_PREFIX_RE = /^\\\\\?\\(?=[A-Za-z]:\\)/;
+
+const realFsPath = (targetPath: string): string | undefined => {
+  try {
+    const nativeReal = process.platform === "win32"
+      ? fs.realpathSync.native(targetPath).replace(WINDOWS_EXTENDED_PREFIX_RE, "")
+      : fs.realpathSync.native(targetPath);
+    if (!(process.platform === "win32" && nativeReal.startsWith("\\\\"))) return nativeReal;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP") return undefined;
+  }
+  try {
+    const real = fs.realpathSync(targetPath);
+    if (!(process.platform === "win32" && real.startsWith("\\\\"))) return real;
+  } catch {
+    return undefined;
+  }
+  return undefined;
+};
+
+const canonicalWorkerPath = (workerPath: string): string => {
+  const resolved = path.resolve(workerPath);
+  const direct = realFsPath(resolved);
+  if (direct !== undefined) return direct;
+  const parent = realFsPath(path.dirname(resolved));
+  const normalized = parent !== undefined ? path.join(parent, path.basename(resolved)) : resolved;
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+};
+
 export class AgentManager {
   readonly #runs = new Map<string, ManagedAgent>();
   readonly #semaphore: AgentAdmission;
@@ -812,10 +845,15 @@ export class AgentManager {
       path.basename(this.#runRoot) === "nested" &&
       path.basename(path.dirname(this.#runRoot)) === this.#parentLineage.runId;
     this.#retention = options.retention ?? DEFAULT_FABRIC_CONFIG.retention;
-    this.#hasCustomWorkerPath = options.workerPath !== undefined;
+    const defaultWorkerPath = fileURLToPath(new URL("../worker.js", import.meta.url));
+    this.#workerPath = options.workerPath ?? defaultWorkerPath;
+    // The Pi extension and resident host pass Fabric's own packaged worker.js
+    // explicitly; only a path resolving to a different file counts as custom
+    // for shared-daemon eligibility (#504).
+    this.#hasCustomWorkerPath =
+      options.workerPath !== undefined &&
+      canonicalWorkerPath(options.workerPath) !== canonicalWorkerPath(defaultWorkerPath);
     this.#sharedDaemonOptions = options.sharedDaemon;
-    this.#workerPath =
-      options.workerPath ?? fileURLToPath(new URL("../worker.js", import.meta.url));
     this.#fabricExtensionPath =
       options.fabricExtensionPath ?? fileURLToPath(new URL("../index.js", import.meta.url));
     this.#piBinary = resolvePiBinary(options.piBinary);
@@ -916,6 +954,21 @@ export class AgentManager {
       if (fromEnv.length > 0) return fromEnv;
     }
     return undefined;
+  }
+
+  /** Preload any custom runner modules configured in `agents.runnerModules`. */
+  async ensureRunnerModules(runner?: string): Promise<void> {
+    if (runner !== undefined && (BUILT_IN_RUNNER_IDS.has(runner) || getAgentRunner(runner))) {
+      return;
+    }
+    try {
+      await loadRunnerModules(this.config.runnerModules);
+    } catch (error) {
+      // If another module in runnerModules registered the requested runner,
+      // let this run proceed despite an unrelated broken module.
+      if (runner !== undefined && getAgentRunner(runner)) return;
+      throw error;
+    }
   }
 
   /** Resolve once at the caller boundary, before launch or resident/trajectory handoff. */
@@ -1104,6 +1157,10 @@ export class AgentManager {
     if (this.#currentDepth >= this.config.maxDepth) {
       throw new Error(`Fabric agent depth limit reached (${this.config.maxDepth})`);
     }
+    if (this.config.runnerModules?.length) {
+      await this.ensureRunnerModules(request.runner ?? this.config.runner);
+      if (this.#closing) throw new Error("Fabric agent manager is closing");
+    }
     request = this.applyRecursiveDefault(request);
     assertAgentTask(request);
     const kernel = this.resolveKernel({
@@ -1141,8 +1198,15 @@ export class AgentManager {
     if (request.childSkills && runner !== "pi" && runner !== "pi-durable") {
       throw new Error(`The skills option is supported only by the Pi runners, not ${runner}`);
     }
-    if (request.persistSession === true && runner !== "claude") {
-      throw new Error("persistSession is only supported by the Claude runner");
+    if (request.persistSession === true) {
+      if (BUILT_IN_RUNNER_IDS.has(runner)) {
+        if (runner !== "claude") throw new Error("persistSession is only supported by the Claude runner");
+      } else if (!capabilities.persistentSessions) {
+        throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
+      }
+    }
+    if (request.runnerSessionId !== undefined && !capabilities.persistentSessions) {
+      throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
     }
     if (request.recursive && !capabilities.recursiveFabric) {
       throw new Error(
@@ -1425,6 +1489,9 @@ export class AgentManager {
         ...(request.schema ? { schema: request.schema } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         ...(sessionFile ? { sessionFile } : {}),
+        extensions,
+        ...(request.persistSession === true ? { persistSession: true } : {}),
+        ...(request.runnerSessionId ? { runnerSessionId: request.runnerSessionId } : {}),
         ...(writePolicy ? { writePolicy } : {}),
         ...(request.actorId ? { actorId: request.actorId } : {}),
         ...(request.actorName ? { actorName: request.actorName } : {}),
@@ -1616,6 +1683,7 @@ export class AgentManager {
                 runDirectory,
                 ...(writePolicy ? { writePolicy } : {}),
                 depth: this.#currentDepth + 1,
+                runner,
               },
             }
           : {}),
@@ -1667,6 +1735,7 @@ export class AgentManager {
           : {}),
         ...(request.capabilityDigest ? { capabilityDigest: request.capabilityDigest } : {}),
         ...(request.runnerSessionId ? { runnerSessionId: request.runnerSessionId } : {}),
+        ...(request.schema ? { schema: request.schema } : {}),
         ...(request.traceOrigin ? { traceOrigin: request.traceOrigin } : {}),
         ...(branch ? { branch } : {}),
         ...(worktree ? { worktree } : {}),
@@ -1879,6 +1948,9 @@ export class AgentManager {
    * cannot vouch for settles failed with outcome "indeterminate".
    */
   async recoverHostedRuns(): Promise<string[]> {
+    if (this.config.runnerModules?.length) {
+      await this.ensureRunnerModules().catch(() => undefined);
+    }
     let entries: string[];
     try {
       entries = fs.readdirSync(this.#runRoot);
@@ -2453,9 +2525,13 @@ export class AgentManager {
     if (managed.settled && !managed.hosted && managed.unpersistedResult) {
       return managed.unpersistedResult;
     }
-    return managed.settled
+    const record = managed.settled
       ? readRecord(managed.statusFile) ?? managed.latestRecord
       : managed.latestRecord ?? readRecord(managed.statusFile);
+    if (record && !managed.settled && terminalStatuses.has(record.status)) {
+      this.#validateCustomWorkerResult(managed, record);
+    }
+    return record;
   }
 
   status(id: string): AgentRunRecord | AgentHandleInfo {
@@ -3106,6 +3182,9 @@ export class AgentManager {
       this.#drainLifecycle(managed);
       const record = readRecord(managed.statusFile);
       if (record) {
+        if (terminalStatuses.has(record.status)) {
+          this.#validateCustomWorkerResult(managed, record);
+        }
         this.#observeProgress(managed, record);
         const previous = managed.latestRecord;
         managed.latestRecord = record;
@@ -3122,7 +3201,7 @@ export class AgentManager {
         }
       }
       if (managed.recursive) this.#nestedAgents(managed);
-      if (record?.runnerSessionId && !managed.runnerSessionId) {
+      if (typeof record?.runnerSessionId === "string" && record.runnerSessionId.length > 0) {
         managed.runnerSessionId = record.runnerSessionId;
       }
       if (record && terminalStatuses.has(record.status)) {
@@ -3282,8 +3361,45 @@ export class AgentManager {
     return capture;
   }
 
+  #validateCustomWorkerResult(managed: ManagedAgent, result: AgentRunRecord): void {
+    if (
+      !managed.schema ||
+      managed.hosted ||
+      BUILT_IN_RUNNER_IDS.has(managed.runner) ||
+      result.status !== "completed"
+    ) {
+      return;
+    }
+    const MAX_STRUCTURED_BYTES = 1024 * 1024;
+    if (typeof result.text !== "string") result.text = "";
+    const beforeStatus = result.status;
+    const hadValue = result.value !== undefined;
+    try {
+      validateAgentResult(result, managed.schema);
+      if (result.status === "completed" && result.value !== undefined) {
+        const serialized = JSON.stringify(result.value);
+        if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") > MAX_STRUCTURED_BYTES) {
+          result.status = "failed";
+          result.error = `Structured agent output was invalid: structured value exceeds the ${MAX_STRUCTURED_BYTES}-byte limit`;
+        }
+      }
+    } catch (error) {
+      result.status = "failed";
+      result.error = `Structured agent output was invalid: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (result.status !== beforeStatus) delete result.value;
+    if (result.status !== beforeStatus || (!hadValue && result.value !== undefined)) {
+      try {
+        writeRecord(managed.statusFile, result);
+      } catch {
+        managed.unpersistedResult = result as AgentRunResult;
+      }
+    }
+  }
+
   #settle(managed: ManagedAgent, result: AgentRunResult): void {
     if (managed.settled) return;
+    this.#validateCustomWorkerResult(managed, result);
     // Settled by this host: no later host may recover it. Removed before the
     // terminal record lands, so a recovery file never sits beside a host-written
     // terminal status.
@@ -3773,7 +3889,9 @@ export class AgentManager {
         : {}),
       ...(managed.capabilityDigest ? { capabilityDigest: managed.capabilityDigest } : {}),
       ...(managed.recursive ? { recursive: true } : {}),
-      ...(managed.runnerSessionId ? { runnerSessionId: managed.runnerSessionId } : {}),
+      ...(managed.latestRecord?.runnerSessionId ?? managed.runnerSessionId
+        ? { runnerSessionId: managed.latestRecord?.runnerSessionId ?? managed.runnerSessionId }
+        : {}),
       ...(managed.transport.sessionId ? { sessionId: managed.transport.sessionId } : {}),
       ...(managed.transport.attachCommand
         ? { attachCommand: managed.transport.attachCommand }
@@ -3837,7 +3955,9 @@ export class AgentManager {
         : {}),
       ...(managed.capabilityDigest ? { capabilityDigest: managed.capabilityDigest } : {}),
       ...(managed.recursive ? { recursive: true } : {}),
-      ...(managed.runnerSessionId ? { runnerSessionId: managed.runnerSessionId } : {}),
+      ...(record.runnerSessionId ?? managed.runnerSessionId
+        ? { runnerSessionId: record.runnerSessionId ?? managed.runnerSessionId }
+        : {}),
       ...(managed.transport.sessionId ? { sessionId: managed.transport.sessionId } : {}),
       ...(managed.transport.attachCommand
         ? { attachCommand: managed.transport.attachCommand }

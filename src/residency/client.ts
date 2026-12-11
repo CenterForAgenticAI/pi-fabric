@@ -12,7 +12,8 @@ import { assertAgentWaitTimeoutMs } from "../agents/constants.js";
 import { toWaitTimeoutSnapshot } from "../agents/lifecycle.js";
 import { constrainChildToolSelection, readChildToolAllowlist } from "../core/child-tool-allowlist.js";
 import { resolveAgentCwd } from "../agents/manager.js";
-import { BUILT_IN_RUNNER_IDS, requireAgentRunner } from "../agents/runner-registry.js";
+import { BUILT_IN_RUNNER_IDS, getAgentRunner, requireAgentRunner } from "../agents/runner-registry.js";
+import { loadRunnerModules } from "../agents/runner-modules.js";
 import { assertWorktreeNotDockerMounted } from "../agents/worktree-mount-guard.js";
 import { assertWorktreePathSafe, isFabricWorktreePath } from "../agents/worktree-paths.js";
 import { isValidOvnfsCheckoutName, preserveOvnfsBranch, removeOvnfsWorktree } from "../agents/ovnfs-worktree.js";
@@ -27,6 +28,7 @@ import { scopeCovers, sessionScope, type FabricScope } from "../scope.js";
 import {
   abandonResidentRequest,
   RESIDENT_HOST_FORMAT,
+  ResidentCommandError,
   residentDeliveryPrefix,
   residentHostId,
   residentRoot,
@@ -323,14 +325,32 @@ export class ResidencyClient {
     await this.#waitForParticipant(id, "actor");
   }
 
+  async #ensureRunnerRegistered(runner: string): Promise<void> {
+    if (BUILT_IN_RUNNER_IDS.has(runner) || getAgentRunner(runner)) return;
+    if (!this.options.config.agents.runnerModules?.length) return;
+    try {
+      await loadRunnerModules(this.options.config.agents.runnerModules);
+    } catch (error) {
+      if (!getAgentRunner(runner)) throw error;
+    }
+  }
+
   async createActor(request: FabricActorRequest): Promise<FabricActorInfo> {
+    const runner = request.runner ?? this.options.config.agents.runner;
+    await this.#ensureRunnerRegistered(runner);
+    const runnerModule = BUILT_IN_RUNNER_IDS.has(runner) ? undefined : requireAgentRunner(runner).residentModule;
+    if (!BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
+      throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
+    }
+    const forwardedRequest = request.runner === undefined ? { ...request, runner } : request;
     await this.ensureHost();
     const response = await this.#command({
       format: RESIDENT_HOST_FORMAT,
       operation: "createActor",
       requestId: randomUUID(),
       rootId: this.options.config.rootId,
-      request,
+      request: forwardedRequest,
+      ...(runnerModule ? { runnerModule } : {}),
       createdAt: Date.now(),
     });
     if (!response.actor) throw new Error("Fabric resident host returned no actor");
@@ -344,6 +364,7 @@ export class ResidencyClient {
       : { ...request, cwd: resolveAgentCwd(this.options.config.cwd, request.cwd) };
     // Registration is process-local: the resident host must import the runner too.
     const runner = request.runner ?? this.options.config.agents.runner;
+    await this.#ensureRunnerRegistered(runner);
     const runnerModule = BUILT_IN_RUNNER_IDS.has(runner) ? undefined : requireAgentRunner(runner).residentModule;
     if (!BUILT_IN_RUNNER_IDS.has(runner) && !runnerModule) {
       throw new Error(`Fabric runner ${runner} declares no residentModule; durable residency needs one`);
@@ -692,7 +713,13 @@ export class ResidencyClient {
         const response = readJson<ResidentCommandResponse>(responsePath);
         if (response?.format === RESIDENT_HOST_FORMAT && response.requestId === command.requestId) {
           fs.rmSync(responsePath, { force: true });
-          if (!response.ok) throw new Error(response.error ?? "Fabric resident host rejected request");
+          if (!response.ok) {
+            throw new ResidentCommandError(response.error ?? "Fabric resident host rejected request", {
+              outcome: response.outcome,
+              actor: response.actor,
+              handle: response.handle,
+            });
+          }
           return response;
         }
         const owner = this.#liveOwner();

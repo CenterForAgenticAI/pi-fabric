@@ -943,6 +943,7 @@ export class FabricRuntimeState {
       resolveChildTraceContext: (launch) =>
         requestChildTraceContext((event, value) => this.pi.events?.emit(event, value), launch),
     });
+    await this.#agents.ensureRunnerModules?.().catch(() => undefined);
     const canManageActor = (actorId: string): boolean | undefined => {
       const participant = this.#participants?.get(actorId);
       return participant ? participant.ownerHostId === hostId : undefined;
@@ -1371,6 +1372,12 @@ export class FabricRuntimeState {
     // launchWrapper guard must see the wrapper a reload adds or removes.
     const residencyAgents = this.#residency?.options.config.agents;
     if (residencyAgents) {
+      residencyAgents.runner = this.#config.agents.runner;
+      if (this.#config.agents.runnerModules) {
+        residencyAgents.runnerModules = [...this.#config.agents.runnerModules];
+      } else {
+        delete residencyAgents.runnerModules;
+      }
       if (this.#config.agents.launchWrapper) residencyAgents.launchWrapper = [...this.#config.agents.launchWrapper];
       else delete residencyAgents.launchWrapper;
     }

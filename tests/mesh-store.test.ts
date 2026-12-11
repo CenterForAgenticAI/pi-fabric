@@ -6,6 +6,7 @@ import { encodeOwnerIdentityLine } from "../src/core/atomic-write.js";
 import { deadChildPid } from "./dead-child-pid.js";
 import {
   MeshStore,
+  type MeshEvent,
   type MeshIdentity,
   type MeshStateEntry,
   type MeshStoreOptions,
@@ -57,6 +58,43 @@ const traceDurableIo = (beforeFsync?: (target: string) => void): TracedIo[] => {
 afterEach(() => {
   vi.restoreAllMocks();
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe("sequence-aware tail recovery", () => {
+  it.each([false, true])("resumes after compaction (mid-log: %s)", async (midLog) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tail-generation-"));
+    roots.push(root);
+    const store = new MeshStore(root, 1024, 100, { maxEventLogBytes: 6000, retainedEventLogBytes: 5500 });
+    const publish = () => store.publish({ topic: "test", from: identity, text: "x".repeat(300) });
+    for (let i = 0; i < 6; i++) await publish();
+    const page = store.tail(0, midLog ? 4 : 100);
+    const afterSequence = page.events.at(-1)!.sequence;
+    const expected = midLog ? [5, 6] : [];
+    for (let i = 0; i < 40 && !fs.existsSync(path.join(root, "generation")); i++) {
+      expected.push((await publish()).sequence);
+    }
+    expect(fs.existsSync(path.join(root, "generation"))).toBe(true);
+    expected.push((await publish()).sequence);
+    expect(store.tail(page.nextOffset, 100, { afterSequence }).events.map((event) => event.sequence)).toEqual(expected);
+    expect(store.tail(page.nextOffset, 100).events.some((event) => event.sequence <= afterSequence)).toBe(true);
+  });
+
+  it("finds the next event beyond a full read page of retained events", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "tail-large-generation-"));
+    roots.push(root);
+    const mib = 1024 * 1024;
+    const store = new MeshStore(root, mib + 1024, 100, {
+      maxEventLogBytes: 8 * mib,
+      retainedEventLogBytes: 7 * mib,
+    });
+    for (let i = 0; i < 7; i++) {
+      await store.publish({ topic: "test", from: identity, text: "x".repeat(mib) });
+    }
+    const cursor = store.latestOffset();
+    const fresh = await store.publish({ topic: "test", from: identity, text: "x".repeat(mib) });
+    expect(fs.existsSync(path.join(root, "generation"))).toBe(true);
+    expect(store.tail(cursor, 1, { afterSequence: 7 }).events.map(event => event.sequence)).toEqual([fresh.sequence]);
+  });
 });
 
 describe("MeshStore", () => {
@@ -478,6 +516,37 @@ describe("MeshStore", () => {
     expect(store.read().map((event) => event.text)).toEqual(["one", "two"]);
   });
 
+  it("writes compact state that a fresh store can read", async () => {
+    const store = createStore();
+    const { key } = await store.put({ key: "state/a", value: { ready: true }, identity });
+    const state = fs.readFileSync(path.join(store.root, "state.json"), "utf8");
+    expect(state.split("\n"), "state.json should fit on one line").toHaveLength(1);
+    expect(new MeshStore(store.root, 64 * 1024, 100).get(key)?.value).toEqual({ ready: true });
+  });
+
+  it("retains only the newest 1,000 deleted-key revisions by default", async () => {
+    const store = createStore();
+    // Seed a snapshot just over the new limit. Its next write should prune it.
+    const tombstoneOrder = Array.from({ length: 1_001 }, (_, index) => `state/deleted-${index}`);
+    const statePath = path.join(store.root, "state.json");
+    fs.writeFileSync(statePath, JSON.stringify({
+      format: 1,
+      revisionFormat: 2,
+      highWater: 1_001,
+      entries: {},
+      versions: Object.fromEntries(tombstoneOrder.map((key, index) => [key, index + 1])),
+      tombstoneOrder,
+    }));
+    await store.put({ key: "state/new", value: true, identity });
+
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    expect(state.tombstoneOrder).toHaveLength(1_000);
+    expect(state.tombstoneOrder).toEqual(tombstoneOrder.slice(1));
+    expect(state.versions["state/deleted-0"]).toBeUndefined();
+    const recreated = await store.put({ key: "state/deleted-0", value: true, identity });
+    expect(recreated.version).toBe(1_003);
+  });
+
   it("caps deleted-key version tombstones", async () => {
     const meshRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-mesh-state-"));
     roots.push(meshRoot);
@@ -765,5 +834,226 @@ describe("MeshStore short-lock leaks (#323)", () => {
     // The reaper's rename-back now finds nothing to restore.
     expect(() => fs.renameSync(claim, lockPath)).toThrow();
     expect(fs.existsSync(lockPath)).toBe(false);
+  });
+});
+
+/** Deterministic PRNG so the randomized equivalence cases replay exactly. */
+const seededRandom = (seed: number): (() => number) => {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let value = Math.imul(state ^ (state >>> 15), 1 | state);
+    value = (value + Math.imul(value ^ (value >>> 7), 61 | value)) ^ value;
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+type ReadInput = { after: number; topic?: string; to?: string; limit?: number };
+
+/**
+ * Independent reference for `read({ after })`: a whole-file linear scan with
+ * the documented line rules (a trailing CR is stripped, a line longer than
+ * maxEventBytes is skipped, malformed JSON is skipped, the partial trailing
+ * line still counts, results stop at `limit`).
+ */
+const referenceReadAfter = (file: string, maxEventBytes: number, input: ReadInput, maxReadEvents: number): MeshEvent[] => {
+  const limit = Math.max(1, Math.min(Math.floor(input.limit ?? 100), maxReadEvents));
+  const events: MeshEvent[] = [];
+  if (!fs.existsSync(file)) return events;
+  const raw = fs.readFileSync(file);
+  let start = 0;
+  while (start < raw.length && events.length < limit) {
+    const newline = raw.indexOf(0x0a, start);
+    const end = newline < 0 ? raw.length : newline;
+    const bytes = raw.subarray(start, end);
+    start = end + 1;
+    if (bytes.length === 0 || bytes.length > maxEventBytes) continue;
+    const decoded = bytes.toString("utf8");
+    const line = decoded.endsWith("\r") ? decoded.slice(0, -1) : decoded;
+    let event: MeshEvent;
+    try { event = JSON.parse(line) as MeshEvent; } catch { continue; }
+    if (typeof event.sequence !== "number" || event.sequence <= input.after) continue;
+    if (input.topic !== undefined && event.topic !== input.topic) continue;
+    if (input.to !== undefined && event.to !== input.to) continue;
+    events.push(event);
+  }
+  return events;
+};
+
+const eventLine = (sequence: number, overrides: Partial<MeshEvent> = {}, padding = 0): string =>
+  JSON.stringify({
+    id: `event-${sequence}`,
+    sequence,
+    topic: `team.lane-${sequence % 5}`,
+    kind: "message",
+    from: identity,
+    ...(sequence % 3 === 0 ? { to: `session:peer-${sequence % 4}` } : {}),
+    text: `event ${sequence} ${"x".repeat(padding)}`,
+    createdAt: 1_700_000_000_000 + sequence,
+    ...overrides,
+  });
+
+/** Builds a log with gaps, CRLF lines, malformed lines, oversized lines and an optional partial tail. */
+const buildLog = (count: number, maxEventBytes: number, random: () => number, tail: "none" | "complete" | "malformed"): { text: string; last: number } => {
+  const lines: string[] = [];
+  let sequence = 0;
+  for (let index = 0; index < count; index++) {
+    sequence += 1 + Math.floor(random() * 3);
+    const roll = random();
+    if (roll < 0.05) lines.push("");
+    else if (roll < 0.1) lines.push("{not json");
+    else if (roll < 0.15) lines.push(JSON.stringify({ id: "no-sequence", topic: "team.lane-0" }));
+    else if (roll < 0.2) lines.push(eventLine(sequence, {}, maxEventBytes));
+    else if (roll < 0.3) lines.push(eventLine(sequence) + "\r");
+    else lines.push(eventLine(sequence, {}, Math.floor(random() * 200)));
+  }
+  let text = lines.join("\n") + "\n";
+  if (tail !== "none") {
+    const line = eventLine(sequence + 1);
+    text += tail === "complete" ? line : line.slice(0, -5);
+  }
+  return { text, last: sequence };
+};
+
+describe("MeshStore read seek", () => {
+  const maxEventBytes = 2_048;
+  const createSeekStore = (eventBytes: number, options?: MeshStoreOptions): MeshStore => {
+    const store = new MeshStore(fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-mesh-")), eventBytes, 100, options);
+    roots.push(store.root);
+    return store;
+  };
+
+  it("matches a linear reference scan for random cursors, filters, malformed, oversized and partial lines", () => {
+    const random = seededRandom(0x5eed);
+    for (const tail of ["none", "complete", "malformed"] as const) {
+      const store = createSeekStore(maxEventBytes);
+      const file = path.join(store.root, "events.jsonl");
+      const log = buildLog(3_000, maxEventBytes, random, tail);
+      fs.writeFileSync(file, log.text);
+      const cases: ReadInput[] = [
+        { after: 0 }, { after: log.last }, { after: log.last + 1 }, { after: log.last - 1 }, { after: 1 },
+        { after: Math.floor(log.last / 2), limit: 7 }, { after: 0, topic: "team.lane-2", limit: 50 },
+        { after: log.last - 40, to: "session:peer-3" },
+      ];
+      for (let index = 0; index < 150; index++) {
+        cases.push({
+          after: Math.floor(random() * (log.last + 10)),
+          ...(random() < 0.3 ? { topic: `team.lane-${Math.floor(random() * 5)}` } : {}),
+          ...(random() < 0.2 ? { to: `session:peer-${Math.floor(random() * 4)}` } : {}),
+          ...(random() < 0.5 ? { limit: 1 + Math.floor(random() * 60) } : {}),
+        });
+      }
+      for (const input of cases) {
+        const expected = referenceReadAfter(file, maxEventBytes, input, 100);
+        expect(store.read(input), JSON.stringify({ tail, input })).toEqual(expected);
+      }
+    }
+  });
+
+  it("matches the reference after the log is truncated by compaction", async () => {
+    const maxEventLogBytes = 128 * 1024;
+    const maxEventBytes = 1_024;
+    const store = createSeekStore(maxEventBytes, { maxEventLogBytes, retainedEventLogBytes: 96 * 1024 });
+    for (let index = 0; index < 200; index++) {
+      await store.publish({ topic: `team.lane-${index % 3}`, from: identity, text: `event ${index} ${"y".repeat(680)}` });
+    }
+    const file = path.join(store.root, "events.jsonl");
+    expect(fs.statSync(file).size).toBeGreaterThan(64 * 1024);
+    expect(fs.statSync(file).size).toBeLessThan(maxEventLogBytes);
+    const latest = store.latestSequence();
+    const first = referenceReadAfter(file, maxEventBytes, { after: 0, limit: 1 }, 100)[0]?.sequence ?? 0;
+    expect(first).toBeGreaterThan(1);
+    for (const after of [0, 1, first - 1, first, first + 1, latest - 10, latest - 1, latest, latest + 5]) {
+      for (const topic of [undefined, "team.lane-1"]) {
+        const input: ReadInput = { after, ...(topic ? { topic } : {}), limit: 100 };
+        expect(store.read(input), JSON.stringify(input)).toEqual(referenceReadAfter(file, maxEventBytes, input, 100));
+      }
+    }
+  });
+
+  it("keeps sequence numbers strictly increasing in file order across compaction", async () => {
+    const store = createSeekStore(1_024, { maxEventLogBytes: 8_000, retainedEventLogBytes: 2_000 });
+    for (let index = 0; index < 200; index++) {
+      await store.publish({ topic: "team.auth", from: identity, text: `event ${index} ${"z".repeat(100)}` });
+      if (index % 25 === 0) {
+        // Even when the persisted counter is lost, the log tail re-seeds it.
+        fs.rmSync(path.join(store.root, "sequence"), { force: true });
+      }
+    }
+    expect(fs.statSync(path.join(store.root, "events.jsonl")).size).toBeLessThan(8_000);
+    const retained = referenceReadAfter(path.join(store.root, "events.jsonl"), 1_024, { after: 0, limit: 1_000 }, 1_000);
+    expect(retained.length).toBeGreaterThan(1);
+    const sequences = retained.map((event) => event.sequence);
+    for (let index = 1; index < sequences.length; index++) {
+      expect(sequences[index] ?? -1).toBeGreaterThan(sequences[index - 1] ?? Number.POSITIVE_INFINITY);
+    }
+  });
+
+  it("reads a bounded number of bytes for a cursor near the tail of a large log", () => {
+    const store = createSeekStore(64 * 1024);
+    const file = path.join(store.root, "events.jsonl");
+    const lines: string[] = [];
+    let sequence = 0;
+    let bytes = 0;
+    while (bytes < 8 * 1024 * 1024) {
+      sequence += 1;
+      const line = eventLine(sequence, {}, 200);
+      lines.push(line);
+      bytes += line.length + 1;
+    }
+    fs.writeFileSync(file, lines.join("\n") + "\n");
+    const size = fs.statSync(file).size;
+    let bytesRead = 0;
+    const realRead = fs.readSync;
+    vi.spyOn(fs, "readSync").mockImplementation(((...args: unknown[]) => {
+      const count = (realRead as (...inner: unknown[]) => number)(...args);
+      bytesRead += count;
+      return count;
+    }) as typeof fs.readSync);
+
+    bytesRead = 0;
+    expect(store.read({ after: sequence - 20, limit: 100 })).toHaveLength(20);
+    const nearTail = bytesRead;
+    bytesRead = 0;
+    expect(store.read({ after: sequence, limit: 100 })).toHaveLength(0);
+    const nothingNew = bytesRead;
+    bytesRead = 0;
+    expect(store.read({ after: Math.floor(sequence / 2), limit: 10 })).toHaveLength(10);
+    const middle = bytesRead;
+
+    // A seek reads O(log n) probes plus the result; a linear scan reads the file.
+    const budget = Math.floor(size / 8);
+    expect(nearTail, `near tail read ${nearTail} of ${size} bytes`).toBeLessThan(budget);
+    expect(nothingNew, `nothing-new read ${nothingNew} of ${size} bytes`).toBeLessThan(budget);
+    expect(middle, `middle read ${middle} of ${size} bytes`).toBeLessThan(budget);
+  });
+
+  it("seeks accurately over multi-megabyte events and advances tail across >4 MiB of seen lines", () => {
+    const maxEventBytes = 2 * 1024 * 1024;
+    const store = createSeekStore(maxEventBytes);
+    const file = path.join(store.root, "events.jsonl");
+    const lines: string[] = [];
+    for (let seq = 1; seq <= 6; seq++) {
+      lines.push(eventLine(seq, {}, 1_500_000));
+    }
+    fs.writeFileSync(file, lines.join("\n") + "\n");
+
+    const fromRead = store.read({ after: 5, limit: 10 });
+    expect(fromRead.map((event) => event.sequence)).toEqual([6]);
+
+    // tail with afterSequence resumes directly at event 6 in one call even when
+    // preceded by >4 MiB of older large events.
+    const fromTail = store.tail(0, 10, { afterSequence: 5 });
+    expect(fromTail.events.map((event) => event.sequence)).toEqual([6]);
+
+    // Simulate compaction replacing events.jsonl without bumping generation while
+    // the old byte offset remains within the new file at a newline boundary.
+    const compacted = lines.slice(2).join("\n") + "\n"; // seqs 3..6
+    const offsetAtSeq5 = lines[2]!.length + 1 + lines[3]!.length + 1;
+    fs.writeFileSync(file, compacted);
+    const page1 = store.tail(offsetAtSeq5, 10, { afterSequence: 2 });
+    expect(page1.events.map((event) => event.sequence)).toEqual([3, 4]);
+    const page2 = store.tail(page1.nextOffset, 10, { afterSequence: 4 });
+    expect(page2.events.map((event) => event.sequence)).toEqual([5, 6]);
   });
 });

@@ -40,6 +40,21 @@ export interface MeshEvent {
   scheduled?: { dueAt: number; key?: string };
   /** Host-stamped authority of the publishing process; absent from older builds and grant posts. */
   sender?: FabricMessageSender;
+  /** Wake policy of a relayed steer or follow-up; absent from older builds and grant posts. */
+  triggerTurn?: boolean;
+}
+
+/**
+ * A publish that failed after its event line was written, or while writing it.
+ * The event may be in the log and readable by subscribers, so callers must not
+ * report it as unsent. Failures before the write (lock timeout, validation,
+ * size limit) throw the original error instead.
+ */
+export class MeshAppendUnconfirmedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "MeshAppendUnconfirmedError";
+  }
 }
 
 /** Host-internal append request used inside {@link MeshStore.transact}. */
@@ -56,6 +71,7 @@ export interface MeshAppendInput {
   grantId?: string;
   scheduled?: { dueAt: number; key?: string };
   sender?: FabricMessageSender;
+  triggerTurn?: boolean;
   /** A tighter per-event byte ceiling than the store's own. */
   maxEventBytes?: number;
 }
@@ -131,9 +147,13 @@ const STALE_LOCK_MS = 30_000;
 const DEFAULT_MAX_EVENT_LOG_BYTES = 64 * 1024 * 1024;
 const DEFAULT_RETAINED_EVENT_LOG_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_STATE_BYTES = 32 * 1024 * 1024;
-const DEFAULT_MAX_STATE_TOMBSTONES = 10_000;
+// The persisted high-water clock keeps evicted keys from reusing a revision,
+// so tombstones only need to cover recent deletes. Every reader parses them.
+const DEFAULT_MAX_STATE_TOMBSTONES = 1_000;
 const EVENT_READ_PAGE_BYTES = 4 * 1024 * 1024;
 const EVENT_READ_CHUNK_BYTES = 64 * 1024;
+/** Initial window of one seek probe; grows (doubling) only while a line stays unterminated. */
+const EVENT_SEEK_PROBE_BYTES = 16 * 1024;
 const CURSOR_OFFSET_BASE = 2 ** 32;
 export const MESH_MAX_PENDING_SCHEDULES = 1_000;
 export const MESH_MAX_SCHEDULE_AHEAD_MS = 366 * 24 * 60 * 60 * 1_000;
@@ -266,8 +286,9 @@ const atomicWrite = (
   value: unknown,
   maxBytes = Number.POSITIVE_INFINITY,
   fsync = false,
+  indent?: number,
 ): void => {
-  const serialized = JSON.stringify(value, null, 2);
+  const serialized = JSON.stringify(value, null, indent);
   if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
     throw new Error(`Fabric mesh state exceeds ${maxBytes} bytes`);
   }
@@ -411,18 +432,29 @@ export class MeshStore {
     data?: unknown;
     /** Host-only: publish on behalf of another authority (an actor's scope). */
     sender?: FabricMessageSender;
+    /** Wake policy of a relayed steer or follow-up. */
+    triggerTurn?: boolean;
   }): Promise<MeshEvent> {
     this.#validateTopic(input.topic);
     if (input.to !== undefined && !input.to.trim()) throw new Error("Mesh recipient is empty");
     const eventData = input.data === undefined ? undefined : jsonClone(input.data);
     const sender = input.sender ?? processSender();
-    return this.#withLock(() => {
-      // Any write that already holds the lock also releases due schedules first,
-      // so the log keeps due-time order relative to this event. Damaged
-      // schedule state must not block ordinary publishing.
-      try { this.#releaseDueLocked(Date.now()); } catch { /* schedule mutations report it */ }
-      return this.#appendLocked({ ...input, ...(eventData !== undefined ? { data: eventData } : {}), sender });
-    });
+    let writeStarted = false;
+    try {
+      return await this.#withLock(() => {
+        // Any write that already holds the lock also releases due schedules first,
+        // so the log keeps due-time order relative to this event. Damaged
+        // schedule state must not block ordinary publishing.
+        try { this.#releaseDueLocked(Date.now()); } catch { /* schedule mutations report it */ }
+        return this.#appendLocked(
+          { ...input, ...(eventData !== undefined ? { data: eventData } : {}), sender },
+          () => { writeStarted = true; },
+        );
+      });
+    } catch (error) {
+      if (writeStarted) throw new MeshAppendUnconfirmedError(error);
+      throw error;
+    }
   }
 
   /**
@@ -439,7 +471,7 @@ export class MeshStore {
     });
   }
 
-  #appendLocked(input: MeshAppendInput): MeshEvent {
+  #appendLocked(input: MeshAppendInput, onWrite?: () => void): MeshEvent {
     this.#repairEventLog();
     const sequence = Math.max(this.#readSequence(), this.#readLastEventSequence()) + 1;
     const event: MeshEvent = {
@@ -457,12 +489,14 @@ export class MeshStore {
       ...(input.grantId ? { grantId: input.grantId } : {}),
       ...(input.scheduled ? { scheduled: { ...input.scheduled } } : {}),
       ...(input.sender ? { sender: jsonClone(input.sender) } : {}),
+      ...(typeof input.triggerTurn === "boolean" ? { triggerTurn: input.triggerTurn } : {}),
     };
     const line = JSON.stringify(event);
     const limit = Math.min(this.maxEventBytes, input.maxEventBytes ?? this.maxEventBytes);
     if (Buffer.byteLength(line, "utf8") > limit) {
       throw new Error(`Mesh event exceeds ${limit} bytes`);
     }
+    onWrite?.();
     this.#appendEventLine(`${line}\n`);
     atomicWrite(this.#counterPath, sequence, Number.POSITIVE_INFINITY, this.durable);
     this.#compactEventLog();
@@ -652,7 +686,7 @@ export class MeshStore {
       this.#scheduleCache = undefined;
       return;
     }
-    atomicWrite(this.#schedulesPath, { format: 1, schedules }, MAX_SCHEDULE_FILE_BYTES, this.durable);
+    atomicWrite(this.#schedulesPath, { format: 1, schedules }, MAX_SCHEDULE_FILE_BYTES, this.durable, 2);
     this.#scheduleCache = undefined;
   }
 
@@ -705,48 +739,99 @@ export class MeshStore {
     return this.#encodeCursor(generation, completeOffset);
   }
 
-  tail(cursor: number, limit = 100): MeshTailResult {
+  /** Resume by sequence when compaction invalidates the byte cursor; omit options for legacy replay. */
+  tail(cursor: number, limit = 100, options?: { afterSequence?: number }): MeshTailResult {
+    const candidate = options?.afterSequence;
+    const after = typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate >= 0 ? candidate : undefined;
     const boundedLimit = Math.max(1, Math.min(Math.floor(limit), this.maxReadEvents));
-    const generation = this.#readGeneration();
     const decoded = this.#decodeCursor(cursor);
+    let generation = this.#readGeneration();
     let descriptor: number | undefined;
     try {
-      descriptor = fs.openSync(this.#eventsPath, "r");
+      // Seqlock retry: re-read generation after openSync so a concurrent
+      // compaction rename cannot pair a pre-compaction generation with a new file.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        descriptor = fs.openSync(this.#eventsPath, "r");
+        const afterOpen = this.#readGeneration();
+        if (afterOpen === generation) break;
+        generation = afterOpen;
+        fs.closeSync(descriptor);
+        descriptor = undefined;
+      }
+      if (descriptor === undefined) descriptor = fs.openSync(this.#eventsPath, "r");
       const size = fs.fstatSync(descriptor).size;
       let position = decoded.generation === generation ? Math.min(decoded.offset, size) : 0;
+      // The file can shrink before the writer publishes its new generation.
+      if (decoded.offset > size) position = 0;
       if (position > 0) {
         const previousByte = Buffer.allocUnsafe(1);
         fs.readSync(descriptor, previousByte, 0, 1, position - 1);
         if (previousByte[0] !== 0x0a) position = 0;
       }
+      let usedDecodedOffset = after !== undefined && position > 0;
+      if (after !== undefined && position === 0) position = this.#seekEventsAfter(descriptor, size, after);
       if (position >= size) {
         return { events: [], nextOffset: this.#encodeCursor(generation, position) };
       }
-      const chunkBytes = Math.min(
-        size - position,
-        Math.max(this.maxEventBytes + 1, EVENT_READ_PAGE_BYTES),
-      );
-      const buffer = Buffer.allocUnsafe(chunkBytes);
-      const bytesRead = fs.readSync(descriptor, buffer, 0, chunkBytes, position);
+      const maxPageBytes = Math.max(this.maxEventBytes + 1, EVENT_READ_PAGE_BYTES);
       const events: MeshEvent[] = [];
-      let lineStart = 0;
-      let consumed = 0;
-      for (let index = 0; index < bytesRead; index++) {
-        if (buffer[index] !== 0x0a) continue;
-        const line = buffer.subarray(lineStart, index).toString("utf8").trim();
-        lineStart = index + 1;
-        consumed = lineStart;
-        if (line) {
-          try {
-            const event = JSON.parse(line) as MeshEvent;
-            if (typeof event.sequence === "number") events.push(event);
-          } catch { /* skip malformed mesh log line */ }
+      let checkedGap = false;
+      while (position < size && events.length < boundedLimit) {
+        const chunkBytes = Math.min(size - position, maxPageBytes);
+        const buffer = Buffer.allocUnsafe(chunkBytes);
+        const bytesRead = fs.readSync(descriptor, buffer, 0, chunkBytes, position);
+        if (bytesRead <= 0) break;
+        let lineStart = 0;
+        let consumed = 0;
+        let restartFrom: number | undefined;
+        for (let index = 0; index < bytesRead; index++) {
+          if (buffer[index] !== 0x0a) continue;
+          const line = buffer.subarray(lineStart, index).toString("utf8").trim();
+          lineStart = index + 1;
+          consumed = lineStart;
+          if (line) {
+            try {
+              const event = JSON.parse(line) as MeshEvent;
+              if (typeof event.sequence === "number") {
+                // If compaction replaced events.jsonl and crashed before bumping
+                // generation while the old byte offset stayed within the new file,
+                // the first event at position jumps past after + 1; re-seek once.
+                if (usedDecodedOffset && !checkedGap && after !== undefined) {
+                  checkedGap = true;
+                  if (event.sequence > after + 1) {
+                    const sought = this.#seekEventsAfter(descriptor, size, after);
+                    if (sought < position) {
+                      restartFrom = sought;
+                      break;
+                    }
+                  }
+                }
+                if (after === undefined || event.sequence > after) events.push(event);
+              }
+            } catch { /* skip malformed mesh log line */ }
+          }
+          if (events.length >= boundedLimit) break;
         }
-        if (events.length >= boundedLimit) break;
+        if (restartFrom !== undefined) {
+          position = restartFrom;
+          usedDecodedOffset = false;
+          events.length = 0;
+          continue;
+        }
+        if (consumed > 0) {
+          position += consumed;
+        } else if (after !== undefined && bytesRead >= maxPageBytes) {
+          // A single corrupted/oversized line spanning an entire page has no
+          // newline; advance past this chunk so sequence-mode tail cannot stall.
+          position += bytesRead;
+        } else {
+          break;
+        }
+        if (after === undefined || events.length > 0) break;
       }
       return {
         events: events.map((event) => jsonClone(event)),
-        nextOffset: this.#encodeCursor(generation, position + consumed),
+        nextOffset: this.#encodeCursor(generation, position),
       };
     } catch (error) {
       if (errorCode(error) === "ENOENT") {
@@ -796,7 +881,7 @@ export class MeshStore {
       descriptor = fs.openSync(this.#eventsPath, "r");
       const size = fs.fstatSync(descriptor).size;
       const events: MeshEvent[] = [];
-      let position = 0;
+      let position = this.#seekEventsAfter(descriptor, size, after);
       let lineChunks: Buffer[] = [];
       let lineBytes = 0;
       let skippingOversizedLine = false;
@@ -857,6 +942,108 @@ export class MeshStore {
       throw error;
     } finally {
       if (descriptor !== undefined) fs.closeSync(descriptor);
+    }
+  }
+
+  /**
+   * Finds a line boundary from which a forward scan still yields every event
+   * with `sequence > after`. Sequences are strictly increasing in file order:
+   * `#appendLocked` seeds each one from the persisted counter and the last
+   * logged line under the mesh lock, and compaction keeps a suffix of whole
+   * lines. Search back from the tail in growing steps, then narrow the range
+   * with a binary search. A positive probe at or below `after` proves the
+   * prefix through that line can be skipped. An undecodable probe cannot
+   * prove this, so it never advances the scan start.
+   */
+  #seekEventsAfter(descriptor: number, size: number, after: number): number {
+    if (!(after > 0) || !Number.isFinite(after) || size <= EVENT_READ_CHUNK_BYTES) return 0;
+    let low = 0;
+    let high = size;
+    for (let step = EVENT_SEEK_PROBE_BYTES; high - low > EVENT_READ_CHUNK_BYTES; step *= 2) {
+      const position = high - step;
+      if (position <= low) break;
+      const probe = this.#probeEventSequence(descriptor, position, size);
+      if (probe !== undefined) {
+        if (probe.sequence <= after) {
+          low = probe.lineEnd;
+          break;
+        }
+        high = position;
+      }
+    }
+    while (high - low > EVENT_READ_CHUNK_BYTES) {
+      const middle = low + Math.floor((high - low) / 2);
+      const probe = this.#probeEventSequence(descriptor, middle, size);
+      if (probe !== undefined && probe.sequence <= after) {
+        low = probe.lineEnd;
+        if (low >= high) break;
+      } else {
+        high = middle;
+      }
+    }
+    return low;
+  }
+
+  /**
+   * Returns the first decodable event line that starts at or after `position`
+   * and ends before `end`, with the offset just past its newline. Reads begin
+   * with a small window and grow only while a line stays unterminated, capped
+   * so one probe never reads more than a boundary search plus one event.
+   */
+  #probeEventSequence(
+    descriptor: number,
+    position: number,
+    end: number,
+  ): { lineEnd: number; sequence: number } | undefined {
+    const cap = Math.min(end - position, 2 * (this.maxEventBytes + 1) + EVENT_SEEK_PROBE_BYTES);
+    if (cap <= 0) return undefined;
+    let buffer = Buffer.allocUnsafe(Math.min(cap, EVENT_SEEK_PROBE_BYTES));
+    let loaded = 0;
+    const load = (): boolean => {
+      if (loaded >= cap) return false;
+      if (loaded >= buffer.length) {
+        const grown = Buffer.allocUnsafe(Math.min(cap, buffer.length * 2));
+        buffer.copy(grown, 0, 0, loaded);
+        buffer = grown;
+      }
+      const bytesRead = fs.readSync(descriptor, buffer, loaded, buffer.length - loaded, position + loaded);
+      if (bytesRead <= 0) return false;
+      loaded += bytesRead;
+      return true;
+    };
+    let lineStart = position === 0 ? 0 : -1;
+    let cursor = 0;
+    for (;;) {
+      const view = buffer.subarray(0, loaded);
+      if (lineStart < 0) {
+        const boundary = view.indexOf(0x0a, cursor);
+        if (boundary < 0) {
+          cursor = loaded;
+          if (!load()) return undefined;
+          continue;
+        }
+        lineStart = boundary + 1;
+        cursor = lineStart;
+      }
+      const newline = view.indexOf(0x0a, cursor);
+      if (newline < 0) {
+        cursor = loaded;
+        if (!load()) return undefined;
+        continue;
+      }
+      const length = newline - lineStart;
+      if (length > 0 && length <= this.maxEventBytes) {
+        const decoded = view.subarray(lineStart, newline).toString("utf8");
+        const line = decoded.endsWith(String.fromCharCode(13)) ? decoded.slice(0, -1) : decoded;
+        try {
+          const event = JSON.parse(line) as { sequence?: unknown };
+          if (typeof event.sequence === "number" && Number.isSafeInteger(event.sequence)) {
+            return { lineEnd: position + newline + 1, sequence: event.sequence };
+          }
+        } catch { /* skip malformed mesh log line */ }
+      }
+      lineStart = newline + 1;
+      cursor = lineStart;
     }
   }
 
