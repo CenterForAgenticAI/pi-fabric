@@ -22,6 +22,7 @@ import { classifyPiBashError, classifyPiBashResult, piBashResultError } from "..
 import {
   appendShellHangNotice,
   DEFAULT_SHELL_HANG_MS,
+  SHELL_HANG_MAX_MS,
   FabricShellJobStore,
   formatShellHangNotice,
   raceShellHang,
@@ -563,6 +564,10 @@ export class PiToolsProvider implements FabricProvider {
   }
 
   #shellHangMs(): number {
+    const envRaw = process.env.PI_FABRIC_SHELL_HANG_MS;
+    if (envRaw !== undefined && /^\d+$/.test(envRaw.trim())) {
+      return Math.min(SHELL_HANG_MAX_MS, Number.parseInt(envRaw.trim(), 10));
+    }
     const value = this.#getShellHangMs?.() ?? DEFAULT_SHELL_HANG_MS;
     return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : DEFAULT_SHELL_HANG_MS;
   }

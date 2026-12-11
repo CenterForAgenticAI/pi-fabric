@@ -297,8 +297,15 @@ export class CapturedToolsProvider implements FabricProvider {
     // is captured BEFORE tool_result redaction/recovery (and cwd stays scoped).
     // Tools with prepareArguments use Fabric's wrapper: the registry already
     // prepared the authorized arguments; native dispatch would prepare twice.
+    // Sequential tools use it too: Pi's NestedToolCallRunner serializes every
+    // sequential nested call in the session behind one queue, so a sequential
+    // call that waits for a long time (a prompt, a child, a peer) in one
+    // program would stall every other program's sequential calls, such as a
+    // foreground pi.read, until it ends. CapturedToolScheduler already orders
+    // sequential calls within one invocation.
     if (native.executeTool && native.tools?.some((tool) => tool.name === entry.name) &&
-        !isPiShellToolName(entry.name) && !wrappedTool.prepareArguments) {
+        !isPiShellToolName(entry.name) && !wrappedTool.prepareArguments &&
+        entry.definition.executionMode !== "sequential") {
       const activeBefore = runner.getActiveTools();
       const outcome = await native.executeTool(entry.name, args, {
         ...(context.signal ? { signal: context.signal } : {}),
