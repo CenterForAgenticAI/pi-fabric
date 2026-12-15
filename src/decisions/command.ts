@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MeshIdentity, MeshStore } from "../mesh/store.js";
 import { renderDecision, terminalOperator, watchDecision } from "./render.js";
 import type { FabricQuestionRenderers } from "../fabric-state.js";
+import type { FabricQuestionPresentV1 } from "../protocol.js";
 import { decisionHopLabel, DecisionStore, type DecisionRecord } from "./store.js";
 
 // `/fabric decisions [id]`: list open decisions and answer one through native
@@ -38,6 +39,8 @@ export const openFabricDecisions = async (
   context: ExtensionContext,
   requestedId?: string,
   renderers?: FabricQuestionRenderers,
+  /** Client-terminal presentation for renderers when `context.ui` has no terminal (daemon `ctx.mode` "rpc"). */
+  present?: FabricQuestionPresentV1,
 ): Promise<void> => {
   const store = new DecisionStore(mesh, humanDecisionIdentity());
   const open = await store.list({ status: "open", limit: 200 });
@@ -65,7 +68,16 @@ export const openFabricDecisions = async (
     if (renderers) {
       const watch = watchDecision(store, record.id);
       try {
-        const rendered = await renderDecision({ renderers, surface: "decisions-command", ui: context.ui, store, record, watch, by });
+        const rendered = await renderDecision({
+          renderers,
+          surface: "decisions-command",
+          ui: context.ui,
+          ...(present ? { present } : {}),
+          store,
+          record,
+          watch,
+          by,
+        });
         if (rendered.kind === "settled") {
           notifySettled(context, rendered.record);
           return;

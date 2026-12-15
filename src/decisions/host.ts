@@ -14,6 +14,7 @@ import {
   readFabricQuestionExternalRecordV1,
   type FabricQuestionDecisionV1,
   type FabricQuestionExternalRecordV1,
+  type FabricQuestionPresentV1,
 } from "../protocol.js";
 import {
   MAX_DECISION_BODY_CHARS,
@@ -275,7 +276,7 @@ const waitUntilAborted = (signal: AbortSignal): Promise<void> =>
  */
 const askRecorded = async (
   request: AgentChildQuestionRequest,
-  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers },
+  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers; present?: FabricQuestionPresentV1 },
   label: string,
   question: ChildQuestion,
 ): Promise<AgentChildQuestionResponse> => {
@@ -306,6 +307,7 @@ const askRecorded = async (
       renderers: deps.renderers,
       surface: "child-question",
       ui: deps.ui,
+      ...(deps.present ? { present: deps.present } : {}),
       store,
       record,
       watch,
@@ -338,7 +340,7 @@ const askRecorded = async (
  */
 const askHeldRendered = async (
   request: AgentChildQuestionRequest,
-  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers },
+  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers; present?: FabricQuestionPresentV1 },
   label: string,
   question: ChildQuestion,
 ): Promise<AgentChildQuestionResponse> => {
@@ -358,6 +360,7 @@ const askHeldRendered = async (
       renderers: deps.renderers,
       surface: "child-question",
       ui: deps.ui,
+      ...(deps.present ? { present: deps.present } : {}),
       store,
       record,
       watch,
@@ -393,6 +396,18 @@ const askHeldRendered = async (
 
 type RouteContext = Pick<ExtensionContext, "hasUI" | "ui"> & { mode?: ExtensionContext["mode"] };
 
+const rendererDeps = (
+  ui: ExtensionContext["ui"],
+  store: DecisionStore,
+  renderers: FabricQuestionRenderers,
+  present: FabricQuestionPresentV1 | undefined,
+): { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers; present?: FabricQuestionPresentV1 } => ({
+  ui,
+  store,
+  renderers,
+  ...(present ? { present } : {}),
+});
+
 /**
  * Route a child ask that already has an authoritative external record (for
  * example `pi-decision`). Fabric creates NO duplicate Fabric decision; it offers
@@ -407,6 +422,7 @@ const routeExternalRecordQuestion = async (
   deps: {
     context?: RouteContext;
     renderers?: FabricQuestionRenderers;
+    present?: FabricQuestionPresentV1;
   },
 ): Promise<AgentChildQuestionResponse> => {
   if (request.signal.aborted) return CANCELLED;
@@ -436,6 +452,7 @@ const routeExternalRecordQuestion = async (
       renderers: deps.renderers,
       surface: "child-question",
       ui: deps.context.ui,
+      ...(deps.present ? { present: deps.present } : {}),
       decision,
       signal: request.signal,
     });
@@ -513,6 +530,8 @@ export const routeChildQuestion = async (
     context?: RouteContext;
     store?: DecisionStore;
     renderers?: FabricQuestionRenderers;
+    /** Client-terminal presentation for renderers on a daemon conversation (`ctx.mode` "rpc"). */
+    present?: FabricQuestionPresentV1;
   },
 ): Promise<AgentChildQuestionResponse> => {
   if (request.signal.aborted) return CANCELLED;
@@ -529,13 +548,13 @@ export const routeChildQuestion = async (
   const hold = request.hold === true;
   if (deps.context?.hasUI && (!hold || !deps.store)) {
     if (!hold && deps.store && deps.renderers && recordable(label, question)) {
-      return askRecorded(request, { ui: deps.context.ui, store: deps.store, renderers: deps.renderers }, label, question);
+      return askRecorded(request, rendererDeps(deps.context.ui, deps.store, deps.renderers, deps.present), label, question);
     }
     return askViaUi(deps.context.ui, label, question, request.signal, hold);
   }
   if (!deps.store) return CANCELLED;
   if (hold && deps.context?.hasUI && deps.renderers && recordable(label, question)) {
-    return askHeldRendered(request, { ui: deps.context.ui, store: deps.store, renderers: deps.renderers }, label, question);
+    return askHeldRendered(request, rendererDeps(deps.context.ui, deps.store, deps.renderers, deps.present), label, question);
   }
   // A held decision gets the longest deadline the store allows, not none: if the
   // session that raised it dies without shutdown, nothing else cancels it.

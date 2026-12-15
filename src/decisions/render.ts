@@ -2,6 +2,7 @@ import os from "node:os";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
   FabricQuestionDecisionV1,
+  FabricQuestionPresentV1,
   FabricQuestionRenderInputV1,
   FabricQuestionRenderSurfaceV1,
 } from "../protocol.js";
@@ -119,6 +120,8 @@ export const renderDecision = async (options: {
   renderers: FabricQuestionRenderers;
   surface: FabricQuestionRenderSurfaceV1;
   ui: ExtensionContext["ui"];
+  /** Handed to renderers as `input.present` on a daemon conversation, where `ui` has no terminal. */
+  present?: FabricQuestionPresentV1;
   store: DecisionStore;
   record: DecisionRecord;
   watch: DecisionWatch;
@@ -147,6 +150,7 @@ export const renderDecision = async (options: {
         ui: options.ui,
         decision: renderCopy(record),
         signal: watch.signal,
+        ...(options.present ? { present: options.present } : {}),
       };
       // An async wrapper turns a synchronous throw into a rejection.
       const rendered = (async () => render(input))();
@@ -215,6 +219,7 @@ export const renderExternalQuestion = async (options: {
   renderers: FabricQuestionRenderers;
   surface: FabricQuestionRenderSurfaceV1;
   ui: ExtensionContext["ui"];
+  present?: FabricQuestionPresentV1;
   decision: FabricQuestionDecisionV1;
   signal: AbortSignal;
 }): Promise<ExternalRenderOutcome> => {
@@ -240,6 +245,7 @@ export const renderExternalQuestion = async (options: {
         ui: options.ui,
         decision: cloneExternalDecision(decision),
         signal,
+        ...(options.present ? { present: options.present } : {}),
       };
       const rendered = (async () => render(input))();
       rendered.catch(() => undefined);

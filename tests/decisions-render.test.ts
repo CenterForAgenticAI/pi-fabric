@@ -22,6 +22,7 @@ interface RenderInput {
   ui: unknown;
   decision: DecisionRecord;
   signal: AbortSignal;
+  present?: FabricQuestionRenderInputV1["present"];
 }
 
 const roots: string[] = [];
@@ -564,6 +565,45 @@ describe("question renderers in /fabric decisions", () => {
     expect(seen[0]).toMatchObject({ surface: "decisions-command", decision: { id: record.id, input: "text" } });
     expect(await store.get(record.id)).toMatchObject({ status: "answered", answer: { text: "because", via: "tui" } });
     expect(notify).toHaveBeenLastCalledWith(`Answered ${record.id}`, "info");
+  });
+
+  it("hands `present` to the renderer, which answers with the client's selection", async () => {
+    const store = decisionStore();
+    const record = await store.raise({ title: "Pick", options: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
+    const { context, select } = uiContext();
+    const present = vi.fn(async () => ({
+      status: "answered" as const,
+      answers: [{ id: "pick", status: "answered" as const, selected: [1] }],
+    }));
+    const { renderers, seen } = withRenderer(async (input) => {
+      const result = await input.present!(
+        { version: 1, questions: [{ id: "pick", question: input.decision.title, options: [{ label: "A" }, { label: "B" }] }] },
+        { signal: input.signal },
+      );
+      if (result.status !== "answered") return undefined;
+      return { status: "answered", decisionId: input.decision.id, answer: { optionId: input.decision.options![result.answers[0]!.selected[0]!]!.id } };
+    });
+    await openFabricDecisions(store.mesh, context, record.id, renderers, present);
+    expect(seen[0]!.present).toBe(present);
+    expect(present).toHaveBeenCalledTimes(1);
+    expect(select).not.toHaveBeenCalled();
+    expect(await store.get(record.id)).toMatchObject({ status: "answered", answer: { optionId: "b" } });
+
+    // Without a client presenter (a Pi terminal), renderers get no `present`.
+    const other = await store.raise({ title: "Other", holder: "user" });
+    const plain = withRenderer(() => undefined);
+    await openFabricDecisions(store.mesh, uiContext().context, other.id, plain.renderers);
+    expect("present" in plain.seen[0]!).toBe(false);
+  });
+
+  it("passes `present` to renderers of routed child questions", async () => {
+    const store = decisionStore();
+    const present = vi.fn(async () => ({ status: "unavailable" as const }));
+    const context = { hasUI: true, ui: { select: vi.fn(async () => "Beta") } } as unknown as ExtensionContext;
+    const { renderers, seen } = withRenderer(() => undefined);
+    expect(await routeChildQuestion(request(pick), { context, store, renderers, present })).toEqual({ value: "Beta" });
+    expect(seen[0]).toMatchObject({ surface: "child-question" });
+    expect(seen[0]!.present).toBe(present);
   });
 
   it("leaves the decision open when the renderer dismisses it, and falls back when it throws", async () => {
