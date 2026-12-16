@@ -150,7 +150,7 @@ export const answerFabricDecisionRequest = async (
     const record = await raiseAndWait(
       target.store,
       decisionInputFromQuestion(request.question),
-      raisedBy,
+      target.store.identity.kind === "agent" ? { ...raisedBy, runId: target.store.identity.id } : raisedBy,
       signal,
       (id) => {
         raised = id;

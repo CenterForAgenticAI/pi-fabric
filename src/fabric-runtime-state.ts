@@ -93,6 +93,7 @@ import type { FabricSpeculationStreamTap } from "./speculation/stream-tap.js";
 import { MeshStore, type MeshIdentity } from "./mesh/store.js";
 import { DecisionStore } from "./decisions/store.js";
 import { DecisionChangeFeed } from "./decisions/changes.js";
+import { QuestionInbox } from "./decisions/presentation.js";
 import { requestHeadlessApproval, routeChildQuestion } from "./decisions/host.js";
 import { LifecycleBroker } from "./lifecycle/broker.js";
 import type { FabricLifecycleEventType } from "./lifecycle/types.js";
@@ -268,6 +269,9 @@ export class FabricRuntimeState {
   #decisions: DecisionStore | undefined;
   /** Emits FABRIC_DECISIONS_CHANGED_EVENT on pi.events for this session's mesh. */
   #decisionFeed: DecisionChangeFeed | undefined;
+  #questionInbox: QuestionInbox | undefined;
+  #questionLifetime: AbortController | undefined;
+  readonly #liveDialogs = new Set<string>();
   #mainAgent: MainAgentController | undefined;
   #participants: ParticipantDirectory | undefined;
   #providerParticipants = new ProviderParticipantRegistry();
@@ -449,6 +453,16 @@ export class FabricRuntimeState {
     if (!status && !label) return;
     await closeWithinTimeout(Promise.all([status?.close(), label?.close()]).then(() => undefined));
   }
+
+  #closeQuestions(): void {
+    this.#questionLifetime?.abort();
+    this.#questionLifetime = undefined;
+    this.#questionInbox?.close();
+    this.#questionInbox = undefined;
+    this.#liveDialogs.clear();
+  }
+
+  questionInbox(): QuestionInbox | undefined { return this.#questionInbox; }
 
   /** The project decision store, or undefined when the mesh is disabled. */
   decisionStore(): DecisionStore | undefined {
@@ -934,11 +948,18 @@ export class FabricRuntimeState {
         const renderers = identity.kind === "main"
           ? this.#questionRenderers?.active(this.#config?.ui.questionRenderers)
           : undefined;
-        return routeChildQuestion(request, {
+        const inbox = this.#questionInbox;
+        const held = request.hold && request.question.method !== "external" && !!this.#decisions;
+        const route = () => routeChildQuestion(request, {
           context,
           ...(this.#decisions ? { store: this.#decisions } : {}),
-          ...(renderers ? { renderers } : {}),
+          ...(renderers && !(inbox && held) ? { renderers } : {}),
         });
+        if (!inbox || held) return route();
+        return inbox.lanes.run(sessionId, undefined, async () => {
+          this.#liveDialogs.add(request.runId);
+          try { return await route(); } finally { this.#liveDialogs.delete(request.runId); }
+        }).then((response) => response ?? { cancelled: true });
       },
       resolveChildTraceContext: (launch) =>
         requestChildTraceContext((event, value) => this.pi.events?.emit(event, value), launch),
@@ -1289,14 +1310,34 @@ export class FabricRuntimeState {
     const meshConfig = this.#config?.mesh;
     if (decisions && events && decisionMesh && meshConfig && !this.#managedHost) {
       this.#decisionFeed?.close();
+      this.#closeQuestions();
+      const sessionId = decisions.identity.sessionId;
+      if (context.hasUI && sessionId && decisions.identity.kind === "main" && this.#config?.ui.questionRenderers) {
+        const lifetime = new AbortController();
+        this.#questionLifetime = lifetime;
+        this.#questionInbox = new QuestionInbox(decisions, (origin) => {
+          if (lifetime.signal.aborted || !context.hasUI || context.sessionManager.getSessionId() !== sessionId) return;
+          if (origin.runId && this.#liveDialogs.has(origin.runId)) return;
+          if (origin.sessionId !== sessionId && !(origin.runId && this.#agents?.ownsRun(origin.runId))) return;
+          return { sessionId, signal: lifetime.signal };
+        }, async ({ signal }, id, holder) => {
+          const { openFabricDecisions } = await import("./decisions/command.js");
+          const renderers = this.#questionRenderers?.active(this.#config?.ui.questionRenderers);
+          await openFabricDecisions(decisionMesh, context, id, renderers, undefined, { signal, holder });
+        });
+      }
       const feed = new DecisionChangeFeed(
         decisionMesh,
         { actorPollMs: meshConfig.actorPollMs, maxReadEvents: meshConfig.maxReadEvents },
-        (payload) => events.emit(FABRIC_DECISIONS_CHANGED_EVENT, payload),
+        (payload) => {
+          this.#questionInbox?.changed(payload.decision);
+          events.emit(FABRIC_DECISIONS_CHANGED_EVENT, payload);
+        },
       );
       try {
         feed.start();
         this.#decisionFeed = feed;
+        this.#questionInbox?.recover();
       } catch (error) {
         feed.close();
         const detail = error instanceof Error ? error.message : String(error);
@@ -1772,6 +1813,7 @@ export class FabricRuntimeState {
     this.#shellTiming = undefined;
     this.#decisionFeed?.close();
     this.#decisionFeed = undefined;
+    this.#closeQuestions();
     this.#suppressResidentGuidanceSync = true;
     await this.#deactivateRepairs();
     clearActiveCompiledSurface();
@@ -1907,6 +1949,7 @@ export class FabricRuntimeState {
     this.#shellTiming = undefined;
     this.#decisionFeed?.close();
     this.#decisionFeed = undefined;
+    this.#closeQuestions();
     await this.shellJobs.close();
     await this.#deactivateRepairs();
     if (!this.#registry) return;

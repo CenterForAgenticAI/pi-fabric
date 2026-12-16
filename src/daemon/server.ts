@@ -1363,7 +1363,12 @@ export class FabricDaemonServer {
     // Exact ids only: a prefix, cwd, root label or the last client to attach
     // is not evidence that this conversation invoked the asking run.
     if (origin.runId && this.#liveDialogs.has(origin.runId)) return undefined;
-    let id = (origin.runId && this.#externalAgents.get(origin.runId)?.parentId) || origin.sessionId;
+    let id = origin.sessionId;
+    if (origin.runId) {
+      const direct = this.#externalAgents.get(origin.runId);
+      const parent = direct ?? [...this.#externalAgents.values()].find((entry) => entry.manager.ownsRun(origin.runId!));
+      if (parent) id = parent.parentId;
+    }
     const seen = new Set<string>();
     while (id && !seen.has(id)) {
       seen.add(id);
