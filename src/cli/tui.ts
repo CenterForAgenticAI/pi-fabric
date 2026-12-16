@@ -8,6 +8,7 @@ import {
   Container,
   Editor,
   fuzzyFilter,
+  getKeybindings,
   Key,
   Loader,
   Markdown,
@@ -39,7 +40,22 @@ import type {
 import type { FabricThinking } from "../thinking.js";
 import { buildPromptContent, type ParsedFabricCliArgs } from "./args.js";
 import { clientOptionsFromArgs, openCliConversation } from "./headless.js";
-import { loadFabricCliTheme, type FabricCliTheme } from "./theme.js";
+import { loadFabricCliTheme, readPiThemeColors, type FabricCliTheme } from "./theme.js";
+import {
+  createQuestionPresenterLoader,
+  QuestionPresentationClient,
+  resolveQuestionPresenterEntry,
+  type QuestionPresenterLoader,
+} from "./question-presenter.js";
+import {
+  createPiThemeAdapter,
+  createTuiQuestionPresenterHost,
+  type TuiQuestionPresenterHost,
+} from "./question-presenter-host.js";
+import { resolveDaemonPaths } from "../daemon/protocol.js";
+
+/** Environment override for the `fabricQuestionPresenter` client setting. */
+export const QUESTION_PRESENTER_ENV = "PI_FABRIC_QUESTION_PRESENTER";
 
 const THINKING_CYCLE: readonly FabricThinking[] = ["off", "low", "medium", "high", "xhigh"];
 const COMPACT_TOOL_LINES = 6;
@@ -81,16 +97,22 @@ function formatBytes(bytes: number): string {
   return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GiB` : `${mb.toFixed(1)} MiB`;
 }
 
-function readThinTuiSettings(agentDir?: string): { showThinking: boolean; showHardwareCursor: boolean } {
+function readThinTuiSettings(agentDir?: string): {
+  showThinking: boolean;
+  showHardwareCursor: boolean;
+  questionPresenter?: unknown;
+} {
   try {
     const dir = agentDir ?? path.join(os.homedir(), ".pi", "agent");
     const raw = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")) as {
       hideThinkingBlock?: boolean;
       showHardwareCursor?: boolean;
+      fabricQuestionPresenter?: unknown;
     };
     return {
       showThinking: raw.hideThinkingBlock !== true,
       showHardwareCursor: raw.showHardwareCursor === true,
+      ...(raw.fabricQuestionPresenter !== undefined ? { questionPresenter: raw.fabricQuestionPresenter } : {}),
     };
   } catch {
     return { showThinking: true, showHardwareCursor: false };
@@ -333,7 +355,19 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   let activeOverlay: OverlayHandle | undefined;
   let activeOverlayCancel: (() => void) | undefined;
   let activeUiPromptId: string | undefined;
+  let activeDialogPrompt: { kind: "select" | "confirm" | "input" | "editor"; title: string } | undefined;
   let activeWatch: { stop(): Promise<void> } | undefined;
+  // Question presentations: the client names its presenter (a trusted local
+  // module from its own settings); the daemon never does. The presenter module
+  // is imported, and its host created, on the first question, never at startup.
+  const presenterEntry = resolveQuestionPresenterEntry(process.env[QUESTION_PRESENTER_ENV] || tuiSettings.questionPresenter);
+  // The client's own keybindings manager, read once: the instance its editor
+  // and lists use. A presenter may resolve another pi-tui copy whose global
+  // manager differs, so ui.custom receives this one.
+  const clientKeybindings = getKeybindings();
+  let presenterHost: TuiQuestionPresenterHost | undefined;
+  let presenterLoader: Promise<QuestionPresenterLoader> | undefined;
+  let questionClient: QuestionPresentationClient | undefined;
   let closed = false;
   let lastCtrlC = 0;
 
@@ -655,9 +689,56 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       activeOverlay.hide();
       activeOverlay = undefined;
     }
-    tui.setFocus(editor);
+    if (!presenterHost?.focusPresentation()) tui.setFocus(editor);
     tui.requestRender();
+    const ended = activeDialogPrompt;
+    activeDialogPrompt = undefined;
+    if (ended) presenterHost?.promptLifecycle("end", ended.kind, ended.title);
     cancel?.();
+  };
+
+  /** A blocking dialog of this client is open; a presenter may wait for its end. */
+  const startDialogPrompt = (kind: "select" | "confirm" | "input" | "editor", title: string): void => {
+    activeDialogPrompt = { kind, title };
+    presenterHost?.promptLifecycle("start", kind, title);
+  };
+
+  const loadQuestionPresenter = async () => {
+    if (!presenterEntry?.ok) return undefined;
+    const entryPath = presenterEntry.path;
+    presenterLoader ??= Promise.resolve().then(() => {
+      const agentDir = parsed.agentDir ?? resolveDaemonPaths().agentDir;
+      presenterHost = createTuiQuestionPresenterHost({
+        tui,
+        keybindings: clientKeybindings,
+        theme: createPiThemeAdapter(readPiThemeColors(agentDir)),
+        notify: (message, type) => setNotice(message, type ?? "info"),
+        frame: (title, body, subtitle) => new OverlayPanel(theme, title, body, subtitle),
+        setProgramStatus: (status) => terminal.setProgramStatus(status),
+        restoreFocus: () => {
+          if (activeOverlay) activeOverlay.focus();
+          else tui.setFocus(editor);
+        },
+        cwd: () => currentSummary.cwd,
+        agentDir,
+      });
+      return createQuestionPresenterLoader(entryPath, presenterHost.host);
+    });
+    return (await presenterLoader).load();
+  };
+
+  const closeQuestionPresentations = (): void => {
+    questionClient?.close();
+    questionClient = undefined;
+  };
+
+  const disposeQuestionPresenter = (): void => {
+    closeQuestionPresentations();
+    const loading = presenterLoader;
+    presenterLoader = undefined;
+    void loading?.then((loader) => loader.dispose(), () => undefined);
+    presenterHost?.dispose();
+    presenterHost = undefined;
   };
 
   const showPicker = (
@@ -749,6 +830,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         cancelPrompt,
       );
       activeUiPromptId = prompt.requestId;
+      startDialogPrompt("select", prompt.title);
       return;
     }
     if (prompt.kind === "confirm") {
@@ -765,6 +847,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
         cancelPrompt,
       );
       activeUiPromptId = prompt.requestId;
+      startDialogPrompt("confirm", prompt.title);
       return;
     }
     const subtitle =
@@ -783,6 +866,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       cancelPrompt,
     );
     activeUiPromptId = prompt.requestId;
+    startDialogPrompt(prompt.kind === "editor" ? "editor" : "input", prompt.title);
   };
 
   const applyUiStateSnapshot = (state: DaemonUiStateSnapshot): void => {
@@ -872,6 +956,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       },
       approval.reason,
     );
+    startDialogPrompt("confirm", `Approval required: ${approval.toolName}`);
   };
 
   const attachConversation = async (next: DaemonConversationSummary): Promise<void> => {
@@ -882,6 +967,13 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       await activeWatch.stop().catch(() => undefined);
       activeWatch = undefined;
     }
+    // Presentations belong to the conversation being left; the daemon releases them on unwatch.
+    closeQuestionPresentations();
+    const presentations = new QuestionPresentationClient({
+      loadPresenter: loadQuestionPresenter,
+      answer: (params) => client.answerQuestionPresentation(params),
+    });
+    questionClient = presentations;
     currentSummary = next;
     currentView = undefined;
     olderEntries = [];
@@ -894,7 +986,12 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     editor.setAutocompleteProvider(new CombinedAutocompleteProvider(allSlashCommands, currentSummary.cwd));
 
     activeWatch = await client.watch(
-      { conversationId: currentSummary.id, window: { min: 40, max: 100 }, interactiveUi: true },
+      {
+        conversationId: currentSummary.id,
+        window: { min: 40, max: 100 },
+        interactiveUi: true,
+        questionPresentation: true,
+      },
       {
         onSnapshot: (value) => {
           currentView = value as ConversationView;
@@ -923,6 +1020,12 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
             setNotice("Prompt cancelled.", "info");
           }
         },
+        onQuestionPresentationRequest: (request) => {
+          void presentations.request(request);
+        },
+        onQuestionPresentationCancelled: (attemptId) => {
+          presentations.cancelled(attemptId);
+        },
         onSubmissionSettled: () => {
           void client
             .getConversation(currentSummary.id)
@@ -950,6 +1053,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
     closed = true;
     loader.stop();
     const stillRunning = isRunning();
+    disposeQuestionPresenter();
     tui.stop();
     void (activeWatch?.stop().catch(() => undefined) ?? Promise.resolve()).finally(() => {
       client.close();
@@ -1411,6 +1515,9 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   try {
     tui.start();
     await attachConversation(currentSummary);
+    if (presenterEntry && !presenterEntry.ok) {
+      setNotice(`Question presenter not used: ${presenterEntry.error}`, "warning");
+    }
 
     if (parsed.resume && !parsed.resumeTarget) {
       await handleSlashCommand("/resume");
@@ -1428,6 +1535,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
   } catch (error) {
     closed = true;
     loader.stop();
+    disposeQuestionPresenter();
     tui.stop();
     await activeWatch?.stop().catch(() => undefined);
     client.close();

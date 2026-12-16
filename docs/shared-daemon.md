@@ -207,6 +207,10 @@ kernel's executable basename remains `pi-fabric-tty-darwin-*`).
   daemon agents/actors), `/fork`, `/tree`, `/compact`, `/model`, `/thinking`,
   `/name`, `/more` (load older history), `/daemon` (live shard & RSS stats),
   `/clear`, `/help`, `/quit`.
+- **Question presentations**: question renderers in the daemon can show their
+  questions on this terminal through a presenter module you configure locally
+  (`fabricQuestionPresenter` in settings, or `PI_FABRIC_QUESTION_PRESENTER`).
+  See [presenting on a daemon client](decisions.md#presenting-on-a-daemon-client).
 
 ## Isolation & durability
 
