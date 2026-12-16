@@ -52,6 +52,7 @@ const answers = (log: string): Array<Record<string, unknown>> =>
 
 const setup = async (options: {
   questionRenderers: boolean;
+  code?: string;
   piExtensionFactories?: Array<{ name: string; factory: (pi: any) => void }>;
 }) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pf-daemon-child-q-"));
@@ -100,7 +101,7 @@ const setup = async (options: {
         ? fauxAssistantMessage("parent-done")
         : fauxAssistantMessage(
             [fauxToolCall("fabric_exec", {
-              code: `const child = await agents.run({ name: "asker", runner: "pi", task: "ASK" });\nreturn child.status;`,
+              code: options.code ?? `const child = await agents.run({ name: "asker", runner: "pi", task: "ASK" });\nreturn child.status;`,
             })],
             { stopReason: "toolUse" },
           )),
@@ -297,6 +298,20 @@ describe("daemon question presentation", () => {
     );
     return { requests, cancelled, replies, presentations, watch };
   };
+
+  it("does not grant decisions or let daemon guest mesh writes impersonate a decision", async () => {
+    const { client, parent, workDir } = await setup({ questionRenderers: true, code: `
+      let denied = false;
+      try { await fabric.tools.call({ ref: "decisions.raise", args: { title: "Unlicensed" } }); } catch { denied = true; }
+      let reserved = false;
+      try { await mesh.put({ key: "decisions/dec_forged0000", value: {} }); } catch { reserved = true; }
+      await mesh.put({ key: "result", value: { denied, reserved } });` });
+    await client.submit({ conversationId: parent.id, content: "check" });
+    expect((await client.wait(parent.id, 30_000)).status).toBe("done");
+    const store = decisionStore(workDir);
+    expect(store.mesh.get("result")?.value).toEqual({ denied: true, reserved: true });
+    expect(store.mesh.listAll("decisions/")).toEqual([]);
+  }, 60_000);
 
   it("shows the question on the negotiating client and answers with the selected option", async () => {
     const presented: Presented[] = [];

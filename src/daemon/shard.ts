@@ -28,7 +28,7 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AgentChildQuestionRequest, AgentChildQuestionResponse, AgentUsage } from "../agents/types.js";
 import { validateAgentResult } from "../agents/result.js";
-import { DecisionStore } from "../decisions/store.js";
+import { DECISION_PREFIX, DecisionStore } from "../decisions/store.js";
 import { createFabricExtension, FabricDurableRefusal, prewarmFabricDurableKernel, type FabricDurableProvider } from "../durable-extension.js";
 import { MeshStore } from "../mesh/store.js";
 import type {
@@ -484,6 +484,8 @@ export class DaemonShard {
           if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
           const key = typeof args.key === "string" ? args.key : "";
           if (!key) throw new FabricDurableRefusal("mesh.put requires key");
+          // Like MeshProvider, never allow guest writes to manufacture a human prompt.
+          if (key.startsWith(DECISION_PREFIX)) throw new FabricDurableRefusal("Decision keys are reserved for host coordination");
           const ifVersion =
             typeof args.ifVersion === "number"
               ? args.ifVersion
