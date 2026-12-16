@@ -86,10 +86,13 @@ const promptDecision = async (
 ): Promise<void> => {
   const prompt = [record.title, record.body].filter(Boolean).join("\n\n");
   const by = { answeredBy: terminalOperator(), via: "tui" };
+  const watch = watchDecision(store, record.id, automatic, record.holder);
+  const authorize = (current: DecisionRecord) => {
+    watch.signal.throwIfAborted();
+    if (current.holder !== record.holder) throw new Error("Decision holder changed");
+  };
   try {
     if (renderers) {
-      const watch = watchDecision(store, record.id, automatic, record.holder);
-      try {
         const rendered = await renderDecision({
           renderers,
           surface: automatic && record.holder === "root" ? "child-question" : "decisions-command",
@@ -106,40 +109,39 @@ const promptDecision = async (
         }
         // Dismissed leaves the decision open; fallback shows Fabric's own dialog.
         if (automatic || rendered.kind !== "fallback") return;
-      } finally {
-        watch.stop();
-      }
     }
     if (record.options) {
       const labels = [...record.options.map((option) => option.label), CANCEL_LABEL];
-      const picked = await context.ui.select(prompt, labels);
+      const picked = await context.ui.select(prompt, labels, { signal: watch.signal });
       if (picked === undefined) return;
       if (picked === CANCEL_LABEL) {
-        await store.cancel(record.id, by);
+        await store.cancel(record.id, by, authorize);
         context.ui.notify(`Cancelled decision ${record.id}`, "info");
         return;
       }
       const option = record.options[labels.indexOf(picked)];
       if (!option) return;
-      await store.answer(record.id, { optionId: option.id }, by);
+      await store.answer(record.id, { optionId: option.id }, by, authorize);
       context.ui.notify(`Answered ${record.id}: ${option.label}`, "info");
       return;
     }
     // A text box cannot tell an empty answer from a cancel, so ask which one first.
-    const action = await context.ui.select(prompt, [ANSWER_LABEL, CANCEL_LABEL]);
+    const action = await context.ui.select(prompt, [ANSWER_LABEL, CANCEL_LABEL], { signal: watch.signal });
     if (action === undefined) return;
     if (action === CANCEL_LABEL) {
-      await store.cancel(record.id, by);
+      await store.cancel(record.id, by, authorize);
       context.ui.notify(`Cancelled decision ${record.id}`, "info");
       return;
     }
     const text = record.input === "editor"
       ? await context.ui.editor(prompt)
-      : await context.ui.input(prompt);
+      : await context.ui.input(prompt, undefined, { signal: watch.signal });
     if (text === undefined) return;
-    await store.answer(record.id, { text }, by);
+    await store.answer(record.id, { text }, by, authorize);
     context.ui.notify(`Answered ${record.id}`, "info");
   } catch (error) {
     context.ui.notify(error instanceof Error ? error.message : String(error), "error");
+  } finally {
+    watch.stop();
   }
 };

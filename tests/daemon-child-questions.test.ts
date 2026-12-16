@@ -313,6 +313,86 @@ describe("daemon question presentation", () => {
     expect(store.mesh.listAll("decisions/")).toEqual([]);
   }, 60_000);
 
+  it("recovers an actual detached child on attach and settles the single blocking record", async () => {
+    const presented: Presented[] = [];
+    const { client, parent, workDir, log } = await setup({ questionRenderers: true,
+      code: `return await agents.run({ name: "asker", runner: "pi", task: "ASK", holdQuestions: true });`,
+      piExtensionFactories: [{ name: "renderer-ext", factory: presentingRenderer(presented) }],
+    });
+    await client.submit({ conversationId: parent.id, content: "ask" });
+    const store = decisionStore(workDir);
+    const open = await waitFor(async () => (await store.list({ status: "open" }))[0]);
+    expect(open.deadline! - open.createdAt).toBe(30 * 24 * 60 * 60 * 1000);
+    const attached = await attachPresenter(client, parent.id, { present: async () => ({
+      status: "answered", answers: [{ id: "pick", status: "answered", selected: [1] }],
+    }) });
+    await waitFor(() => attached.requests[0], 3000);
+    expect((await client.wait(parent.id, 30_000)).status).toBe("done");
+    expect(attached.requests.map((r) => r.surface)).toEqual(["child-question"]);
+    expect((await store.list()).map((r) => [r.id, r.status])).toEqual([[open.id, "answered"]]);
+    expect(answers(log)).toEqual([expect.objectContaining({ value: "B" })]);
+  }, 60_000);
+  it("takes over an ancestor prompt when the asking conversation attaches", async () => {
+    const presented: Presented[] = [];
+    const { client, parent, workDir } = await setup({ questionRenderers: true,
+      piExtensionFactories: [{ name: "renderer-ext", factory: presentingRenderer(presented) }],
+    });
+    const child = await client.createConversation({ kind: "agent", cwd: workDir, parentId: parent.id, fullCodeMode: true });
+    const ancestor = await attachPresenter(client, parent.id, { present: () => new Promise(() => undefined) });
+    const store = decisionStore(workDir);
+    const record = await store.raise({ title: "Who?", input: "confirm" }, { sessionId: child.id });
+    const first = await waitFor(() => ancestor.requests[0], 3000);
+    const own = await attachPresenter(client, child.id, { present: async () => ({
+      status: "answered", answers: [{ id: "pick", status: "answered", selected: [1] }],
+    }) });
+    const fresh = await waitFor(() => own.requests[0], 3000);
+    expect(fresh.attemptId).not.toBe(first.attemptId);
+    expect(ancestor.cancelled).toEqual([first.attemptId]);
+    expect(await store.wait(record.id, { timeoutMs: 2000 })).toMatchObject({ status: "answered", answer: { optionId: "no" } });
+  }, 15_000);
+  it("keeps detached questions, fences a stale reply, and serializes recovery with remote settlement", async () => {
+    const presented: Presented[] = [];
+    const { client, parent, workDir, paths } = await setup({ questionRenderers: true,
+      piExtensionFactories: [{ name: "renderer-ext", factory: presentingRenderer(presented) }],
+    });
+    const store = decisionStore(workDir);
+    const raise = (title: string) => store.raise({ title, input: "confirm" }, { sessionId: parent.id });
+    const first = await raise("Detached?");
+    const pending = { present: () => new Promise<never>(() => undefined) };
+    const a = await attachPresenter(client, parent.id, pending);
+    const original = await waitFor(() => a.requests[0], 3000);
+    const other = (await FabricDaemonClient.connectExisting(paths))!;
+    cleanups.push(() => other.close());
+    const b = await attachPresenter(other, parent.id, pending);
+    const second = await raise("Next?");
+    const third = await raise("Settled while queued?");
+    await store.cancel(third.id, { answeredBy: "cli", via: "cli" });
+    expect(await client.runCommand({ conversationId: parent.id, name: "fabric", args: `decisions ${first.id}` }))
+      .toMatchObject({ handled: true, output: "Decision already being presented" });
+    expect(a.requests).toHaveLength(1);
+    expect(b.requests).toEqual([]);
+    await a.watch.stop();
+    const replacement = await waitFor(() => b.requests[0], 3000);
+    expect(replacement.attemptId).not.toBe(original.attemptId);
+    expect(replacement.presentation.questions[0]!.question).toBe("Detached?");
+    expect(await client.answerQuestionPresentation({ attemptId: original.attemptId, result: { status: "dismissed" } }))
+      .toMatchObject({ accepted: false });
+    await store.answer(first.id, { optionId: "yes" }, { answeredBy: "cli", via: "cli" });
+    const next = await waitFor(() => b.requests[1], 3000);
+    expect(b.cancelled).toEqual([replacement.attemptId]);
+    expect(next.presentation.questions[0]!.question).toBe("Next?");
+    await other.answerQuestionPresentation({ attemptId: next.attemptId, result: { status: "dismissed" } });
+    await waitFor(() => presented.find((p) => p.result.status === "dismissed"), 3000);
+    const last = await raise("Last?");
+    expect((await waitFor(() => b.requests[2], 3000)).presentation.questions[0]!.question).toBe("Last?");
+    expect((await store.get(second.id))?.status).toBe("open");
+    expect((await store.get(first.id))?.answer?.answeredBy).toBe("cli");
+    await store.cancel(last.id, { answeredBy: "cli", via: "cli" });
+    await waitFor(() => b.cancelled[1], 3000);
+    expect(b.requests).toHaveLength(3);
+    a.presentations.close();
+    b.presentations.close();
+  }, 30_000);
   it("shows the question on the negotiating client and answers with the selected option", async () => {
     const presented: Presented[] = [];
     const { client, parent, workDir, log } = await setup({

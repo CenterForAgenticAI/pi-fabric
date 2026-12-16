@@ -551,6 +551,17 @@ describe("question renderers for routed child questions", () => {
 });
 
 describe("question renderers in /fabric decisions", () => {
+  it("does not accept a stale manual dialog after the holder changes", async () => {
+    const store = decisionStore();
+    const record = await store.raise({ title: "Move?", input: "confirm", holder: "root", timeoutMs: 60_000, onExpire: "escalate" });
+    const { context, select } = uiContext();
+    select.mockImplementationOnce(async () => {
+      await store.escalate(record.id, {}, { escalatedBy: "root" });
+      return "Yes";
+    });
+    await openFabricDecisions(store.mesh, context, record.id);
+    expect(await store.get(record.id)).toMatchObject({ status: "open", holder: "user" });
+  });
   it("lets a registered renderer answer the picked decision without ctx.ui dialogs", async () => {
     const store = decisionStore();
     const record = await store.raise({ title: "Why?", holder: "user" });

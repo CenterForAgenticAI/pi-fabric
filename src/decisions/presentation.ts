@@ -33,7 +33,8 @@ export class QuestionLanes {
 /** Driven by decision wake hints and attachment changes, never an inbox poll. */
 export class QuestionInbox {
   readonly lanes = new QuestionLanes();
-  readonly #offered = new Map<string, string>();
+  readonly #offered = new Set<string>();
+  readonly #attempts = new Map<string, { owner: QuestionTarget; controller: AbortController }>();
   readonly #deadlines = new Map<string, ReturnType<typeof setTimeout>>();
   #closed = false;
 
@@ -54,11 +55,14 @@ export class QuestionInbox {
     const { id, holder } = record;
     clearTimeout(this.#deadlines.get(id));
     this.#deadlines.delete(id);
+    const active = this.#attempts.get(id);
     if (record.status !== "open") {
+      active?.controller.abort();
       this.#offered.delete(id);
       return;
     }
     const owner = this.target(record.raisedBy);
+    if (active && (owner?.signal !== active.owner.signal || !humanQuestion(record))) active.controller.abort();
     if (!owner) return;
     if (!humanQuestion(record)) {
       // Deadlines are lazy. Wake only this owned record at its next hop.
@@ -72,18 +76,22 @@ export class QuestionInbox {
       return;
     }
     if (this.#offered.has(id)) return;
-    this.#offered.set(id, holder);
+    this.#offered.add(id);
+    const controller = new AbortController();
+    this.#attempts.set(id, { owner, controller });
+    const signal = AbortSignal.any([owner.signal, controller.signal]);
     const show = async () => {
       const current = await this.store.get(id);
       if (!current || !humanQuestion(current) || current.holder !== holder) return;
       const target = this.target(current.raisedBy);
-      if (!target || target.signal !== owner.signal || owner.signal.aborted) return;
-      await this.present(owner, id, holder);
+      if (!target || target.signal !== owner.signal || signal.aborted) return;
+      await this.present({ sessionId: owner.sessionId, signal }, id, holder);
     };
     void this.lanes.run(owner.sessionId, id, show).catch(() => undefined).finally(() => {
+      this.#attempts.delete(id);
       if (this.#closed || !this.#offered.has(id)) return;
       const next = this.target(record.raisedBy);
-      if (owner.signal.aborted || next?.signal !== owner.signal) {
+      if (signal.aborted || next?.signal !== owner.signal) {
         this.#offered.delete(id);
         if (next) this.changed(record);
       }
@@ -92,6 +100,8 @@ export class QuestionInbox {
 
   close(): void {
     this.#closed = true;
+    for (const { controller } of this.#attempts.values()) controller.abort();
+    this.#attempts.clear();
     for (const timer of this.#deadlines.values()) clearTimeout(timer);
     this.#deadlines.clear();
     this.#offered.clear();
