@@ -387,11 +387,7 @@ export async function runFabricCommand(
     const run = () => openFabricDecisions(state.mesh, context, argumentsList[0], renderers);
     const inbox = state.questionInbox();
     if (!inbox) await run();
-    else {
-      const suffix = argumentsList[0];
-      const id = suffix ? (await inbox.store.list({ status: "open", limit: 200 })).find((r) => r.id.endsWith(suffix))?.id : undefined;
-      await inbox.lanes.run(context.sessionManager.getSessionId(), id, run);
-    }
+    else await inbox.manual(context.sessionManager.getSessionId(), argumentsList[0], run);
     return;
   }
   if (command === "programs" || command === "run") {

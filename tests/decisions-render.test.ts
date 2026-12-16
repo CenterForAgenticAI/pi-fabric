@@ -551,6 +551,18 @@ describe("question renderers for routed child questions", () => {
 });
 
 describe("question renderers in /fabric decisions", () => {
+  it("does not show a second renderer a decision settled while the first declined", async () => {
+    const store = decisionStore();
+    const record = await store.raise({ title: "Still open?", input: "confirm" });
+    const stale = vi.fn();
+    const { context, select } = uiContext();
+    await openFabricDecisions(store.mesh, context, record.id, registry(async () => {
+      await store.cancel(record.id, human);
+      return undefined;
+    }, stale));
+    expect(stale).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+  });
   it("does not accept a stale manual dialog after the holder changes", async () => {
     const store = decisionStore();
     const record = await store.raise({ title: "Move?", input: "confirm", holder: "root", timeoutMs: 60_000, onExpire: "escalate" });

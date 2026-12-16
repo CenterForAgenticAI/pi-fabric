@@ -365,6 +365,33 @@ describe("daemon question presentation", () => {
     expect(seen[2]!.decision.id).toBe(later.id);
     expect(next.requests).toHaveLength(2);
   }, 30_000);
+  it("handles lazy escalation, expiry and manual recovery after Esc", async () => {
+    const presented: Presented[] = [];
+    const { client, parent, workDir } = await setup({ questionRenderers: true,
+      piExtensionFactories: [{ name: "renderer-ext", factory: presentingRenderer(presented) }],
+    });
+    const store = decisionStore(workDir);
+    const attached = await attachPresenter(client, parent.id, { present: () => new Promise(() => undefined) });
+    const origin = { sessionId: parent.id };
+    const record = await store.raise({ title: "Timeout?", input: "confirm", holder: "supervisor:lead",
+      deadline: Date.now() + 300, onExpire: "escalate", escalation: { chain: ["supervisor:lead", "user"], hopTimeoutMs: 1000 } }, origin);
+    const expired = await waitFor(() => attached.requests[0], 3000);
+    expect(Date.now()).toBeGreaterThanOrEqual(record.deadline!);
+    expect(await waitFor(() => attached.cancelled[0], 3000)).toBe(expired.attemptId);
+    expect((await store.get(record.id))?.status).toBe("expired");
+    const held = await store.raise({ title: "Later?", input: "confirm" }, origin);
+    const automatic = await waitFor(() => attached.requests[1], 3000);
+    await client.answerQuestionPresentation({ attemptId: automatic.attemptId, result: { status: "dismissed" } });
+    await waitFor(() => presented.find((p) => p.result.status === "dismissed"), 3000);
+    expect((await store.get(held.id))?.status).toBe("open");
+    const manual = client.runCommand({ conversationId: parent.id, name: "fabric", args: `decisions ${held.id}` });
+    const fresh = await waitFor(() => attached.requests[2], 3000);
+    await client.answerQuestionPresentation({ attemptId: fresh.attemptId, result: { status: "answered",
+      answers: [{ id: "pick", status: "answered", selected: [0] }] } });
+    expect(await manual).toMatchObject({ handled: true, output: `Answered ${held.id}: Yes` });
+    expect((await store.get(held.id))?.answer?.optionId).toBe("yes");
+    expect(attached.requests).toHaveLength(3);
+  }, 15_000);
   it("takes over an ancestor prompt when the asking conversation attaches", async () => {
     const presented: Presented[] = [];
     const { client, parent, workDir } = await setup({ questionRenderers: true,

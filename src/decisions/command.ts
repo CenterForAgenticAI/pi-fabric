@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MeshIdentity, MeshStore } from "../mesh/store.js";
-import { renderDecision, terminalOperator, watchDecision } from "./render.js";
+import { authorizePresentation, renderDecision, terminalOperator, watchDecision } from "./render.js";
 import { humanQuestion } from "./presentation.js";
 import type { FabricQuestionRenderers } from "../fabric-state.js";
 import type { FabricQuestionPresentV1 } from "../protocol.js";
@@ -87,10 +87,7 @@ const promptDecision = async (
   const prompt = [record.title, record.body].filter(Boolean).join("\n\n");
   const by = { answeredBy: terminalOperator(), via: "tui" };
   const watch = watchDecision(store, record.id, automatic, record.holder);
-  const authorize = (current: DecisionRecord) => {
-    watch.signal.throwIfAborted();
-    if (current.holder !== record.holder) throw new Error("Decision holder changed");
-  };
+  const authorize = authorizePresentation(record, watch.signal);
   try {
     if (renderers) {
       const rendered = await renderDecision({
@@ -106,6 +103,8 @@ const promptDecision = async (
       }
       // Automatic offers never open a second, blocking dialog.
       if (automatic || rendered.kind !== "fallback") return;
+      const latest = await store.get(record.id);
+      if (latest?.status !== "open" || latest.holder !== record.holder || watch.signal.aborted) return;
     }
     if (record.options) {
       const labels = [...record.options.map((option) => option.label), CANCEL_LABEL];

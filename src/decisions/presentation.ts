@@ -11,7 +11,7 @@ export const humanQuestion = (record: FabricDecisionRecordV1): boolean =>
   (record.holder === "user" || (record.holder === "root" && !!record.raisedBy?.runId && !record.escalation));
 
 /** One lane per interactive session. A held wait never occupies the lane. */
-export class QuestionLanes {
+class QuestionLanes {
   readonly #tails = new Map<string, Promise<void>>();
   readonly #pending = new Set<string>();
 
@@ -44,14 +44,25 @@ export class QuestionInbox {
     readonly present: (target: QuestionTarget, id: string, holder: string) => Promise<void>,
   ) {}
 
+  async manual<T>(session: string, suffix: string | undefined, show: () => Promise<T>): Promise<T | undefined> {
+    const id = suffix
+      ? (await this.store.list({ status: "open", limit: 200 })).find((record) => record.id.endsWith(suffix))?.id
+      : undefined;
+    return this.lanes.run(session, id, show);
+  }
+
   recover(): void {
     for (const entry of this.store.mesh.listAll(DECISION_PREFIX)) {
-      if (isDecisionRecord(entry.value) && entry.value.status === "open") this.changed(entry.value);
+      if (isDecisionRecord(entry.value) && entry.key === DECISION_PREFIX + entry.value.id && entry.value.status === "open") {
+        this.changed(entry.value);
+      }
     }
   }
 
   changed(record: FabricDecisionRecordV1): void {
-    if (this.#closed || record.kind !== "question" || !record.raisedBy) return;
+    if (this.#closed || record.kind !== "question" || typeof record.raisedBy?.participantId !== "string") return;
+    if (record.raisedBy.sessionId !== undefined && typeof record.raisedBy.sessionId !== "string") return;
+    if (record.raisedBy.runId !== undefined && typeof record.raisedBy.runId !== "string") return;
     const { id, holder } = record;
     clearTimeout(this.#deadlines.get(id));
     this.#deadlines.delete(id);
@@ -66,7 +77,7 @@ export class QuestionInbox {
     if (!owner) return;
     if (!humanQuestion(record)) {
       // Deadlines are lazy. Wake only this owned record at its next hop.
-      if (record.escalation && record.deadline !== undefined) {
+      if (record.escalation && typeof record.deadline === "number" && Number.isFinite(record.deadline)) {
         const timer = setTimeout(() => {
           void this.store.get(id).then((current) => { if (current) this.changed(current); }).catch(() => undefined);
         }, Math.min(2_147_483_647, Math.max(1, record.deadline - Date.now())));

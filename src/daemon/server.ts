@@ -681,7 +681,7 @@ export class FabricDaemonServer {
   readonly #externalManagers = new Map<string, AgentManager>();
   readonly #externalOffers = new Set<() => void>();
   readonly #inboxes = new Map<string, { inbox: QuestionInbox; feed: DecisionChangeFeed }>();
-  readonly #questionOwners = new Map<string, { clientId: string; subscriptionId: string; controller: AbortController }>();
+  readonly #questionOwners = new Map<string, { root: string; clientId: string; subscriptionId: string; controller: AbortController }>();
   readonly #externalAgents = new Map<string, ExternalAgentEntry>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
@@ -882,6 +882,7 @@ export class FabricDaemonServer {
         const signal = AbortSignal.any([request.signal, owner.signal, controller.signal]);
         const show = async () => {
           const { shard, summary } = await this.#shardForConversation(owner.sessionId);
+          if (signal.aborted) return;
           return this.#questionInbox(summary).lanes.run(owner.sessionId, undefined, async () => {
             if (signal.aborted) return;
             return shard.routeChildQuestion(owner.sessionId, { ...request, signal }, { questionRenderers });
@@ -899,6 +900,7 @@ export class FabricDaemonServer {
       offer();
     });
   }
+
   /**
    * Route a question from an external child agent. With an interactive client
    * attached to the parent conversation, the owning shard asks it through the
@@ -928,9 +930,10 @@ export class FabricDaemonServer {
       };
       try {
         const { shard, summary } = await this.#shardForConversation(conversationId);
-        const response = await this.#questionInbox(summary).lanes.run(conversationId, undefined, () =>
-          shard.routeChildQuestion(conversationId, routed, { questionRenderers: fabricConfig.ui.questionRenderers === true }),
-        );
+        const response = await this.#questionInbox(summary).lanes.run(conversationId, undefined, () => {
+          if (owner.signal.aborted || request.signal.aborted) return Promise.resolve(undefined);
+          return shard.routeChildQuestion(conversationId, routed, { questionRenderers: fabricConfig.ui.questionRenderers === true });
+        });
         if (response !== undefined) return response;
       } catch (error) {
         // A decision already raised stays the child's answer path; do not ask twice.
@@ -1409,11 +1412,22 @@ export class FabricDaemonServer {
   #questionTarget(root: string, origin: QuestionOrigin): QuestionTarget | undefined {
     // Exact ids only: a prefix, cwd, root label or the last client to attach
     // is not evidence that this conversation invoked the asking run.
+    const { runId } = origin;
     let id = origin.sessionId;
-    if (origin.runId) {
-      const direct = this.#externalAgents.get(origin.runId);
-      const parent = direct ?? [...this.#externalAgents.values()].find((entry) => entry.manager.ownsRun(origin.runId!));
-      if (parent) id = parent.parentId;
+    if (runId) {
+      const direct = this.#externalAgents.get(runId);
+      if (direct) id = direct.parentId;
+      else {
+        const parents = new Set<string>();
+        const checked = new Set<AgentManager>();
+        for (const { manager, parentId } of this.#externalAgents.values()) {
+          if (checked.has(manager)) continue;
+          checked.add(manager);
+          if (manager.ownsRun(runId)) parents.add(parentId);
+        }
+        if (parents.size !== 1) return undefined;
+        id = parents.values().next().value;
+      }
     }
     const seen = new Set<string>();
     while (id && !seen.has(id)) {
@@ -1446,6 +1460,7 @@ export class FabricDaemonServer {
     this.#inboxes.set(root, { inbox, feed });
     return inbox;
   }
+
   async #syncInteractiveUiForConversation(conversationId: string, shardIdHint?: number): Promise<void> {
     const hasInteractive = Boolean(this.#findInteractiveWatcher(conversationId));
     const shardId = shardIdHint ?? this.#indexDb.resolve(conversationId)?.shardId;
@@ -1459,10 +1474,19 @@ export class FabricDaemonServer {
     const watcher = this.#findInteractiveWatcher(conversationId);
     if (watcher && !this.#questionOwners.has(conversationId)) {
       this.#questionOwners.set(conversationId, {
-        clientId: watcher.client.id, subscriptionId: watcher.subscriptionId, controller: new AbortController(),
+        root: this.#decisionRoot(summary), clientId: watcher.client.id,
+        subscriptionId: watcher.subscriptionId, controller: new AbortController(),
       });
     }
-    this.#questionInbox(summary).recover();
+    const root = this.#decisionRoot(summary);
+    if ([...this.#questionOwners.values()].some((owner) => owner.root === root)) {
+      this.#questionInbox(summary).recover();
+    } else {
+      const idle = this.#inboxes.get(root);
+      idle?.feed.close();
+      idle?.inbox.close();
+      this.#inboxes.delete(root);
+    }
     for (const offer of this.#externalOffers) offer();
   }
 
@@ -1929,8 +1953,7 @@ export class FabricDaemonServer {
           const [subcommand, suffix] = (p.args ?? "").trim().split(/\s+/);
           if (p.name === "fabric" && subcommand === "decisions" && this.#findInteractiveWatcher(summary.id)) {
             const inbox = this.#questionInbox(summary);
-            const id = suffix ? (await inbox.store.list({ status: "open", limit: 200 })).find((r) => r.id.endsWith(suffix))?.id : undefined;
-            replyOk(await inbox.lanes.run(summary.id, id, run) ?? { handled: true, output: "Decision already being presented" });
+            replyOk(await inbox.manual(summary.id, suffix, run) ?? { handled: true, output: "Decision already being presented" });
           } else replyOk(await run());
           return;
         }

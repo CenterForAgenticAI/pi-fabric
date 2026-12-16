@@ -27,7 +27,7 @@ export const terminalOperator = (): string => {
 };
 
 export interface DecisionWatch {
-  /** Aborts when the decision leaves `open` or the outer signal aborts. */
+  /** Aborts on settlement, a change of the expected holder, or outer cancellation. */
   signal: AbortSignal;
   /** The settled record once the store reports one. */
   current(): DecisionRecord | undefined;
@@ -49,7 +49,7 @@ export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSig
   }
   void store.wait(id, { signal: stopWaiting.signal, ...(holder ? { holder } : {}) }).then(
     (record) => {
-      final = record;
+      if (record.status !== "open") final = record;
       settledElsewhere.abort(new Error(`Decision ${id} is ${record.status}`));
     },
     () => undefined,
@@ -111,6 +111,12 @@ const parseResult = (value: unknown, id: string): ParsedResult | undefined => {
 
 const STOPPED = Symbol("stopped");
 
+/** Rechecked inside every answer/cancel CAS, including native fallback dialogs. */
+export const authorizePresentation = (record: DecisionRecord, signal: AbortSignal) => (current: DecisionRecord): void => {
+  signal.throwIfAborted();
+  if (current.holder !== record.holder) throw new Error("Decision holder changed");
+};
+
 /**
  * Offer one open decision to each renderer in registration order until one
  * answers. Resolves `fallback` when every renderer declines or one fails, so
@@ -128,10 +134,7 @@ export const renderDecision = async (options: {
   by: DecisionBy;
 }): Promise<RenderOutcome> => {
   const { store, record, watch, by } = options;
-  const authorize = (current: DecisionRecord): void => {
-    watch.signal.throwIfAborted();
-    if (current.holder !== record.holder) throw new Error("Decision holder changed");
-  };
+  const authorize = authorizePresentation(record, watch.signal);
   const stopped = (): RenderOutcome => {
     const settled = watch.current();
     return settled ? { kind: "settled", record: settled } : { kind: "aborted" };
@@ -147,6 +150,9 @@ export const renderDecision = async (options: {
   try {
     for (const { render } of options.renderers.list()) {
       if (watch.signal.aborted) return stopped();
+      const latest = await store.get(record.id);
+      if (!latest || latest.holder !== record.holder || watch.signal.aborted) return stopped();
+      if (latest.status !== "open") return { kind: "settled", record: latest };
       // Each renderer gets its own copy of the decision.
       const input: FabricQuestionRenderInputV1 = {
         version: 1,

@@ -1319,7 +1319,9 @@ export class FabricRuntimeState {
         this.#questionLifetime = lifetime;
         this.#questionInbox = new QuestionInbox(decisions, (origin) => {
           if (lifetime.signal.aborted || !context.hasUI || context.sessionManager.getSessionId() !== sessionId) return;
-          if (origin.sessionId !== sessionId && !(origin.runId && this.#agents?.ownsRun(origin.runId))) return;
+          if (origin.runId) {
+            if (!this.#agents?.ownsRun(origin.runId) && !this.#residency?.hasAgent(origin.runId)) return;
+          } else if (origin.sessionId !== sessionId) return;
           return { sessionId, signal: lifetime.signal };
         }, async ({ signal }, id, holder) => {
           const { openFabricDecisions } = await import("./decisions/command.js");
