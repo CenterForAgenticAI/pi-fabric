@@ -54,7 +54,7 @@ import {
   answerFabricDecisionRequest,
   answerFabricDecisionsCapability,
 } from "../decisions/events.js";
-import { routeChildQuestion } from "../decisions/host.js";
+import { offerExternalQuestion, routeChildQuestion } from "../decisions/host.js";
 import { DecisionStore } from "../decisions/store.js";
 import {
   FABRIC_DECISION_ANSWER_EVENT,
@@ -364,7 +364,7 @@ export interface PiExtensionBridge {
     request: AgentChildQuestionRequest,
     routeOptions: { questionRenderers?: boolean },
     context: Context,
-  ): Promise<AgentChildQuestionResponse>;
+  ): Promise<AgentChildQuestionResponse | undefined>;
   evictConversation(conversationId: ConversationId): Promise<void>;
   close(): Promise<void>;
 }
@@ -3032,12 +3032,15 @@ export async function createPiExtensionBridge(
       const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
       const renderers = state.questionRenderers.active(routeOptions.questionRenderers);
       const present = renderers ? presentOnClient(state, "child-question") : undefined;
-      return routeChildQuestion(request, {
+      const deps = {
         context: makeExtensionContext(state, meta),
         ...(store ? { store } : {}),
         ...(renderers ? { renderers } : {}),
         ...(present ? { present } : {}),
-      });
+      };
+      return request.question.method === "external"
+        ? offerExternalQuestion(request, deps)
+        : routeChildQuestion(request, deps);
     },
     evictConversation,
     close: async () => {

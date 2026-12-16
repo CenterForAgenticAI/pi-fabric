@@ -332,6 +332,39 @@ describe("daemon question presentation", () => {
     expect((await store.list()).map((r) => [r.id, r.status])).toEqual([[open.id, "answered"]]);
     expect(answers(log)).toEqual([expect.objectContaining({ value: "B" })]);
   }, 60_000);
+  it("reoffers a detached external record without copying it or blocking later prompts on dismissal", async () => {
+    const seen: FabricQuestionRenderInputV1[] = [];
+    const { client, parent, workDir } = await setup({ questionRenderers: true,
+      code: `return await agents.spawn({ name: "asker", runner: "pi", task: "ASK", holdQuestions: true });`,
+      piExtensionFactories: [{ name: "external", factory: (pi) => {
+        pi.on("session_start", () => pi.events.emit(FABRIC_QUESTION_RENDERER_REGISTER_EVENT, {
+          version: 1, name: "external", render: async (input: FabricQuestionRenderInputV1) => {
+            seen.push(input);
+            const result = await input.present!({ version: 1, questions: [{ id: "pick", question: input.decision.title,
+              options: [{ label: "A" }, { label: "B" }] }] }, { signal: input.signal });
+            return { status: result.status, decisionId: input.decision.id };
+          },
+        }));
+      } }],
+    });
+    const previous = process.env.FAKE_PI_MODE;
+    cleanups.push(() => { if (previous === undefined) delete process.env.FAKE_PI_MODE; else process.env.FAKE_PI_MODE = previous; });
+    process.env.FAKE_PI_MODE = "external";
+    process.env.PI_FABRIC_PI_BINARY = path.resolve("tests/fixtures/fake-pi-rpc-question-withdraw.mjs");
+    const first = await attachPresenter(client, parent.id, { present: () => new Promise(() => undefined) });
+    await client.submit({ conversationId: parent.id, content: "ask" });
+    await waitFor(() => first.requests[0], 8000);
+    await first.watch.stop();
+    const next = await attachPresenter(client, parent.id, { present: async () => ({ status: "dismissed" }) });
+    await waitFor(() => next.requests[0], 3000);
+    expect(seen.map((input) => input.decision.externalRecord?.id)).toEqual(["dec_ext_001", "dec_ext_001"]);
+    const store = decisionStore(workDir);
+    expect(await store.list()).toEqual([]);
+    const later = await store.raise({ title: "Another?", input: "confirm" }, { sessionId: parent.id });
+    await waitFor(() => next.requests[1], 3000);
+    expect(seen[2]!.decision.id).toBe(later.id);
+    expect(next.requests).toHaveLength(2);
+  }, 30_000);
   it("takes over an ancestor prompt when the asking conversation attaches", async () => {
     const presented: Presented[] = [];
     const { client, parent, workDir } = await setup({ questionRenderers: true,

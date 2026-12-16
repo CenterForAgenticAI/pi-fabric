@@ -271,7 +271,6 @@ export class FabricRuntimeState {
   #decisionFeed: DecisionChangeFeed | undefined;
   #questionInbox: QuestionInbox | undefined;
   #questionLifetime: AbortController | undefined;
-  readonly #liveDialogs = new Set<string>();
   #mainAgent: MainAgentController | undefined;
   #participants: ParticipantDirectory | undefined;
   #providerParticipants = new ProviderParticipantRegistry();
@@ -459,7 +458,6 @@ export class FabricRuntimeState {
     this.#questionLifetime = undefined;
     this.#questionInbox?.close();
     this.#questionInbox = undefined;
-    this.#liveDialogs.clear();
   }
 
   questionInbox(): QuestionInbox | undefined { return this.#questionInbox; }
@@ -949,17 +947,21 @@ export class FabricRuntimeState {
           ? this.#questionRenderers?.active(this.#config?.ui.questionRenderers)
           : undefined;
         const inbox = this.#questionInbox;
-        const held = request.hold && request.question.method !== "external" && !!this.#decisions;
+        const external = request.question.method === "external";
+        const held = request.hold && !external && !!this.#decisions;
+        if (inbox && external) {
+          return routeChildQuestion(request, {
+            context, ...(renderers ? { renderers } : {}),
+            schedule: (show) => inbox.lanes.run(sessionId, undefined, show),
+          });
+        }
         const route = () => routeChildQuestion(request, {
           context,
           ...(this.#decisions ? { store: this.#decisions } : {}),
           ...(renderers && !(inbox && held) ? { renderers } : {}),
         });
         if (!inbox || held) return route();
-        return inbox.lanes.run(sessionId, undefined, async () => {
-          this.#liveDialogs.add(request.runId);
-          try { return await route(); } finally { this.#liveDialogs.delete(request.runId); }
-        }).then((response) => response ?? { cancelled: true });
+        return inbox.lanes.run(sessionId, undefined, route).then((response) => response ?? { cancelled: true });
       },
       resolveChildTraceContext: (launch) =>
         requestChildTraceContext((event, value) => this.pi.events?.emit(event, value), launch),
@@ -1317,7 +1319,6 @@ export class FabricRuntimeState {
         this.#questionLifetime = lifetime;
         this.#questionInbox = new QuestionInbox(decisions, (origin) => {
           if (lifetime.signal.aborted || !context.hasUI || context.sessionManager.getSessionId() !== sessionId) return;
-          if (origin.runId && this.#liveDialogs.has(origin.runId)) return;
           if (origin.sessionId !== sessionId && !(origin.runId && this.#agents?.ownsRun(origin.runId))) return;
           return { sessionId, signal: lifetime.signal };
         }, async ({ signal }, id, holder) => {

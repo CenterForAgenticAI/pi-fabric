@@ -93,22 +93,19 @@ const promptDecision = async (
   };
   try {
     if (renderers) {
-        const rendered = await renderDecision({
-          renderers,
-          surface: automatic && record.holder === "root" ? "child-question" : "decisions-command",
-          ui: context.ui,
-          ...(present ? { present } : {}),
-          store,
-          record,
-          watch,
-          by,
-        });
-        if (rendered.kind === "settled") {
-          notifySettled(context, rendered.record);
-          return;
-        }
-        // Dismissed leaves the decision open; fallback shows Fabric's own dialog.
-        if (automatic || rendered.kind !== "fallback") return;
+      const rendered = await renderDecision({
+        renderers,
+        surface: automatic && record.holder === "root" ? "child-question" : "decisions-command",
+        ui: context.ui,
+        ...(present ? { present } : {}),
+        store, record, watch, by,
+      });
+      if (rendered.kind === "settled") {
+        notifySettled(context, rendered.record);
+        return;
+      }
+      // Automatic offers never open a second, blocking dialog.
+      if (automatic || rendered.kind !== "fallback") return;
     }
     if (record.options) {
       const labels = [...record.options.map((option) => option.label), CANCEL_LABEL];

@@ -679,7 +679,7 @@ export class FabricDaemonServer {
   });
   readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
   readonly #externalManagers = new Map<string, AgentManager>();
-  readonly #liveDialogs = new Set<string>();
+  readonly #externalOffers = new Set<() => void>();
   readonly #inboxes = new Map<string, { inbox: QuestionInbox; feed: DecisionChangeFeed }>();
   readonly #questionOwners = new Map<string, { clientId: string; subscriptionId: string; controller: AbortController }>();
   readonly #externalAgents = new Map<string, ExternalAgentEntry>();
@@ -851,6 +851,54 @@ export class FabricDaemonServer {
     return manager;
   }
 
+  // The worker owns the external record and withdraws it when answered out of
+  // band. Keep only its live request; a detach invalidates the current offer,
+  // whereas Esc leaves the worker waiting without another automatic offer.
+  #offerExternal(
+    parent: DaemonConversationMeta,
+    request: AgentChildQuestionRequest,
+    questionRenderers: boolean,
+  ): Promise<AgentChildQuestionResponse> {
+    const root = this.#decisionRoot(parent);
+    const origin = { participantId: parent.externalId, sessionId: parent.externalId };
+    return new Promise((resolve) => {
+      let active: { owner: QuestionTarget; controller: AbortController } | undefined;
+      const finish = () => {
+        this.#externalOffers.delete(offer);
+        request.signal.removeEventListener("abort", finish);
+        active?.controller.abort();
+        resolve({ cancelled: true });
+      };
+      const offer = () => {
+        if (request.signal.aborted || this.#closing) return finish();
+        const owner = this.#questionTarget(root, origin);
+        if (active) {
+          if (owner?.signal !== active.owner.signal) active.controller.abort();
+          return;
+        }
+        if (!owner) return;
+        const controller = new AbortController();
+        active = { owner, controller };
+        const signal = AbortSignal.any([request.signal, owner.signal, controller.signal]);
+        const show = async () => {
+          const { shard, summary } = await this.#shardForConversation(owner.sessionId);
+          return this.#questionInbox(summary).lanes.run(owner.sessionId, undefined, async () => {
+            if (signal.aborted) return;
+            return shard.routeChildQuestion(owner.sessionId, { ...request, signal }, { questionRenderers });
+          });
+        };
+        void show().catch(() => undefined).then((response) => {
+          active = undefined;
+          if (signal.aborted) return offer();
+          this.#externalOffers.delete(offer);
+          if (response) finish();
+        });
+      };
+      this.#externalOffers.add(offer);
+      request.signal.addEventListener("abort", finish, { once: true });
+      offer();
+    });
+  }
   /**
    * Route a question from an external child agent. With an interactive client
    * attached to the parent conversation, the owning shard asks it through the
@@ -864,9 +912,11 @@ export class FabricDaemonServer {
   ): Promise<AgentChildQuestionResponse> {
     const root = this.#decisionRoot(parentMeta);
     const owner = this.#questionTarget(root, { participantId: parentMeta.externalId, sessionId: parentMeta.externalId });
-    // A held dialog waits on its durable record outside the UI lane. The
-    // external-record path has no Fabric record and must keep its renderer.
-    if (owner && (!request.hold || request.question.method === "external")) {
+    if (request.question.method === "external") {
+      return this.#offerExternal(parentMeta, request, fabricConfig.ui.questionRenderers === true);
+    }
+    // Held dialogs wait for their durable record outside the UI lane.
+    if (owner && !request.hold) {
       const conversationId = owner.sessionId;
       let raised = false;
       const routed: AgentChildQuestionRequest = {
@@ -878,7 +928,6 @@ export class FabricDaemonServer {
       };
       try {
         const { shard, summary } = await this.#shardForConversation(conversationId);
-        this.#liveDialogs.add(request.runId);
         const response = await this.#questionInbox(summary).lanes.run(conversationId, undefined, () =>
           shard.routeChildQuestion(conversationId, routed, { questionRenderers: fabricConfig.ui.questionRenderers === true }),
         );
@@ -886,8 +935,6 @@ export class FabricDaemonServer {
       } catch (error) {
         // A decision already raised stays the child's answer path; do not ask twice.
         if (raised || request.signal.aborted) throw error;
-      } finally {
-        this.#liveDialogs.delete(request.runId);
       }
     }
     const store = new DecisionStore(new MeshStore(root, 256 * 1024, 1_000), {
@@ -1362,7 +1409,6 @@ export class FabricDaemonServer {
   #questionTarget(root: string, origin: QuestionOrigin): QuestionTarget | undefined {
     // Exact ids only: a prefix, cwd, root label or the last client to attach
     // is not evidence that this conversation invoked the asking run.
-    if (origin.runId && this.#liveDialogs.has(origin.runId)) return undefined;
     let id = origin.sessionId;
     if (origin.runId) {
       const direct = this.#externalAgents.get(origin.runId);
@@ -1417,6 +1463,7 @@ export class FabricDaemonServer {
       });
     }
     this.#questionInbox(summary).recover();
+    for (const offer of this.#externalOffers) offer();
   }
 
   #requestUiPrompt(
@@ -1968,6 +2015,7 @@ export class FabricDaemonServer {
   close(): Promise<void> {
     if (this.#closedPromise) return this.#closedPromise;
     this.#closing = true;
+    for (const offer of this.#externalOffers) offer();
     for (const { feed, inbox } of this.#inboxes.values()) { feed.close(); inbox.close(); }
     this.#inboxes.clear();
     for (const owner of this.#questionOwners.values()) owner.controller.abort();

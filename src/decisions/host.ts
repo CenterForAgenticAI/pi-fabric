@@ -408,30 +408,25 @@ const rendererDeps = (
   ...(present ? { present } : {}),
 });
 
-/**
- * Route a child ask that already has an authoritative external record (for
- * example `pi-decision`). Fabric creates NO duplicate Fabric decision; it offers
- * the external record to registered question renderers, forwards upstream when
- * running inside a routed RPC child session, and otherwise waits until the
- * child withdraws the ask or settles.
- */
-const routeExternalRecordQuestion = async (
+interface ChildQuestionDeps {
+  context?: RouteContext;
+  store?: DecisionStore;
+  renderers?: FabricQuestionRenderers;
+  /** Client-terminal presentation when the daemon has no local terminal. */
+  present?: FabricQuestionPresentV1;
+  schedule?: (show: () => Promise<AgentChildQuestionResponse | undefined>) => Promise<AgentChildQuestionResponse | undefined>;
+}
+
+/** A dismissed outside record must not occupy the UI lane while waiting for withdrawal. */
+export const offerExternalQuestion = async (
   request: AgentChildQuestionRequest,
-  externalRecord: FabricQuestionExternalRecordV1,
-  label: string,
-  deps: {
-    context?: RouteContext;
-    renderers?: FabricQuestionRenderers;
-    present?: FabricQuestionPresentV1;
-  },
-): Promise<AgentChildQuestionResponse> => {
-  if (request.signal.aborted) return CANCELLED;
+  deps: ChildQuestionDeps,
+): Promise<AgentChildQuestionResponse | undefined> => {
+  const externalRecord = readFabricQuestionExternalRecordV1(request.question.externalRecord);
+  if (!externalRecord || request.signal.aborted) return CANCELLED;
+  const label = externalLabel(request);
   const createdAt = Date.now();
-  const rawTimeout = request.question.timeout;
-  const timeout =
-    typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 1
-      ? Math.min(Math.floor(rawTimeout), MAX_DECISION_DEADLINE_MS)
-      : undefined;
+  const timeout = externalTimeout(request);
   const decision: FabricQuestionDecisionV1 = {
     id: `ext:${externalRecord.system}:${externalRecord.id}`,
     kind: "question",
@@ -460,6 +455,32 @@ const routeExternalRecordQuestion = async (
       return CANCELLED;
     }
   }
+  return undefined;
+};
+
+const externalLabel = (request: AgentChildQuestionRequest): string => {
+  const title = request.question.title;
+  return `${request.name}: ${typeof title === "string" && title ? title : "question"}`;
+};
+
+const externalTimeout = (request: AgentChildQuestionRequest): number | undefined => {
+  const raw = request.question.timeout;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 1
+    ? Math.min(Math.floor(raw), MAX_DECISION_DEADLINE_MS) : undefined;
+};
+
+const routeExternalRecordQuestion = async (
+  request: AgentChildQuestionRequest,
+  externalRecord: FabricQuestionExternalRecordV1,
+  deps: ChildQuestionDeps,
+): Promise<AgentChildQuestionResponse> => {
+  if (deps.renderers) {
+    const show = () => offerExternalQuestion(request, deps);
+    const response = await (deps.schedule ? deps.schedule(show) : show());
+    if (response) return response;
+  }
+  const label = externalLabel(request);
+  const timeout = externalTimeout(request);
   // Intermediate routed RPC child (depth >= 2): forward external-record asks
   // upstream over the structured status channel so they reach the root renderer.
   if (
@@ -526,21 +547,13 @@ const routeExternalRecordQuestion = async (
  */
 export const routeChildQuestion = async (
   request: AgentChildQuestionRequest,
-  deps: {
-    context?: RouteContext;
-    store?: DecisionStore;
-    renderers?: FabricQuestionRenderers;
-    /** Client-terminal presentation for renderers on a daemon conversation (`ctx.mode` "rpc"). */
-    present?: FabricQuestionPresentV1;
-  },
+  deps: ChildQuestionDeps,
 ): Promise<AgentChildQuestionResponse> => {
   if (request.signal.aborted) return CANCELLED;
   if (request.question.method === "external") {
     const externalRecord = readFabricQuestionExternalRecordV1(request.question.externalRecord);
     if (!externalRecord) return CANCELLED;
-    const rawTitle = typeof request.question.title === "string" ? request.question.title : "";
-    const label = `${request.name}: ${rawTitle || "question"}`;
-    return routeExternalRecordQuestion(request, externalRecord, label, deps);
+    return routeExternalRecordQuestion(request, externalRecord, deps);
   }
   const question = parseChildQuestion(request.question);
   if (!question) return CANCELLED;
