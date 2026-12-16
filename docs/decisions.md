@@ -217,7 +217,7 @@ With an active renderer and a decision store, a routed child question that would
 
 ### Presenting on a daemon client
 
-In a shared-daemon conversation the renderer runs inside the daemon, where `ui` has no terminal (`ctx.mode` is `"rpc"`, and `ui.custom()` shows nothing). There the input also carries `present(presentation, { signal })`. It shows a `FabricQuestionPresentationV1` (questions with options by index, multi-select, free text, notes, a one-line `text` field) on the terminal of the interactive client attached to that conversation, and resolves with what the person did. The renderer keeps lookup, authorization and settlement: map the answer back to the decision and return it as above. `present` never rejects and never settles a record. It resolves:
+In a shared-daemon conversation the renderer runs inside the daemon, for a routed child question and for `/fabric decisions [id]` typed in the attached thin TUI alike, where `ui` has no terminal (`ctx.mode` is `"rpc"`, and `ui.custom()` shows nothing). There the input also carries `present(presentation, { signal })`. It shows a `FabricQuestionPresentationV1` (questions with options by index, multi-select, free text, notes, a one-line `text` field) on the terminal of the interactive client attached to that conversation, and resolves with what the person did. The renderer keeps lookup, authorization and settlement: map the answer back to the decision and return it as above. `present` never rejects and never settles a record. It resolves:
 
 | Result | Meaning |
 |---|---|

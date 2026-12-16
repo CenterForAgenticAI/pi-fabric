@@ -97,6 +97,12 @@ export interface DaemonClientWatchHandlers {
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * A slash command or shortcut may wait on its dialogs (`/fabric decisions`) for
+ * as long as the person takes; the call ends when the daemon replies or the
+ * client closes.
+ */
+const COMMAND_TIMEOUT_MS = 24 * 60 * 60_000;
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -425,7 +431,7 @@ export class FabricDaemonClient {
   }
 
   runCommand(params: DaemonRunCommandParams): Promise<{ handled: boolean; output?: string }> {
-    return this.call("conversation.command", params);
+    return this.call("conversation.command", params, COMMAND_TIMEOUT_MS);
   }
 
   listShortcuts(): Promise<{ shortcuts: DaemonShortcutInfo[] }> {
@@ -433,7 +439,7 @@ export class FabricDaemonClient {
   }
 
   runShortcut(params: DaemonRunShortcutParams): Promise<{ handled: boolean; output?: string }> {
-    return this.call("conversation.shortcut", params);
+    return this.call("conversation.shortcut", params, COMMAND_TIMEOUT_MS);
   }
 
   listResources(): Promise<DaemonDiscoveredResources> {

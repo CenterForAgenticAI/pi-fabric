@@ -370,6 +370,18 @@ export interface PiExtensionBridge {
 
 type HandlerFn = (...args: unknown[]) => unknown;
 
+const FABRIC_DECISIONS_COMMAND: BridgedCommandInfo = {
+  name: "fabric",
+  description: "Answer an open Fabric decision: /fabric decisions [id]",
+  source: "pi-fabric",
+};
+
+/** `decisions [id]` yields the requested id; any other `/fabric` subcommand yields undefined. */
+const parseFabricDecisionsArgs = (args: string): { id: string | undefined } | undefined => {
+  const [subcommand, id] = args.trim().split(/\s+/);
+  return subcommand === "decisions" ? { id } : undefined;
+};
+
 interface MiniEventBus {
   emit(channel: string, data: unknown): void;
   on(channel: string, handler: (data: unknown) => void): () => void;
@@ -1604,6 +1616,24 @@ export async function createPiExtensionBridge(
     };
   };
 
+  // `/fabric decisions`: the selected record goes through this conversation's
+  // question renderers and client presentation, as a routed child question does.
+  const openDecisionsCommand = async (
+    state: ConversationBridgeState,
+    ctx: ExtensionContext,
+    store: DecisionStore,
+    requestedId: string | undefined,
+  ): Promise<void> => {
+    const [{ openFabricDecisions }, { loadFabricConfig }] = await Promise.all([
+      import("../decisions/command.js"),
+      import("../config.js"),
+    ]);
+    const config = loadFabricConfig({ cwd: state.cwd, agentDir: options.agentDir, projectTrusted: false });
+    const renderers = state.questionRenderers.active(config.ui.questionRenderers === true);
+    const present = renderers ? presentOnClient(state, "decisions-command") : undefined;
+    await openFabricDecisions(store.mesh, ctx, requestedId, renderers, present);
+  };
+
   const evictConversation = async (conversationId: ConversationId): Promise<void> => {
     const state = convStates.get(conversationId);
     if (!state) return;
@@ -2578,7 +2608,10 @@ export async function createPiExtensionBridge(
     discoveredResources,
     hasMarkdownTransformers: markdownTransformersRegistered > 0,
     summary,
-    listCommands: () => [...discoveredCommands.values()],
+    listCommands: () => [
+      ...discoveredCommands.values(),
+      ...(options.resolveDecisionStore && !discoveredCommands.has("fabric") ? [FABRIC_DECISIONS_COMMAND] : []),
+    ],
     runCommand: async (conversationId, meta, name, args, context) => {
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
       let command: RegisteredCommand | undefined;
@@ -2589,7 +2622,11 @@ export async function createPiExtensionBridge(
           break;
         }
       }
-      if (!command) return { handled: false };
+      // Fabric itself is not a bridged extension here, so the daemon serves
+      // `/fabric decisions [id]` for the attached client.
+      const decisions = command || name !== "fabric" ? undefined : parseFabricDecisionsArgs(args);
+      const decisionStore = decisions ? options.resolveDecisionStore?.(state.cwd, state.projectRoot) : undefined;
+      if (!command && !decisionStore) return { handled: false };
       const notifications: string[] = [];
       const baseCtx = makeExtensionContext(state, meta);
       const cmdCtx = extendContext(baseCtx, {
@@ -2611,7 +2648,8 @@ export async function createPiExtensionBridge(
         switchSession: async () => ({ cancelled: true }),
         reload: async () => {},
       });
-      await command.handler(args, cmdCtx as never);
+      if (command) await command.handler(args, cmdCtx as never);
+      else await openDecisionsCommand(state, cmdCtx, decisionStore!, decisions!.id);
       await persistDirtyEntries(state, undefined, context);
       return {
         handled: true,
