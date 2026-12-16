@@ -3,7 +3,9 @@ import type {
   BashOperations,
   BashToolOptions,
   CompactionResult,
+  ExtensionAPI,
   ExtensionContext,
+  ExtensionUIContext,
   SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -1065,6 +1067,13 @@ export interface FabricQuestionRenderInputV1 {
    * when the asking child run settles. Fabric then uses the stored record.
    */
   signal: AbortSignal;
+  /**
+   * Present on a daemon conversation, where `ui` has no terminal (`ctx.mode`
+   * is `"rpc"`): shows questions on the attached client's terminal through
+   * the presenter that client configured locally. The renderer keeps lookup,
+   * authorization and settlement; the client only displays and answers.
+   */
+  present?: FabricQuestionPresentV1;
 }
 
 /**
@@ -1088,6 +1097,140 @@ export type FabricQuestionRenderResultV1 =
 export type FabricQuestionRendererV1 = (
   input: FabricQuestionRenderInputV1,
 ) => FabricQuestionRenderResultV1 | undefined | Promise<FabricQuestionRenderResultV1 | undefined>;
+
+/** Question categories a presenter may style; the same values as pi-ask style asks. */
+export type FabricPresentQuestionCategoryV1 = "implementation" | "scope-product" | "security-permission";
+
+/**
+ * One question shown on a client terminal. Pure display data: answers name
+ * options by zero-based index, never by label.
+ */
+export interface FabricPresentQuestionV1 {
+  /** Unique within one presentation; control characters are refused. */
+  id: string;
+  question: string;
+  description?: string;
+  options: Array<{ label: string; description?: string }>;
+  multi?: boolean;
+  /** Zero-based index into `options`. */
+  recommended?: number;
+  /** Integer 0–100. */
+  confidence?: number;
+  /** Zero-based indices that start checked; multi-select only. Never an answer. */
+  defaults?: number[];
+  /** Whether free text is offered. Default true. */
+  allowCustom?: boolean;
+  category?: FabricPresentQuestionCategoryV1;
+}
+
+/** What a renderer asks a client terminal to show. */
+export interface FabricQuestionPresentationV1 {
+  version: 1;
+  /**
+   * Canonical order. A presenter may show another order (for example the
+   * recommended option first) but must restore indices before it answers.
+   */
+  questions: FabricPresentQuestionV1[];
+  /** One line shown muted in the frame header, for example where else the ask is open. */
+  notice?: string;
+  /** The ask must be answered by a person in focus; a presenter must not offer automated paths. */
+  personOnly?: boolean;
+  /**
+   * Ask the single question as a one-line text field (`ui.input`) instead of a
+   * choice list. The question has no options and allows free text.
+   */
+  text?: { placeholder?: string };
+  /** Epoch ms, display only. The renderer's signal owns expiry and cancels the presentation. */
+  deadline?: number;
+}
+
+/** A note on one selected option or on the free-text answer. */
+export interface FabricPresentAnswerNoteV1 {
+  target: { kind: "option"; index: number } | { kind: "custom" };
+  text: string;
+}
+
+/** One answered question, in canonical option indices. */
+export interface FabricPresentAnswerV1 {
+  id: string;
+  status: "answered";
+  selected: number[];
+  customText?: string;
+  note?: string;
+  notes?: FabricPresentAnswerNoteV1[];
+}
+
+/**
+ * What the person did. `answered` carries one answer per question in
+ * canonical order. `dismissed`: the person closed it without deciding (Esc).
+ * `cancelled`: the person or the renderer's signal cancelled it. `declined`:
+ * the client has no presenter for it, so the renderer should fall back.
+ * `unavailable`: no client, a disconnect, or a failing presenter. Only the
+ * renderer settles anything; none of these outcomes settles a record.
+ */
+export type FabricQuestionPresentationResultV1 =
+  | { status: "answered"; answers: FabricPresentAnswerV1[]; comment?: string }
+  | { status: "dismissed" | "cancelled" | "declined" }
+  | { status: "unavailable"; reason?: string };
+
+/**
+ * Show `presentation` on the attached client terminal. Never rejects. Aborting
+ * `signal` (settled elsewhere, expired, run ended) withdraws the presentation
+ * from the client and resolves `cancelled`.
+ */
+export type FabricQuestionPresentV1 = (
+  presentation: FabricQuestionPresentationV1,
+  options: { signal: AbortSignal },
+) => Promise<FabricQuestionPresentationResultV1>;
+
+/**
+ * Named export of a local question presenter entry: a module the person
+ * configures in their own client by absolute path. The client imports that one
+ * module on the first question and calls the factory once; it never loads the
+ * conversation's other extensions, and the daemon never names the module.
+ */
+export const FABRIC_LOCAL_QUESTION_PRESENTER_EXPORT = "createFabricQuestionPresenter";
+
+/**
+ * The client's TUI primitives, with Pi's own signatures. `ui.custom` mounts a
+ * component in the client terminal (`blocked` reports OSC 7501 status);
+ * `ui.input` honours `signal`; `on` delivers `ui_prompt_start` and
+ * `ui_prompt_end` for the client's own dialogs, so a presenter can wait while
+ * another prompt is open. No other event fires.
+ */
+export interface FabricLocalQuestionPresenterHostV1 {
+  version: 1;
+  mode: "tui";
+  ui: Pick<ExtensionUIContext, "custom" | "input" | "notify">;
+  on: ExtensionAPI["on"];
+  cwd: string;
+  agentDir: string;
+}
+
+/** One presentation for a local presenter, with its daemon correlation. */
+export interface FabricLocalQuestionPresentationRequestV1 {
+  /** Unique per attempt; a reply for a finished attempt is refused. */
+  attemptId: string;
+  conversationId: string;
+  surface: FabricQuestionRenderSurfaceV1;
+  presentation: FabricQuestionPresentationV1;
+}
+
+export interface FabricLocalQuestionPresenterV1 {
+  /**
+   * Show one request. Return `undefined` to decline. `signal` aborts when the
+   * daemon withdraws the attempt or the client closes; the reply is then dropped.
+   */
+  present(
+    request: FabricLocalQuestionPresentationRequestV1,
+    options: { signal: AbortSignal },
+  ): Promise<FabricQuestionPresentationResultV1 | undefined>;
+  dispose?(): void;
+}
+
+export type FabricLocalQuestionPresenterFactoryV1 = (
+  host: FabricLocalQuestionPresenterHostV1,
+) => FabricLocalQuestionPresenterV1 | Promise<FabricLocalQuestionPresenterV1>;
 
 export interface FabricQuestionRendererRegistrationV1 {
   version: 1;

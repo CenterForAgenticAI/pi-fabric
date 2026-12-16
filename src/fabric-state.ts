@@ -301,6 +301,7 @@ export class FabricState {
   decisionStore(): DecisionStore | undefined {
     return this.#managedHost ? undefined : this.#current()?.decisionStore();
   }
+  questionInbox() { return this.#current()?.questionInbox(); }
   componentGraph(): FabricComponentGraph {
     return this.#current()?.componentGraph() ?? { components: [], edges: [], cycles: [] };
   }

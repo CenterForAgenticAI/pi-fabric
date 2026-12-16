@@ -7,7 +7,12 @@ import { resolveAgentDir } from "../core/agent-dir.js";
 import type { OwnerHeartbeatFields } from "../core/atomic-write.js";
 import type { FabricWritePolicy, FabricAgentLineage } from "../agents/child-env.js";
 import type { AgentUsage } from "../agents/types.js";
-import type { FabricScope } from "../protocol.js";
+import type {
+  FabricQuestionPresentationResultV1,
+  FabricQuestionPresentationV1,
+  FabricQuestionRenderSurfaceV1,
+  FabricScope,
+} from "../protocol.js";
 import type { FabricThinking } from "../thinking.js";
 
 export const DAEMON_PROTOCOL_VERSION = 1 as const;
@@ -193,6 +198,13 @@ export interface DaemonWatchParams {
   window?: { from?: number; min?: number; max?: number };
   /** True when the watcher is an interactive TUI client capable of rendering UI effects and answering blocking UI prompts. */
   interactiveUi?: boolean;
+  /**
+   * With `interactiveUi`: this client handles `question_presentation_request`
+   * and answers with `conversation.answerQuestionPresentation` (`declined` when
+   * it has no presenter). Without it the daemon sends none, and a renderer's
+   * `present` resolves `unavailable`.
+   */
+  questionPresentation?: boolean;
 }
 
 export interface DaemonEntriesParams {
@@ -330,6 +342,25 @@ export interface DaemonSyncUiClientStateParams {
   toolsExpanded?: boolean;
 }
 
+/**
+ * Daemon to client: show a question renderer's presentation on this client's
+ * terminal. Sent only to the interactive client watching `conversationId`.
+ */
+export interface DaemonQuestionPresentationRequest {
+  /** Unique per attempt; the reply must quote it and comes from the same client. */
+  attemptId: string;
+  conversationId: string;
+  surface: FabricQuestionRenderSurfaceV1;
+  presentation: FabricQuestionPresentationV1;
+  requestedAt: number;
+}
+
+/** Client to daemon (`conversation.answerQuestionPresentation`): what the person did. */
+export interface DaemonAnswerQuestionPresentationParams {
+  attemptId: string;
+  result: FabricQuestionPresentationResultV1;
+}
+
 export interface DaemonPendingApproval {
   conversationId: string;
   taskId: number;
@@ -368,7 +399,9 @@ export interface DaemonRpcEvent {
     | { kind: "ui_effect"; conversationId: string; effect: DaemonUiEffect }
     | { kind: "ui_state"; conversationId: string; state: DaemonUiStateSnapshot }
     | { kind: "ui_prompt_request"; prompt: DaemonUiPromptRequest }
-    | { kind: "ui_prompt_cancelled"; conversationId: string; requestId: string };
+    | { kind: "ui_prompt_cancelled"; conversationId: string; requestId: string }
+    | { kind: "question_presentation_request"; request: DaemonQuestionPresentationRequest }
+    | { kind: "question_presentation_cancelled"; conversationId: string; attemptId: string };
 }
 
 export type DaemonWireMessage = DaemonRpcRequest | DaemonRpcResponse | DaemonRpcEvent;

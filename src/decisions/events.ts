@@ -188,6 +188,7 @@ export const answerFabricDecisionRequest = async (
     }
     // Resolving the store can await runtime startup; do not raise after an abort.
     signal?.throwIfAborted();
+    if (target.store.identity.kind === "agent") raisedBy.runId = target.store.identity.id;
     const record = await raiseAndWait(
       target.store,
       decisionInputFromQuestion(request.question, supervisorFor(request, target)),

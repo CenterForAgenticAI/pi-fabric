@@ -14,6 +14,7 @@ import {
   FABRIC_CHILD_QUESTION_STATUS_KEY,
   readFabricQuestionExternalRecordV1,
   type FabricQuestionExternalRecordV1,
+  type FabricQuestionPresentV1,
 } from "../protocol.js";
 import {
   MAX_DECISION_BODY_CHARS,
@@ -275,7 +276,7 @@ const waitUntilAborted = (signal: AbortSignal): Promise<void> =>
  */
 const askRecorded = async (
   request: AgentChildQuestionRequest,
-  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers },
+  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers; present?: FabricQuestionPresentV1 },
   label: string,
   question: ChildQuestion,
 ): Promise<AgentChildQuestionResponse> => {
@@ -306,6 +307,7 @@ const askRecorded = async (
       renderers: deps.renderers,
       surface: "child-question",
       ui: deps.ui,
+      ...(deps.present ? { present: deps.present } : {}),
       store,
       record,
       watch,
@@ -338,7 +340,7 @@ const askRecorded = async (
  */
 const askHeldRendered = async (
   request: AgentChildQuestionRequest,
-  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers },
+  deps: { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers; present?: FabricQuestionPresentV1 },
   label: string,
   question: ChildQuestion,
 ): Promise<AgentChildQuestionResponse> => {
@@ -358,6 +360,7 @@ const askHeldRendered = async (
       renderers: deps.renderers,
       surface: "child-question",
       ui: deps.ui,
+      ...(deps.present ? { present: deps.present } : {}),
       store,
       record,
       watch,
@@ -393,28 +396,39 @@ const askHeldRendered = async (
 
 type RouteContext = Pick<ExtensionContext, "hasUI" | "ui"> & { mode?: ExtensionContext["mode"] };
 
-/**
- * Route a child ask that already has an authoritative external record (for
- * example `pi-decision`). Fabric creates NO duplicate Fabric decision; it offers
- * the external record to registered question renderers, forwards upstream when
- * running inside a routed RPC child session, and otherwise waits until the
- * child withdraws the ask or settles.
- */
-const routeExternalRecordQuestion = async (
+const rendererDeps = (
+  ui: ExtensionContext["ui"],
+  store: DecisionStore,
+  renderers: FabricQuestionRenderers,
+  present: FabricQuestionPresentV1 | undefined,
+): { ui: ExtensionContext["ui"]; store: DecisionStore; renderers: FabricQuestionRenderers; present?: FabricQuestionPresentV1 } => ({
+  ui,
+  store,
+  renderers,
+  ...(present ? { present } : {}),
+});
+
+interface ChildQuestionDeps {
+  context?: RouteContext;
+  store?: DecisionStore;
+  renderers?: FabricQuestionRenderers;
+  /** Client-terminal presentation when the daemon has no local terminal. */
+  present?: FabricQuestionPresentV1;
+  schedule?: (show: () => Promise<AgentChildQuestionResponse | undefined>) => Promise<AgentChildQuestionResponse | undefined>;
+}
+
+/** A dismissed outside record must not occupy the UI lane while waiting for withdrawal. */
+export const offerExternalQuestion = async (
   request: AgentChildQuestionRequest,
-  externalRecord: FabricQuestionExternalRecordV1,
-  label: string,
-  deps: {
-    context?: RouteContext;
-    renderers?: FabricQuestionRenderers;
-  },
-): Promise<AgentChildQuestionResponse> => {
-  if (request.signal.aborted) return CANCELLED;
+  deps: ChildQuestionDeps,
+): Promise<AgentChildQuestionResponse | undefined> => {
+  const externalRecord = readFabricQuestionExternalRecordV1(request.question.externalRecord);
+  if (!externalRecord || request.signal.aborted) return CANCELLED;
+  const label = externalLabel(request);
   const createdAt = Date.now();
-  const rawTimeout = request.question.timeout;
   const timeout =
-    typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout >= 1
-      ? Math.min(Math.floor(rawTimeout), MAX_DECISION_DEADLINE_MS)
+    request.hold !== true
+      ? externalTimeout(request)
       : undefined;
   const decision = externalQuestionRecord({
     label,
@@ -432,6 +446,7 @@ const routeExternalRecordQuestion = async (
       renderers: deps.renderers,
       surface: "child-question",
       ui: deps.context.ui,
+      ...(deps.present ? { present: deps.present } : {}),
       decision,
       signal: request.signal,
     });
@@ -439,6 +454,32 @@ const routeExternalRecordQuestion = async (
       return CANCELLED;
     }
   }
+  return undefined;
+};
+
+const externalLabel = (request: AgentChildQuestionRequest): string => {
+  const title = request.question.title;
+  return `${request.name}: ${typeof title === "string" && title ? title : "question"}`;
+};
+
+const externalTimeout = (request: AgentChildQuestionRequest): number | undefined => {
+  const raw = request.question.timeout;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 1
+    ? Math.min(Math.floor(raw), MAX_DECISION_DEADLINE_MS) : undefined;
+};
+
+const routeExternalRecordQuestion = async (
+  request: AgentChildQuestionRequest,
+  externalRecord: FabricQuestionExternalRecordV1,
+  deps: ChildQuestionDeps,
+): Promise<AgentChildQuestionResponse> => {
+  if (deps.renderers) {
+    const show = () => offerExternalQuestion(request, deps);
+    const response = await (deps.schedule ? deps.schedule(show) : show());
+    if (response) return response;
+  }
+  const label = externalLabel(request);
+  const timeout = externalTimeout(request);
   // Intermediate routed RPC child (depth >= 2): forward external-record asks
   // upstream over the structured status channel so they reach the root renderer.
   if (
@@ -505,19 +546,13 @@ const routeExternalRecordQuestion = async (
  */
 export const routeChildQuestion = async (
   request: AgentChildQuestionRequest,
-  deps: {
-    context?: RouteContext;
-    store?: DecisionStore;
-    renderers?: FabricQuestionRenderers;
-  },
+  deps: ChildQuestionDeps,
 ): Promise<AgentChildQuestionResponse> => {
   if (request.signal.aborted) return CANCELLED;
   if (request.question.method === "external") {
     const externalRecord = readFabricQuestionExternalRecordV1(request.question.externalRecord);
     if (!externalRecord) return CANCELLED;
-    const rawTitle = typeof request.question.title === "string" ? request.question.title : "";
-    const label = `${request.name}: ${rawTitle || "question"}`;
-    return routeExternalRecordQuestion(request, externalRecord, label, deps);
+    return routeExternalRecordQuestion(request, externalRecord, deps);
   }
   const question = parseChildQuestion(request.question);
   if (!question) return CANCELLED;
@@ -525,13 +560,13 @@ export const routeChildQuestion = async (
   const hold = request.hold === true;
   if (deps.context?.hasUI && (!hold || !deps.store)) {
     if (!hold && deps.store && deps.renderers && recordable(label, question)) {
-      return askRecorded(request, { ui: deps.context.ui, store: deps.store, renderers: deps.renderers }, label, question);
+      return askRecorded(request, rendererDeps(deps.context.ui, deps.store, deps.renderers, deps.present), label, question);
     }
     return askViaUi(deps.context.ui, label, question, request.signal, hold);
   }
   if (!deps.store) return CANCELLED;
   if (hold && deps.context?.hasUI && deps.renderers && recordable(label, question)) {
-    return askHeldRendered(request, { ui: deps.context.ui, store: deps.store, renderers: deps.renderers }, label, question);
+    return askHeldRendered(request, rendererDeps(deps.context.ui, deps.store, deps.renderers, deps.present), label, question);
   }
   // A held decision gets the longest deadline the store allows, not none: if the
   // session that raised it dies without shutdown, nothing else cancels it.
