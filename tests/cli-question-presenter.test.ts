@@ -252,6 +252,58 @@ describe("QuestionPresentationClient round trip", () => {
     loader.dispose();
   });
 
+  it("dismisses a pending prompt on watch end and accepts answers on a later watch", async () => {
+    const { host, inputs, shownSoon } = fakeHost();
+    const loader = createQuestionPresenterLoader(entryPath, host);
+    const answers: unknown[] = [];
+    const watch = () => new QuestionPresentationClient({
+      loadPresenter: () => loader.load(),
+      answer: async (params) => answers.push(params),
+    }).watchHandlers();
+    const request = {
+      ...wire,
+      presentation: { version: 1, questions: [{ id: "why", question: "Why?", options: [] }], text: { placeholder: "reason" } },
+    };
+    const first = watch();
+    const pending = first.onQuestionPresentationRequest(request);
+    await shownSoon(1);
+    first.onEnd();
+    expect(inputs[0]!.signal?.aborted).toBe(true);
+    await pending;
+    expect(answers).toEqual([]);
+
+    const next = watch();
+    const later = next.onQuestionPresentationRequest({ ...request, attemptId: "qp-next" });
+    await shownSoon(2);
+    first.onEnd();
+    inputs[1]!.answer("ready");
+    await later;
+    expect(answers).toEqual([{
+      attemptId: "qp-next",
+      result: { status: "answered", answers: [{ id: "why", status: "answered", selected: [], customText: "ready" }] },
+    }]);
+    loader.dispose();
+  });
+
+  it("does not mount a presenter when the attempt is withdrawn during loading", async () => {
+    const shown: string[] = [];
+    const answers: unknown[] = [];
+    const client = new QuestionPresentationClient({
+      loadPresenter: async () => ({
+        present: async ({ attemptId }) => {
+          shown.push(attemptId);
+          return { status: "dismissed" };
+        },
+      }),
+      answer: async (params) => answers.push(params),
+    });
+    const pending = client.request(wire);
+    client.cancelled(wire.attemptId);
+    await pending;
+    expect(shown).toEqual([]);
+    expect(answers).toEqual([]);
+  });
+
   it("ignores a duplicate delivery of the same attempt", async () => {
     const calls: string[] = [];
     const answers: unknown[] = [];

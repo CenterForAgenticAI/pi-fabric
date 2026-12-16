@@ -1020,12 +1020,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
             setNotice("Prompt cancelled.", "info");
           }
         },
-        onQuestionPresentationRequest: (request) => {
-          void presentations.request(request);
-        },
-        onQuestionPresentationCancelled: (attemptId) => {
-          presentations.cancelled(attemptId);
-        },
+        ...presentations.watchHandlers(),
         onSubmissionSettled: () => {
           void client
             .getConversation(currentSummary.id)
@@ -1355,7 +1350,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
 
       default: {
         const res = await client
-          .runCommand({ conversationId: currentSummary.id, name: cmd, args: arg })
+          .runCommand({ conversationId: currentSummary.id, name: cmd, args: arg }, "interactive")
           .catch(() => ({ handled: false, output: undefined }));
         if (res.handled) {
           if (res.output) setNotice(res.output);
@@ -1495,7 +1490,7 @@ export async function runDurableTui(parsed: ParsedFabricCliArgs, attachId?: stri
       try {
         if (matchesKey(data, sc.shortcut as never)) {
           void client
-            .runShortcut({ conversationId: currentSummary.id, shortcut: sc.shortcut })
+            .runShortcut({ conversationId: currentSummary.id, shortcut: sc.shortcut }, "interactive")
             .then((res) => {
               if (res.output) setNotice(res.output, "info");
             })

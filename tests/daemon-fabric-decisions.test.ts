@@ -192,7 +192,7 @@ describe("/fabric decisions in a daemon conversation", () => {
     cleanups.push(() => impatient.close());
     await attachClient(impatient, conversation.id, 600);
 
-    const result = await impatient.runCommand({ conversationId: conversation.id, name: "fabric", args: `decisions ${record.id}` });
+    const result = await impatient.runCommand({ conversationId: conversation.id, name: "fabric", args: `decisions ${record.id}` }, "interactive");
 
     expect(result).toMatchObject({ handled: true, output: `Answered ${record.id}: No` });
     expect(await store.get(record.id)).toMatchObject({ status: "answered", answer: { optionId: "no" } });
@@ -222,7 +222,7 @@ describe("/fabric decisions in a daemon conversation", () => {
       },
     );
 
-    expect(await impatient.runShortcut({ conversationId: conversation.id, shortcut: "ctrl+shift+d" })).toEqual({
+    expect(await impatient.runShortcut({ conversationId: conversation.id, shortcut: "ctrl+shift+d" }, "interactive")).toEqual({
       handled: true,
       output: "picked No",
     });

@@ -129,6 +129,14 @@ export class QuestionPresentationClient {
     this.#options = options;
   }
 
+  watchHandlers() {
+    return {
+      onQuestionPresentationRequest: (request: unknown) => this.request(request),
+      onQuestionPresentationCancelled: (attemptId: string) => this.cancelled(attemptId),
+      onEnd: () => this.close(),
+    };
+  }
+
   /** Handle a `question_presentation_request` event; resolves once any reply is sent. */
   async request(value: unknown): Promise<void> {
     if (this.#closed) return;
@@ -171,7 +179,7 @@ export class QuestionPresentationClient {
     } catch (error) {
       return { status: "unavailable", reason: `question presenter failed to load: ${errorText(error)}` };
     }
-    if (!presenter) return { status: "declined" };
+    if (signal.aborted || !presenter) return { status: "declined" };
     let result: unknown;
     try {
       result = await presenter.present(

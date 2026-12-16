@@ -97,12 +97,8 @@ export interface DaemonClientWatchHandlers {
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
-/**
- * A slash command or shortcut may wait on its dialogs (`/fabric decisions`) for
- * as long as the person takes; the call ends when the daemon replies or the
- * client closes.
- */
-const COMMAND_TIMEOUT_MS = 24 * 60 * 60_000;
+// Only the interactive TUI can wait for a person to answer a command or shortcut dialog.
+const INTERACTIVE_COMMAND_TIMEOUT_MS = 24 * 60 * 60_000;
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -430,16 +426,16 @@ export class FabricDaemonClient {
     return this.call("commands.list");
   }
 
-  runCommand(params: DaemonRunCommandParams): Promise<{ handled: boolean; output?: string }> {
-    return this.call("conversation.command", params, COMMAND_TIMEOUT_MS);
+  runCommand(params: DaemonRunCommandParams, mode?: "interactive"): Promise<{ handled: boolean; output?: string }> {
+    return this.call("conversation.command", params, mode === "interactive" ? INTERACTIVE_COMMAND_TIMEOUT_MS : undefined);
   }
 
   listShortcuts(): Promise<{ shortcuts: DaemonShortcutInfo[] }> {
     return this.call("shortcuts.list");
   }
 
-  runShortcut(params: DaemonRunShortcutParams): Promise<{ handled: boolean; output?: string }> {
-    return this.call("conversation.shortcut", params, COMMAND_TIMEOUT_MS);
+  runShortcut(params: DaemonRunShortcutParams, mode?: "interactive"): Promise<{ handled: boolean; output?: string }> {
+    return this.call("conversation.shortcut", params, mode === "interactive" ? INTERACTIVE_COMMAND_TIMEOUT_MS : undefined);
   }
 
   listResources(): Promise<DaemonDiscoveredResources> {
