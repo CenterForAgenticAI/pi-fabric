@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
 import { FabricDaemonClient } from "../src/daemon/client.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
@@ -10,6 +10,7 @@ import { QuestionPresentationClient } from "../src/cli/question-presenter.js";
 import { DecisionStore } from "../src/decisions/store.js";
 import { MeshStore } from "../src/mesh/store.js";
 import {
+  FABRIC_DECISION_REQUEST_EVENT,
   FABRIC_QUESTION_RENDERER_REGISTER_EVENT,
   type FabricQuestionPresentationResultV1,
   type FabricQuestionRenderInputV1,
@@ -132,6 +133,37 @@ const attachClient = async (client: FabricDaemonClient, conversationId: string, 
 };
 
 describe("/fabric decisions in a daemon conversation", () => {
+  it("routes a nested extension request to the nearest attached ancestor, never a project peer", async () => {
+    const presented: Presented[] = [];
+    const { client, conversation, store, record } = await setup({
+      questionRenderers: true, presented,
+      extensions: [{ name: "ask", factory: (pi) => {
+        pi.registerCommand("raise", { handler: async (_args: string, context: unknown) => {
+          await new Promise<void>((resolve) => pi.events.emit(FABRIC_DECISION_REQUEST_EVENT, {
+            version: 1, context, source: "ask", claim: () => true,
+            question: { title: "Nested?", options: record.options }, onRaised: () => resolve(), respond: () => resolve(),
+          }));
+        } });
+      } }],
+    });
+    const child = (parentId: string) => client.createConversation({
+      cwd: conversation.cwd, kind: "agent", parentId, rootId: conversation.id, fullCodeMode: true,
+    });
+    const middle = await child(conversation.id);
+    const leaf = await child(middle.id);
+    const peer = await client.createConversation({ cwd: conversation.cwd, kind: "session", fullCodeMode: true });
+    const rootUi = await attachClient(client, conversation.id);
+    const middleUi = await attachClient(client, middle.id);
+    const peerUi = await attachClient(client, peer.id);
+    await client.runCommand({ conversationId: leaf.id, name: "raise" });
+    await vi.waitFor(() => expect(presented).toHaveLength(1), { timeout: 3000 });
+    expect(middleUi.requests.map((r) => r.presentation.questions[0]!.question)).toEqual(["Nested?"]);
+    expect([...rootUi.requests, ...peerUi.requests]).toEqual([]);
+    expect(await store.get(presented[0]!.input.decision.id)).toMatchObject({
+      raisedBy: { participantId: "extension:ask", sessionId: leaf.id }, status: "answered", answer: { optionId: "no" },
+    });
+    expect((await store.get(record.id))?.status).toBe("open");
+  }, 60_000);
   it("renders the selected record through the conversation's question renderer on the attached client", async () => {
     const presented: Presented[] = [];
     const { client, conversation, store, record } = await setup({ questionRenderers: true, presented });
