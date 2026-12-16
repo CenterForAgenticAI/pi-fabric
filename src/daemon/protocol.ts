@@ -198,6 +198,13 @@ export interface DaemonWatchParams {
   window?: { from?: number; min?: number; max?: number };
   /** True when the watcher is an interactive TUI client capable of rendering UI effects and answering blocking UI prompts. */
   interactiveUi?: boolean;
+  /**
+   * With `interactiveUi`: this client handles `question_presentation_request`
+   * and answers with `conversation.answerQuestionPresentation` (`declined` when
+   * it has no presenter). Without it the daemon sends none, and a renderer's
+   * `present` resolves `unavailable`.
+   */
+  questionPresentation?: boolean;
 }
 
 export interface DaemonEntriesParams {

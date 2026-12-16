@@ -31,6 +31,11 @@ import { validateAgentResult } from "../agents/result.js";
 import { DecisionStore } from "../decisions/store.js";
 import { createFabricExtension, FabricDurableRefusal, prewarmFabricDurableKernel, type FabricDurableProvider } from "../durable-extension.js";
 import { MeshStore } from "../mesh/store.js";
+import type {
+  FabricQuestionPresentationResultV1,
+  FabricQuestionPresentationV1,
+  FabricQuestionRenderSurfaceV1,
+} from "../protocol.js";
 import { StateStore } from "../state/store.js";
 import {
   DEFAULT_DAEMON_CONTEXT_RETENTION_MS,
@@ -87,6 +92,16 @@ export interface DaemonShardCoordinatorBridge {
     conversationId: string,
     prompt: Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
   ): Promise<DaemonUiPromptResult>;
+  /**
+   * Show a question presentation on the interactive client of `conversationId`
+   * (external id). Never rejects; aborting `signal` withdraws it.
+   */
+  presentQuestion(
+    conversationId: string,
+    surface: FabricQuestionRenderSurfaceV1,
+    presentation: FabricQuestionPresentationV1,
+    signal: AbortSignal,
+  ): Promise<FabricQuestionPresentationResultV1>;
   onSubmissionSettled(event: {
     conversationId: string;
     submissionId: number;
@@ -713,6 +728,11 @@ export class DaemonShard {
               },
             );
           });
+        },
+        onQuestionPresentation: (conversationId, surface, presentation, signal) => {
+          const extId = durableToExternal.get(conversationId);
+          if (!extId) return Promise.resolve({ status: "unavailable", reason: "no interactive client" });
+          return options.bridge.presentQuestion(extId, surface, presentation, signal);
         },
         getContextUsage: async (conversationId) => {
           if (!harnessRef) return undefined;

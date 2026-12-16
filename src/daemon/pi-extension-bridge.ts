@@ -67,6 +67,9 @@ import {
   type FabricDecisionAnswerRequestV1,
   type FabricDecisionRequestV1,
   type FabricDecisionsCapabilityRequestV1,
+  type FabricQuestionPresentationResultV1,
+  type FabricQuestionPresentationV1,
+  type FabricQuestionPresentV1,
 } from "../protocol.js";
 import {
   discoverAndClassifyPiExtensions,
@@ -181,6 +184,17 @@ export interface PiExtensionBridgeOptions {
       signal?: AbortSignal;
     },
   ) => Promise<DaemonUiPromptResult>;
+  /**
+   * Show a question renderer's presentation on the attached client terminal
+   * (`FabricQuestionRenderInputV1.present`). Never rejects; aborting
+   * `signal` withdraws it from the client.
+   */
+  onQuestionPresentation?: (
+    conversationId: ConversationId,
+    surface: "child-question" | "decisions-command",
+    presentation: FabricQuestionPresentationV1,
+    signal: AbortSignal,
+  ) => Promise<FabricQuestionPresentationResultV1>;
   /** Resolve live context usage for `ctx.getContextUsage()`. */
   getContextUsage?: (
     conversationId: ConversationId,
@@ -1571,6 +1585,25 @@ export async function createPiExtensionBridge(
     }
   };
 
+  // `present` for this conversation's question renderers: the attempt is
+  // withdrawn when the renderer's signal aborts or the conversation closes.
+  const presentOnClient = (
+    state: ConversationBridgeState,
+    surface: "child-question" | "decisions-command",
+  ): FabricQuestionPresentV1 | undefined => {
+    const deliver = options.onQuestionPresentation;
+    if (!deliver) return undefined;
+    return async (presentation, presentOptions) => {
+      const signal = AbortSignal.any([presentOptions.signal, state.abortController.signal]);
+      if (signal.aborted) return { status: "cancelled" };
+      try {
+        return await deliver(state.conversationId, surface, presentation, signal);
+      } catch (error) {
+        return { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+      }
+    };
+  };
+
   const evictConversation = async (conversationId: ConversationId): Promise<void> => {
     const state = convStates.get(conversationId);
     if (!state) return;
@@ -2941,10 +2974,12 @@ export async function createPiExtensionBridge(
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
       const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
       const renderers = state.questionRenderers.active(routeOptions.questionRenderers);
+      const present = renderers ? presentOnClient(state, "child-question") : undefined;
       return routeChildQuestion(request, {
         context: makeExtensionContext(state, meta),
         ...(store ? { store } : {}),
         ...(renderers ? { renderers } : {}),
+        ...(present ? { present } : {}),
       });
     },
     evictConversation,

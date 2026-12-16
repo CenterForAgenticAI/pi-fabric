@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { DaemonShard } from "./shard.js";
+import type { FabricQuestionPresentationResultV1 } from "../protocol.js";
 import type { AgentChildQuestionRequest } from "../agents/types.js";
 import type {
   DaemonAnswerApprovalParams,
@@ -77,6 +79,22 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       onUiEffect: (conversationId, effect) => send({ type: "event", event: { kind: "ui_effect", conversationId, effect } }),
       requestUiPrompt: (conversationId, prompt) =>
         callBridge<DaemonUiPromptResult>("requestUiPrompt", { conversationId, prompt }),
+      presentQuestion: (conversationId, surface, presentation, signal) => {
+        if (signal.aborted) return Promise.resolve({ status: "cancelled" });
+        // The coordinator owns the attempt; abort tells it to withdraw.
+        const key = randomUUID();
+        return new Promise<FabricQuestionPresentationResultV1>((resolve) => {
+          const onAbort = (): void => {
+            void callBridge("cancelQuestionPresentation", { key }).catch(() => undefined);
+            resolve({ status: "cancelled" });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          callBridge<FabricQuestionPresentationResultV1>("presentQuestion", { key, conversationId, surface, presentation }).then(
+            (result) => resolve(result),
+            (error) => resolve({ status: "unavailable", reason: error instanceof Error ? error.message : String(error) }),
+          ).finally(() => signal.removeEventListener("abort", onAbort));
+        });
+      },
       onSubmissionSettled: (settled) => send({ type: "event", event: { kind: "submission_settled", ...settled } }),
     },
   });

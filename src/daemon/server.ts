@@ -64,6 +64,7 @@ import {
   type DaemonOwnerRecord,
   type DaemonPaths,
   type DaemonPendingApproval,
+  type DaemonQuestionPresentationRequest,
   type DaemonRpcEvent,
   type DaemonRpcRequest,
   type DaemonRunCommandParams,
@@ -82,6 +83,11 @@ import {
   type DaemonWireMessage,
 } from "./protocol.js";
 import { DaemonShard, type DaemonShardCoordinatorBridge, type DaemonWatchCallbacks } from "./shard.js";
+import { QuestionPresentationAttempts } from "./question-presentation.js";
+import type {
+  FabricQuestionPresentationV1,
+  FabricQuestionRenderSurfaceV1,
+} from "../protocol.js";
 import type { DaemonConversationMeta } from "./policy-extension.js";
 import type { PiExtensionFactoryEntry } from "./pi-extension-bridge.js";
 
@@ -163,7 +169,15 @@ interface ClientConnection {
   readonly id: string;
   readonly socket: net.Socket;
   authenticated: boolean;
-  readonly subscriptions: Map<string, { shardId: number; conversationId: string; interactiveUi: boolean }>;
+  readonly subscriptions: Map<string, ClientSubscription>;
+}
+
+interface ClientSubscription {
+  shardId: number;
+  conversationId: string;
+  interactiveUi: boolean;
+  /** The client negotiated `question_presentation_request` events on this interactive subscription. */
+  questionPresentation: boolean;
 }
 
 interface PendingUiPromptEntry {
@@ -364,6 +378,7 @@ async function spawnRemoteShard(options: {
   const pendingRpc = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   const watchCallbacks = new Map<string, DaemonWatchCallbacks>();
   const childQuestionDecisions = new Map<string, (decisionId: string) => void>();
+  const questionPresentations = new Map<string, AbortController>();
   let stderrTail = "";
   child.stderr?.on("data", (chunk: Buffer) => {
     stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4_000);
@@ -438,6 +453,25 @@ async function spawnRemoteShard(options: {
               String(p.conversationId),
               p.prompt as Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
             );
+          case "presentQuestion": {
+            // The presentation is parsed by the attempt table before it reaches a client.
+            const key = String(p.key);
+            const controller = new AbortController();
+            questionPresentations.set(key, controller);
+            try {
+              return await options.bridge.presentQuestion(
+                String(p.conversationId),
+                p.surface as FabricQuestionRenderSurfaceV1,
+                p.presentation as FabricQuestionPresentationV1,
+                controller.signal,
+              );
+            } finally {
+              questionPresentations.delete(key);
+            }
+          }
+          case "cancelQuestionPresentation":
+            questionPresentations.get(String(p.key))?.abort();
+            return { ok: true };
           default:
             throw new Error(`Unknown bridge method: ${method}`);
         }
@@ -484,6 +518,8 @@ async function spawnRemoteShard(options: {
   });
 
   child.on("exit", () => {
+    for (const controller of questionPresentations.values()) controller.abort();
+    questionPresentations.clear();
     for (const [, pending] of pendingRpc) {
       pending.reject(new Error(`Shard ${options.shardId} process exited`));
     }
@@ -619,6 +655,12 @@ export class FabricDaemonServer {
   readonly #lastSettlement = new Map<string, SettlementResult>();
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
   readonly #pendingUiPrompts = new Map<string, PendingUiPromptEntry>();
+  /** Where each open question presentation attempt was delivered. */
+  readonly #questionRoutes = new Map<string, { clientId: string; subscriptionId: string }>();
+  readonly #questionPresentations = new QuestionPresentationAttempts({
+    deliver: (request) => this.#deliverQuestionPresentation(request),
+    cancel: (clientId, request) => this.#withdrawQuestionPresentation(clientId, request),
+  });
   readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
   readonly #externalManagers = new Map<string, AgentManager>();
   readonly #headlessDecisionStores = new Map<string, DecisionStore>();
@@ -996,6 +1038,8 @@ export class FabricDaemonServer {
         this.#broadcastConversationEvent(conversationId, { kind: "ui_effect", conversationId, effect });
       },
       requestUiPrompt: (conversationId, prompt) => this.#requestUiPrompt(conversationId, prompt),
+      presentQuestion: (conversationId, surface, presentation, signal) =>
+        this.#questionPresentations.bind(conversationId, surface)(presentation, { signal }),
       onSubmissionSettled: (settled) => {
         this.#stepIdle({ type: "RunEnd" });
         this.#lastSettlement.set(settled.conversationId, settled);
@@ -1357,6 +1401,57 @@ export class FabricDaemonServer {
     });
   }
 
+  /** The interactive client watching `conversationId` when it negotiated question presentations. */
+  #findQuestionPresenter(conversationId: string): { client: ClientConnection; subscriptionId: string } | undefined {
+    const watcher = this.#findInteractiveWatcher(conversationId);
+    return watcher && watcher.client.subscriptions.get(watcher.subscriptionId)?.questionPresentation ? watcher : undefined;
+  }
+
+  #deliverQuestionPresentation(request: DaemonQuestionPresentationRequest): string | undefined {
+    const watcher = this.#findQuestionPresenter(request.conversationId);
+    if (!watcher) return undefined;
+    this.#questionRoutes.set(request.attemptId, { clientId: watcher.client.id, subscriptionId: watcher.subscriptionId });
+    this.#send(watcher.client, {
+      type: "event",
+      subscriptionId: watcher.subscriptionId,
+      event: { kind: "question_presentation_request", request },
+    });
+    return watcher.client.id;
+  }
+
+  #withdrawQuestionPresentation(clientId: string, request: DaemonQuestionPresentationRequest): void {
+    const route = this.#questionRoutes.get(request.attemptId);
+    this.#questionRoutes.delete(request.attemptId);
+    if (!route || route.clientId !== clientId) return;
+    const client = [...this.#clients].find((candidate) => candidate.id === clientId);
+    if (!client || client.socket.destroyed) return;
+    this.#send(client, {
+      type: "event",
+      subscriptionId: route.subscriptionId,
+      event: { kind: "question_presentation_cancelled", conversationId: request.conversationId, attemptId: request.attemptId },
+    });
+  }
+
+  /**
+   * Release the attempts delivered to `clientId`. A disconnect settles them
+   * `unavailable`. When only one interactive subscription ends (unwatch, watch
+   * end) the client has dropped its handlers and will never answer, so they
+   * settle `unavailable` as that owning client.
+   */
+  #releaseQuestionPresentations(clientId: string, subscriptionId?: string): void {
+    for (const [attemptId, route] of [...this.#questionRoutes]) {
+      if (route.clientId !== clientId || (subscriptionId !== undefined && route.subscriptionId !== subscriptionId)) continue;
+      this.#questionRoutes.delete(attemptId);
+      if (subscriptionId !== undefined) {
+        this.#questionPresentations.answer(clientId, {
+          attemptId,
+          result: { status: "unavailable", reason: "client detached from the conversation" },
+        });
+      }
+    }
+    if (subscriptionId === undefined) this.#questionPresentations.clientGone(clientId);
+  }
+
   #answerUiPrompt(clientId: string, params: DaemonAnswerUiPromptParams): boolean {
     const entry = this.#pendingUiPrompts.get(params.requestId);
     if (!entry) return false;
@@ -1438,6 +1533,7 @@ export class FabricDaemonServer {
       this.#clients.delete(client);
       this.#stepIdle({ type: "ClientDisconnect" });
       this.#abortUiPromptsForClient(client.id);
+      this.#releaseQuestionPresentations(client.id);
       const affected = [...client.subscriptions.entries()];
       client.subscriptions.clear();
       for (const [subId, sub] of affected) {
@@ -1605,6 +1701,7 @@ export class FabricDaemonServer {
             shardId: shard.shardId,
             conversationId: summary.id,
             interactiveUi,
+            questionPresentation: interactiveUi && p.questionPresentation === true,
           });
           if (interactiveUi) {
             await this.#syncInteractiveUiForConversation(summary.id, shard.shardId);
@@ -1629,6 +1726,7 @@ export class FabricDaemonServer {
               client.subscriptions.delete(subscriptionId);
               if (removed?.interactiveUi) {
                 this.#abortUiPromptsForClient(client.id, subscriptionId);
+                this.#releaseQuestionPresentations(client.id, subscriptionId);
                 void this.#syncInteractiveUiForConversation(summary.id, shard.shardId);
               }
               this.#send(client, {
@@ -1666,6 +1764,7 @@ export class FabricDaemonServer {
             client.subscriptions.delete(subscriptionId);
             if (sub.interactiveUi) {
               this.#abortUiPromptsForClient(client.id, subscriptionId);
+              this.#releaseQuestionPresentations(client.id, subscriptionId);
               await this.#syncInteractiveUiForConversation(sub.conversationId, sub.shardId);
             }
             await this.#shards.get(sub.shardId)?.unwatch(subscriptionId);
@@ -1734,6 +1833,16 @@ export class FabricDaemonServer {
           const p = params as unknown as DaemonBeforeSwitchParams;
           const { shard, summary } = await this.#shardForConversation(p.conversationId);
           replyOk(await shard.beforeSwitch({ ...p, conversationId: summary.id }));
+          return;
+        }
+        case "conversation.answerQuestionPresentation": {
+          // Only the client the attempt was delivered to may answer it; the
+          // attempt table refuses other clients, stale ids and malformed results.
+          const attemptId = typeof params.attemptId === "string" ? params.attemptId : undefined;
+          const route = attemptId ? this.#questionRoutes.get(attemptId) : undefined;
+          const outcome = this.#questionPresentations.answer(client.id, params);
+          if (attemptId && route?.clientId === client.id) this.#questionRoutes.delete(attemptId);
+          replyOk(outcome);
           return;
         }
         case "conversation.answerUiPrompt": {

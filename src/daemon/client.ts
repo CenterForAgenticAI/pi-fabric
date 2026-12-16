@@ -19,6 +19,7 @@ import {
   resolveDaemonEntry,
   resolveDaemonPaths,
   type DaemonAnswerApprovalParams,
+  type DaemonAnswerQuestionPresentationParams,
   type DaemonAnswerUiPromptParams,
   type DaemonBashExecParams,
   type DaemonBeforeSwitchParams,
@@ -86,6 +87,12 @@ export interface DaemonClientWatchHandlers {
   onUiState?: (state: DaemonUiStateSnapshot) => void;
   onUiPromptRequest?: (prompt: DaemonUiPromptRequest) => void;
   onUiPromptCancelled?: (requestId: string) => void;
+  /**
+   * `question_presentation_request`, delivered only on a watch with
+   * `questionPresentation: true`. Unparsed: hand it to `QuestionPresentationClient`.
+   */
+  onQuestionPresentationRequest?: (request: unknown) => void;
+  onQuestionPresentationCancelled?: (attemptId: string) => void;
 }
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -351,6 +358,12 @@ export class FabricDaemonClient {
       case "ui_prompt_cancelled":
         handlers.onUiPromptCancelled?.(ev.requestId);
         break;
+      case "question_presentation_request":
+        handlers.onQuestionPresentationRequest?.(ev.request);
+        break;
+      case "question_presentation_cancelled":
+        if (typeof ev.attemptId === "string") handlers.onQuestionPresentationCancelled?.(ev.attemptId);
+        break;
     }
   }
 
@@ -441,6 +454,12 @@ export class FabricDaemonClient {
 
   answerUiPrompt(params: DaemonAnswerUiPromptParams): Promise<{ accepted: boolean }> {
     return this.call("conversation.answerUiPrompt", params);
+  }
+
+  answerQuestionPresentation(
+    params: DaemonAnswerQuestionPresentationParams,
+  ): Promise<{ accepted: true } | { accepted: false; error: string }> {
+    return this.call("conversation.answerQuestionPresentation", params);
   }
 
   syncUiClientState(params: DaemonSyncUiClientStateParams): Promise<{ ok: boolean }> {
