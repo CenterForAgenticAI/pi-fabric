@@ -378,6 +378,7 @@ describe("daemon question presentation", () => {
     const expired = await waitFor(() => attached.requests[0], 3000);
     expect(Date.now()).toBeGreaterThanOrEqual(record.deadline!);
     expect(await waitFor(() => attached.cancelled[0], 3000)).toBe(expired.attemptId);
+    expect((await waitFor(() => presented[0], 3000)).input.decision.holder).toBe("user");
     expect((await store.get(record.id))?.status).toBe("expired");
     const held = await store.raise({ title: "Later?", input: "confirm" }, origin);
     const automatic = await waitFor(() => attached.requests[1], 3000);

@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { DaemonShard } from "./shard.js";
+import { randomUUID } from "node:crypto";
 import type { FabricQuestionPresentationResultV1 } from "../protocol.js";
 import type { AgentChildQuestionRequest } from "../agents/types.js";
 import type {

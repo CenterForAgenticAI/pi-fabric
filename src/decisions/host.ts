@@ -426,7 +426,10 @@ export const offerExternalQuestion = async (
   if (!externalRecord || request.signal.aborted) return CANCELLED;
   const label = externalLabel(request);
   const createdAt = Date.now();
-  const timeout = externalTimeout(request);
+  const timeout =
+    request.hold !== true
+      ? externalTimeout(request)
+      : undefined;
   const decision: FabricQuestionDecisionV1 = {
     id: `ext:${externalRecord.system}:${externalRecord.id}`,
     kind: "question",

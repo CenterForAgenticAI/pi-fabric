@@ -383,6 +383,7 @@ describe("question renderers for routed child questions", () => {
     };
     expect(await routeChildQuestion(routed, { context, store, renderers })).toEqual({ cancelled: true });
     expect(seen).toHaveLength(1);
+    expect(seen[0]!.decision.deadline).toBeUndefined();
     expect(seen[0]!.decision).toMatchObject({
       title: "worker: External ask",
       externalRecord: { system: "pi-decision", id: "dec_ext_42" },
@@ -429,7 +430,8 @@ describe("question renderers for routed child questions", () => {
     expect(await routeChildQuestion(nonHeldExternal, { context, store, renderers })).toEqual({ cancelled: true });
     expect(seenFirst).toHaveLength(0);
     expect(seenSecond).toHaveLength(1);
-    expect(seenSecond[0]!.decision.deadline).toBeGreaterThanOrEqual(before + 15_000);
+    expect(seenSecond[0]!.decision.createdAt).toBeGreaterThanOrEqual(before);
+    expect(seenSecond[0]!.decision.deadline).toBe(seenSecond[0]!.decision.createdAt + 15_000);
 
     // A non-external method with a stray externalRecord does not hijack the external branch.
     const stray = request({ ...pick, externalRecord: { system: "pi-decision", id: "dec_stray" } });
