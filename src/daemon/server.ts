@@ -21,6 +21,8 @@ import type {
 } from "../agents/types.js";
 import { routeChildQuestion } from "../decisions/host.js";
 import { DecisionStore } from "../decisions/store.js";
+import { DecisionChangeFeed } from "../decisions/changes.js";
+import { QuestionInbox, type QuestionOrigin, type QuestionTarget } from "../decisions/presentation.js";
 import { MeshStore } from "../mesh/store.js";
 import type { AgentManager } from "../agents/manager.js";
 import type { FabricAgentRunner, FabricConfig } from "../config.js";
@@ -135,6 +137,7 @@ interface ShardHandle {
   defaultModelRef(): Promise<string | undefined>;
   listCommands(): Promise<DaemonCommandInfo[]>;
   runCommand(conversationId: string, name: string, args?: string): Promise<{ handled: boolean; output?: string }>;
+  presentDecision(conversationId: string, id: string, holder: string, signal: AbortSignal): Promise<void>;
   listShortcuts(): Promise<DaemonShortcutInfo[]>;
   runShortcut(conversationId: string, shortcut: string): Promise<{ handled: boolean; output?: string }>;
   listResources(): Promise<DaemonDiscoveredResources>;
@@ -295,6 +298,7 @@ function buildExternalAgentRequest(
     ...(typeof request.maxTurns === "number" && Number.isFinite(request.maxTurns) ? { maxTurns: request.maxTurns } : {}),
     ...(typeof request.timeoutMs === "number" && Number.isFinite(request.timeoutMs) ? { timeoutMs: request.timeoutMs } : {}),
     ...(typeof request.recursive === "boolean" ? { recursive: request.recursive } : {}),
+    ...(request.holdQuestions === true ? { holdQuestions: true } : {}),
     ...(typeof request.worktree === "boolean" ? { worktree: request.worktree } : {}),
     ...(typeof request.branch === "string" && request.branch.trim() ? { branch: request.branch } : {}),
     ...(schema ? { schema } : {}),
@@ -322,6 +326,7 @@ function wrapLocalShard(shard: DaemonShard): ShardHandle {
     defaultModelRef: async () => shard.defaultModelRef(),
     listCommands: async () => shard.listCommands(),
     runCommand: (id, name, args) => shard.runCommand(id, name, args),
+    presentDecision: (conversationId, id, holder, signal) => shard.presentDecision(conversationId, id, holder, signal),
     listShortcuts: async () => shard.listShortcuts(),
     runShortcut: (id, shortcut) => shard.runShortcut(id, shortcut),
     listResources: async () => shard.listResources(),
@@ -549,6 +554,17 @@ async function spawnRemoteShard(options: {
     setInteractiveUi: async (conversationId, active) => {
       await callRpc("conversation.setInteractiveUi", { conversationId, active });
     },
+    presentDecision: async (conversationId, id, holder, signal) => {
+      if (signal.aborted) return;
+      const questionId = randomUUID();
+      const cancel = () => { void callRpc("conversation.childQuestionCancel", { questionId }).catch(() => undefined); };
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        await callRpc("conversation.presentDecision", { conversationId, id, holder, questionId });
+      } finally {
+        signal.removeEventListener("abort", cancel);
+      }
+    },
     routeChildQuestion: async (conversationId, request, options) => {
       if (request.signal.aborted) return { cancelled: true };
       const questionId = randomUUID();
@@ -663,7 +679,9 @@ export class FabricDaemonServer {
   });
   readonly #uiStateByConversation = new Map<string, DaemonUiStateSnapshot>();
   readonly #externalManagers = new Map<string, AgentManager>();
-  readonly #headlessDecisionStores = new Map<string, DecisionStore>();
+  readonly #liveDialogs = new Set<string>();
+  readonly #inboxes = new Map<string, { inbox: QuestionInbox; feed: DecisionChangeFeed }>();
+  readonly #questionOwners = new Map<string, { clientId: string; subscriptionId: string; controller: AbortController }>();
   readonly #externalAgents = new Map<string, ExternalAgentEntry>();
   #stopHeartbeat: (() => void) | undefined;
   #idleTimer: NodeJS.Timeout | undefined;
@@ -820,6 +838,8 @@ export class FabricDaemonServer {
       ...(parentMeta.meshRoot ? { meshRoot: parentMeta.meshRoot } : {}),
       ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
       mainAgentId: parentMeta.rootId ?? parentMeta.externalId,
+      sessionId: () => parentMeta.externalId,
+      fabricSessionId: parentMeta.rootId ?? parentMeta.externalId,
       retention: fabricConfig.retention,
       onBackgroundComplete: (result) => {
         const entry = this.#externalAgents.get(result.id);
@@ -842,8 +862,12 @@ export class FabricDaemonServer {
     fabricConfig: FabricConfig,
     request: AgentChildQuestionRequest,
   ): Promise<AgentChildQuestionResponse> {
-    const conversationId = parentMeta.externalId;
-    if (this.#findInteractiveWatcher(conversationId)) {
+    const root = this.#decisionRoot(parentMeta);
+    const owner = this.#questionTarget(root, { participantId: parentMeta.externalId, sessionId: parentMeta.externalId });
+    // A held dialog waits on its durable record outside the UI lane. The
+    // external-record path has no Fabric record and must keep its renderer.
+    if (owner && (!request.hold || request.question.method === "external")) {
+      const conversationId = owner.sessionId;
       let raised = false;
       const routed: AgentChildQuestionRequest = {
         ...request,
@@ -853,27 +877,23 @@ export class FabricDaemonServer {
         },
       };
       try {
-        const { shard } = await this.#shardForConversation(conversationId);
-        const response = await shard.routeChildQuestion(conversationId, routed, {
-          questionRenderers: fabricConfig.ui.questionRenderers === true,
-        });
+        const { shard, summary } = await this.#shardForConversation(conversationId);
+        this.#liveDialogs.add(request.runId);
+        const response = await this.#questionInbox(summary).lanes.run(conversationId, undefined, () =>
+          shard.routeChildQuestion(conversationId, routed, { questionRenderers: fabricConfig.ui.questionRenderers === true }),
+        );
         if (response !== undefined) return response;
       } catch (error) {
         // A decision already raised stays the child's answer path; do not ask twice.
         if (raised || request.signal.aborted) throw error;
+      } finally {
+        this.#liveDialogs.delete(request.runId);
       }
     }
-    return routeChildQuestion(request, { store: this.#headlessDecisionStore(parentMeta) });
-  }
-
-  #headlessDecisionStore(parentMeta: DaemonConversationMeta): DecisionStore {
-    const root = path.join(parentMeta.projectRoot ?? parentMeta.cwd, ".pi", "fabric", "mesh");
-    let store = this.#headlessDecisionStores.get(root);
-    if (!store) {
-      store = new DecisionStore(new MeshStore(root, 256 * 1024, 1_000), { id: "daemon", name: "daemon", kind: "main" });
-      this.#headlessDecisionStores.set(root, store);
-    }
-    return store;
+    const store = new DecisionStore(new MeshStore(root, 256 * 1024, 1_000), {
+      id: "daemon", name: "daemon", kind: "main", sessionId: parentMeta.externalId,
+    });
+    return routeChildQuestion(request, { store });
   }
 
   async #spawnExternalAgent(
@@ -1339,6 +1359,42 @@ export class FabricDaemonServer {
     return matched;
   }
 
+  #questionTarget(root: string, origin: QuestionOrigin): QuestionTarget | undefined {
+    // Exact ids only: a prefix, cwd, root label or the last client to attach
+    // is not evidence that this conversation invoked the asking run.
+    if (origin.runId && this.#liveDialogs.has(origin.runId)) return undefined;
+    let id = (origin.runId && this.#externalAgents.get(origin.runId)?.parentId) || origin.sessionId;
+    const seen = new Set<string>();
+    while (id && !seen.has(id)) {
+      seen.add(id);
+      const conversation = this.#indexDb.get(id);
+      if (!conversation || this.#decisionRoot(conversation) !== root) return undefined;
+      const owner = this.#questionOwners.get(id);
+      if (owner) return { sessionId: id, signal: owner.controller.signal };
+      if (conversation.kind === "session") return undefined;
+      id = conversation.parentId;
+    }
+    return undefined;
+  }
+
+  #decisionRoot(summary: Pick<DaemonConversationSummary, "cwd" | "projectRoot" | "meshRoot">): string {
+    return summary.meshRoot ?? path.join(summary.projectRoot ?? summary.cwd, ".pi", "fabric", "mesh");
+  }
+
+  #questionInbox(summary: DaemonConversationSummary): QuestionInbox {
+    const root = this.#decisionRoot(summary);
+    const existing = this.#inboxes.get(root);
+    if (existing) return existing.inbox;
+    const store = new DecisionStore(new MeshStore(root, 256 * 1024, 1_000), { id: "daemon", name: "daemon", kind: "main" });
+    const inbox = new QuestionInbox(store, (origin) => this.#questionTarget(root, origin), async (owner, id, holder) => {
+      const { shard } = await this.#shardForConversation(owner.sessionId);
+      if (!owner.signal.aborted) await shard.presentDecision(owner.sessionId, id, holder, owner.signal);
+    });
+    const feed = new DecisionChangeFeed(store.mesh, { actorPollMs: 250, maxReadEvents: 200 }, ({ decision }) => inbox.changed(decision));
+    feed.start();
+    this.#inboxes.set(root, { inbox, feed });
+    return inbox;
+  }
   async #syncInteractiveUiForConversation(conversationId: string, shardIdHint?: number): Promise<void> {
     const hasInteractive = Boolean(this.#findInteractiveWatcher(conversationId));
     const shardId = shardIdHint ?? this.#indexDb.resolve(conversationId)?.shardId;
@@ -1346,6 +1402,16 @@ export class FabricDaemonServer {
     const shard = this.#shards.get(shardId);
     if (!shard) return;
     await shard.setInteractiveUi(conversationId, hasInteractive).catch(() => undefined);
+    if (this.#closing) return;
+    const summary = this.#indexDb.get(conversationId);
+    if (!summary) return;
+    const watcher = this.#findInteractiveWatcher(conversationId);
+    if (watcher && !this.#questionOwners.has(conversationId)) {
+      this.#questionOwners.set(conversationId, {
+        clientId: watcher.client.id, subscriptionId: watcher.subscriptionId, controller: new AbortController(),
+      });
+    }
+    this.#questionInbox(summary).recover();
   }
 
   #requestUiPrompt(
@@ -1403,8 +1469,11 @@ export class FabricDaemonServer {
 
   /** The interactive client watching `conversationId` when it negotiated question presentations. */
   #findQuestionPresenter(conversationId: string): { client: ClientConnection; subscriptionId: string } | undefined {
-    const watcher = this.#findInteractiveWatcher(conversationId);
-    return watcher && watcher.client.subscriptions.get(watcher.subscriptionId)?.questionPresentation ? watcher : undefined;
+    const owner = this.#questionOwners.get(conversationId);
+    if (!owner) return undefined;
+    const client = [...this.#clients].find((candidate) => candidate.id === owner.clientId);
+    return client?.subscriptions.get(owner.subscriptionId)?.questionPresentation
+      ? { client, subscriptionId: owner.subscriptionId } : undefined;
   }
 
   #deliverQuestionPresentation(request: DaemonQuestionPresentationRequest): string | undefined {
@@ -1439,6 +1508,11 @@ export class FabricDaemonServer {
    * settle `unavailable` as that owning client.
    */
   #releaseQuestionPresentations(clientId: string, subscriptionId?: string): void {
+    for (const [id, owner] of this.#questionOwners) {
+      if (owner.clientId !== clientId || (subscriptionId !== undefined && owner.subscriptionId !== subscriptionId)) continue;
+      this.#questionOwners.delete(id);
+      owner.controller.abort();
+    }
     for (const [attemptId, route] of [...this.#questionRoutes]) {
       if (route.clientId !== clientId || (subscriptionId !== undefined && route.subscriptionId !== subscriptionId)) continue;
       this.#questionRoutes.delete(attemptId);
@@ -1799,7 +1873,13 @@ export class FabricDaemonServer {
         case "conversation.command": {
           const p = params as unknown as DaemonRunCommandParams;
           const { shard, summary } = await this.#shardForConversation(p.conversationId);
-          replyOk(await shard.runCommand(summary.id, p.name, p.args ?? ""));
+          const run = () => shard.runCommand(summary.id, p.name, p.args ?? "");
+          const [subcommand, suffix] = (p.args ?? "").trim().split(/\s+/);
+          if (p.name === "fabric" && subcommand === "decisions" && this.#findInteractiveWatcher(summary.id)) {
+            const inbox = this.#questionInbox(summary);
+            const id = suffix ? (await inbox.store.list({ status: "open", limit: 200 })).find((r) => r.id.endsWith(suffix))?.id : undefined;
+            replyOk(await inbox.lanes.run(summary.id, id, run) ?? { handled: true, output: "Decision already being presented" });
+          } else replyOk(await run());
           return;
         }
         case "shortcuts.list": {
@@ -1883,6 +1963,10 @@ export class FabricDaemonServer {
   close(): Promise<void> {
     if (this.#closedPromise) return this.#closedPromise;
     this.#closing = true;
+    for (const { feed, inbox } of this.#inboxes.values()) { feed.close(); inbox.close(); }
+    this.#inboxes.clear();
+    for (const owner of this.#questionOwners.values()) owner.controller.abort();
+    this.#questionOwners.clear();
     this.#stepIdle({ type: "Shutdown" });
     this.#closedPromise = (async () => {
       if (this.#idleTimer) {
@@ -1910,7 +1994,6 @@ export class FabricDaemonServer {
 
       await Promise.allSettled([...this.#externalManagers.values()].map((manager) => manager.close()));
       this.#externalManagers.clear();
-      this.#headlessDecisionStores.clear();
       this.#externalAgents.clear();
 
       await Promise.allSettled([...this.#shards.values()].map((shard) => shard.close()));

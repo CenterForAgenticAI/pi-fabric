@@ -35,7 +35,7 @@ export interface DecisionWatch {
 }
 
 /** Watch one decision so a dialog showing it closes when it settles elsewhere. */
-export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSignal): DecisionWatch => {
+export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSignal, holder?: string): DecisionWatch => {
   const stopWaiting = new AbortController();
   const settledElsewhere = new AbortController();
   let final: DecisionRecord | undefined;
@@ -47,7 +47,7 @@ export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSig
   } else {
     outer?.addEventListener("abort", onOuterAbort, { once: true });
   }
-  void store.wait(id, { signal: stopWaiting.signal }).then(
+  void store.wait(id, { signal: stopWaiting.signal, ...(holder ? { holder } : {}) }).then(
     (record) => {
       final = record;
       settledElsewhere.abort(new Error(`Decision ${id} is ${record.status}`));
@@ -128,6 +128,10 @@ export const renderDecision = async (options: {
   by: DecisionBy;
 }): Promise<RenderOutcome> => {
   const { store, record, watch, by } = options;
+  const authorize = (current: DecisionRecord): void => {
+    watch.signal.throwIfAborted();
+    if (current.holder !== record.holder) throw new Error("Decision holder changed");
+  };
   const stopped = (): RenderOutcome => {
     const settled = watch.current();
     return settled ? { kind: "settled", record: settled } : { kind: "aborted" };
@@ -168,13 +172,14 @@ export const renderDecision = async (options: {
       if (result.status === "dismissed") return { kind: "dismissed" };
       try {
         const settled = result.status === "answered"
-          ? await store.answer(record.id, result.answer, by)
-          : await store.cancel(record.id, by);
+          ? await store.answer(record.id, result.answer, by, authorize)
+          : await store.cancel(record.id, by, authorize);
         return { kind: "settled", record: settled };
       } catch {
         // Settled elsewhere in the meantime, or an answer the store refuses.
         const latest = await store.get(record.id).catch(() => undefined);
-        return latest && latest.status !== "open" ? { kind: "settled", record: latest } : { kind: "fallback" };
+        if (watch.signal.aborted || latest?.holder !== record.holder) return { kind: "aborted" };
+        return latest.status !== "open" ? { kind: "settled", record: latest } : { kind: "fallback" };
       }
     }
     return { kind: "fallback" };

@@ -55,7 +55,7 @@ import {
   answerFabricDecisionsCapability,
 } from "../decisions/events.js";
 import { routeChildQuestion } from "../decisions/host.js";
-import type { DecisionStore } from "../decisions/store.js";
+import { DecisionStore } from "../decisions/store.js";
 import {
   FABRIC_DECISION_ANSWER_EVENT,
   FABRIC_DECISION_REQUEST_EVENT,
@@ -200,7 +200,7 @@ export interface PiExtensionBridgeOptions {
     conversationId: ConversationId,
   ) => Promise<{ tokens: number | null; contextWindow: number; percent: number | null } | undefined>;
   /** Resolve the project DecisionStore for `pi.events` decisions hooks (`pi-fabric:decisions:*`). */
-  resolveDecisionStore?: (cwd: string, projectRoot?: string) => DecisionStore | undefined;
+  resolveDecisionStore?: (cwd: string, projectRoot?: string, meshRoot?: string) => DecisionStore | undefined;
   /** Atomic Session commit hook for persisting `PiExtensionEntriesDoc` from hooks and commands. */
   commitTx?: (change: (tx: Tx) => Promise<void> | void, context: Context) => Promise<void>;
   /** Snapshot `PiExtensionEntriesDoc` on cold conversation rehydration (e.g. `emitInput` / `runCommand` after daemon restart). */
@@ -258,6 +258,7 @@ export interface PiExtensionBridge {
     args: string,
     context: Context,
   ): Promise<{ handled: boolean; output?: string }>;
+  presentDecision(conversationId: ConversationId, meta: DaemonConversationMeta, id: string, holder: string, signal: AbortSignal, context: Context): Promise<void>;
   listShortcuts(): DaemonShortcutInfo[];
   runShortcut(
     conversationId: ConversationId,
@@ -456,6 +457,8 @@ interface ConversationBridgeState {
   conversationId: ConversationId;
   cwd: string;
   projectRoot?: string;
+  meshRoot?: string;
+  externalId?: string;
   sessionName?: string | undefined;
   eventBus: MiniEventBus;
   instances: ScopedExtensionInstance[];
@@ -1544,9 +1547,11 @@ export async function createPiExtensionBridge(
   };
 
   const wireDecisionsEventBus = (state: ConversationBridgeState): void => {
-    const resolveStore = async (ctx: ExtensionContext) => {
-      const store = options.resolveDecisionStore?.(ctx.cwd || state.cwd, state.projectRoot);
-      return store ? { store } : { reason: "Decision store is unavailable for this workspace" };
+    const resolveStore = async () => {
+      // The scoped bus owns this request, not the extension-supplied context.
+      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
+      if (!store || !state.externalId) return { reason: "Decision store is unavailable for this workspace" };
+      return { store: new DecisionStore(store.mesh, { ...store.identity, sessionId: state.externalId }) };
     };
     state.eventBus.on(FABRIC_DECISIONS_CAPABILITY_EVENT, (req) => {
       void answerFabricDecisionsCapability(req as FabricDecisionsCapabilityRequestV1, resolveStore);
@@ -1568,7 +1573,7 @@ export async function createPiExtensionBridge(
 
   const ensureDecisionFeed = (state: ConversationBridgeState): void => {
     if (state.decisionFeed) return;
-    const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
+    const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
     if (!store) return;
     const feed = new DecisionChangeFeed(
       store.mesh,
@@ -1623,6 +1628,7 @@ export async function createPiExtensionBridge(
     ctx: ExtensionContext,
     store: DecisionStore,
     requestedId: string | undefined,
+    automatic?: { holder: string; signal: AbortSignal },
   ): Promise<void> => {
     const [{ openFabricDecisions }, { loadFabricConfig }] = await Promise.all([
       import("../decisions/command.js"),
@@ -1630,8 +1636,9 @@ export async function createPiExtensionBridge(
     ]);
     const config = loadFabricConfig({ cwd: state.cwd, agentDir: options.agentDir, projectTrusted: false });
     const renderers = state.questionRenderers.active(config.ui.questionRenderers === true);
-    const present = renderers ? presentOnClient(state, "decisions-command") : undefined;
-    await openFabricDecisions(store.mesh, ctx, requestedId, renderers, present);
+    const surface = automatic?.holder === "root" ? "child-question" : "decisions-command";
+    const present = renderers ? presentOnClient(state, surface) : undefined;
+    await openFabricDecisions(store.mesh, ctx, requestedId, renderers, present, automatic);
   };
 
   const evictConversation = async (conversationId: ConversationId): Promise<void> => {
@@ -1665,6 +1672,8 @@ export async function createPiExtensionBridge(
       existing.lastAccessedAt = Date.now();
       if (meta?.cwd) existing.cwd = meta.cwd;
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
+      if (meta) existing.externalId = meta.externalId;
+      if (meta?.meshRoot) existing.meshRoot = meta.meshRoot;
       return existing;
     }
 
@@ -1680,6 +1689,8 @@ export async function createPiExtensionBridge(
       conversationId,
       cwd: meta?.cwd ?? options.defaultCwd,
       ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
+      ...(meta ? { externalId: meta.externalId } : {}),
+      ...(meta?.meshRoot ? { meshRoot: meta.meshRoot } : {}),
       ...(meta?.name ? { sessionName: meta.name } : {}),
       eventBus: createMiniEventBus((channel) => {
         if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
@@ -2612,6 +2623,14 @@ export async function createPiExtensionBridge(
       ...discoveredCommands.values(),
       ...(options.resolveDecisionStore && !discoveredCommands.has("fabric") ? [FABRIC_DECISIONS_COMMAND] : []),
     ],
+    presentDecision: async (conversationId, meta, id, holder, signal, context) => {
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
+      if (!store || signal.aborted) return;
+      await openDecisionsCommand(state, makeExtensionContext(state, meta), store, id, {
+        holder, signal: AbortSignal.any([signal, state.abortController.signal]),
+      });
+    },
     runCommand: async (conversationId, meta, name, args, context) => {
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
       let command: RegisteredCommand | undefined;
@@ -2625,7 +2644,7 @@ export async function createPiExtensionBridge(
       // Fabric itself is not a bridged extension here, so the daemon serves
       // `/fabric decisions [id]` for the attached client.
       const decisions = command || name !== "fabric" ? undefined : parseFabricDecisionsArgs(args);
-      const decisionStore = decisions ? options.resolveDecisionStore?.(state.cwd, state.projectRoot) : undefined;
+      const decisionStore = decisions ? options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot) : undefined;
       if (!command && !decisionStore) return { handled: false };
       const notifications: string[] = [];
       const baseCtx = makeExtensionContext(state, meta);
@@ -3010,7 +3029,7 @@ export async function createPiExtensionBridge(
     },
     routeChildQuestion: async (conversationId, meta, request, routeOptions, context) => {
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
-      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
+      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
       const renderers = state.questionRenderers.active(routeOptions.questionRenderers);
       const present = renderers ? presentOnClient(state, "child-question") : undefined;
       return routeChildQuestion(request, {

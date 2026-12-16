@@ -1,0 +1,99 @@
+import type { FabricDecisionRecordV1 } from "../protocol.js";
+import { DECISION_PREFIX, isDecisionRecord, type DecisionStore } from "./store.js";
+
+export type QuestionOrigin = FabricDecisionRecordV1["raisedBy"];
+export type QuestionTarget = { sessionId: string; signal: AbortSignal };
+
+// Only a user hop, or a routed child dialog held for the root, is a human
+// prompt. A supervisor's root hop still belongs to the supervising program.
+export const humanQuestion = (record: FabricDecisionRecordV1): boolean =>
+  record.status === "open" && record.kind === "question" &&
+  (record.holder === "user" || (record.holder === "root" && !!record.raisedBy?.runId && !record.escalation));
+
+/** One lane per interactive session. A held wait never occupies the lane. */
+export class QuestionLanes {
+  readonly #tails = new Map<string, Promise<void>>();
+  readonly #pending = new Set<string>();
+
+  async run<T>(session: string, id: string | undefined, show: () => Promise<T>): Promise<T | undefined> {
+    if (id && this.#pending.has(id)) return undefined;
+    if (id) this.#pending.add(id);
+    const next = (this.#tails.get(session) ?? Promise.resolve()).then(show);
+    const tail = next.then(() => {}, () => {});
+    this.#tails.set(session, tail);
+    try {
+      return await next;
+    } finally {
+      if (id) this.#pending.delete(id);
+      if (this.#tails.get(session) === tail) this.#tails.delete(session);
+    }
+  }
+}
+
+/** Driven by decision wake hints and attachment changes, never an inbox poll. */
+export class QuestionInbox {
+  readonly lanes = new QuestionLanes();
+  readonly #offered = new Map<string, string>();
+  readonly #deadlines = new Map<string, ReturnType<typeof setTimeout>>();
+  #closed = false;
+
+  constructor(
+    readonly store: DecisionStore,
+    readonly target: (origin: QuestionOrigin) => QuestionTarget | undefined,
+    readonly present: (target: QuestionTarget, id: string, holder: string) => Promise<void>,
+  ) {}
+
+  recover(): void {
+    for (const entry of this.store.mesh.listAll(DECISION_PREFIX)) {
+      if (isDecisionRecord(entry.value) && entry.value.status === "open") this.changed(entry.value);
+    }
+  }
+
+  changed(record: FabricDecisionRecordV1): void {
+    if (this.#closed || record.kind !== "question" || !record.raisedBy) return;
+    const { id, holder } = record;
+    clearTimeout(this.#deadlines.get(id));
+    this.#deadlines.delete(id);
+    if (record.status !== "open") {
+      this.#offered.delete(id);
+      return;
+    }
+    const owner = this.target(record.raisedBy);
+    if (!owner) return;
+    if (!humanQuestion(record)) {
+      // Deadlines are lazy. Wake only this owned record at its next hop.
+      if (record.escalation && record.deadline !== undefined) {
+        const timer = setTimeout(() => {
+          void this.store.get(id).then((current) => { if (current) this.changed(current); }).catch(() => undefined);
+        }, Math.min(2_147_483_647, Math.max(1, record.deadline - Date.now())));
+        timer.unref();
+        this.#deadlines.set(id, timer);
+      }
+      return;
+    }
+    if (this.#offered.has(id)) return;
+    this.#offered.set(id, holder);
+    const show = async () => {
+      const current = await this.store.get(id);
+      if (!current || !humanQuestion(current) || current.holder !== holder) return;
+      const target = this.target(current.raisedBy);
+      if (!target || target.signal !== owner.signal || owner.signal.aborted) return;
+      await this.present(owner, id, holder);
+    };
+    void this.lanes.run(owner.sessionId, id, show).catch(() => undefined).finally(() => {
+      if (this.#closed || !this.#offered.has(id)) return;
+      const next = this.target(record.raisedBy);
+      if (owner.signal.aborted || next?.signal !== owner.signal) {
+        this.#offered.delete(id);
+        if (next) this.changed(record);
+      }
+    });
+  }
+
+  close(): void {
+    this.#closed = true;
+    for (const timer of this.#deadlines.values()) clearTimeout(timer);
+    this.#deadlines.clear();
+    this.#offered.clear();
+  }
+}

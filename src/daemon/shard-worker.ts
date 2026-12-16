@@ -180,6 +180,17 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       case "conversation.syncUiState":
         await shard.syncUiClientState(params as DaemonSyncUiClientStateParams);
         return { ok: true };
+      case "conversation.presentDecision": {
+        const p = params as { conversationId: string; id: string; holder: string; questionId: string };
+        const controller = new AbortController();
+        childQuestions.set(p.questionId, controller);
+        try {
+          await shard.presentDecision(p.conversationId, p.id, p.holder, controller.signal);
+          return { ok: true };
+        } finally {
+          childQuestions.delete(p.questionId);
+        }
+      }
       case "conversation.childQuestion": {
         const p = params as {
           questionId: string;

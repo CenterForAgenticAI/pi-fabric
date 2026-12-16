@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { MeshIdentity, MeshStore } from "../mesh/store.js";
 import { renderDecision, terminalOperator, watchDecision } from "./render.js";
+import { humanQuestion } from "./presentation.js";
 import type { FabricQuestionRenderers } from "../fabric-state.js";
 import type { FabricQuestionPresentV1 } from "../protocol.js";
 import { decisionHopLabel, DecisionStore, type DecisionRecord } from "./store.js";
@@ -41,8 +42,16 @@ export const openFabricDecisions = async (
   renderers?: FabricQuestionRenderers,
   /** Client-terminal presentation for renderers when `context.ui` has no terminal (daemon `ctx.mode` "rpc"). */
   present?: FabricQuestionPresentV1,
+  automatic?: { holder: string; signal: AbortSignal },
 ): Promise<void> => {
   const store = new DecisionStore(mesh, humanDecisionIdentity());
+  if (automatic) {
+    if (!requestedId || !context.hasUI || automatic.signal.aborted || !renderers) return;
+    const record = await store.get(requestedId);
+    if (!record || !humanQuestion(record) || record.holder !== automatic.holder || automatic.signal.aborted) return;
+    await promptDecision(store, context, record, renderers, present, automatic.signal);
+    return;
+  }
   const open = await store.list({ status: "open", limit: 200 });
   if (!context.hasUI) {
     context.ui.notify(open.length ? open.map(summary).join("\n") : "No open Fabric decisions", "info");
@@ -62,15 +71,28 @@ export const openFabricDecisions = async (
     record = open[labels.indexOf(picked)];
     if (!record) return;
   }
+  const current = await store.get(record.id);
+  if (current?.status !== "open" || current.holder !== record.holder) return;
+  await promptDecision(store, context, current, renderers, present);
+};
+
+const promptDecision = async (
+  store: DecisionStore,
+  context: ExtensionContext,
+  record: DecisionRecord,
+  renderers?: FabricQuestionRenderers,
+  present?: FabricQuestionPresentV1,
+  automatic?: AbortSignal,
+): Promise<void> => {
   const prompt = [record.title, record.body].filter(Boolean).join("\n\n");
   const by = { answeredBy: terminalOperator(), via: "tui" };
   try {
     if (renderers) {
-      const watch = watchDecision(store, record.id);
+      const watch = watchDecision(store, record.id, automatic, record.holder);
       try {
         const rendered = await renderDecision({
           renderers,
-          surface: "decisions-command",
+          surface: automatic && record.holder === "root" ? "child-question" : "decisions-command",
           ui: context.ui,
           ...(present ? { present } : {}),
           store,
@@ -83,7 +105,7 @@ export const openFabricDecisions = async (
           return;
         }
         // Dismissed leaves the decision open; fallback shows Fabric's own dialog.
-        if (rendered.kind !== "fallback") return;
+        if (automatic || rendered.kind !== "fallback") return;
       } finally {
         watch.stop();
       }

@@ -373,7 +373,6 @@ export class DaemonShard {
     }
 
     const meshStores = new Map<string, MeshStore>();
-    const decisionStores = new Map<string, DecisionStore>();
     const getMeshForRoot = (root: string): MeshStore => {
       let store = meshStores.get(root);
       if (!store) {
@@ -386,15 +385,10 @@ export class DaemonShard {
       const root = meta.meshRoot ?? path.join(meta.projectRoot ?? meta.cwd, ".pi", "fabric", "mesh");
       return getMeshForRoot(root);
     };
-    const resolveDecisionStore = (cwd: string, projectRoot?: string): DecisionStore => {
-      const root = path.join(projectRoot ?? cwd, ".pi", "fabric", "mesh");
-      let store = decisionStores.get(root);
-      if (!store) {
-        store = new DecisionStore(getMeshForRoot(root), { id: "daemon", name: "daemon", kind: "main" });
-        decisionStores.set(root, store);
-      }
-      return store;
-    };
+    const resolveDecisionStore = (cwd: string, projectRoot?: string, meshRoot?: string): DecisionStore =>
+      new DecisionStore(getMeshForRoot(meshRoot ?? path.join(projectRoot ?? cwd, ".pi", "fabric", "mesh")), {
+        id: "daemon", name: "daemon", kind: "main",
+      });
 
     const meshIdentity = (meta: DaemonConversationMeta) => ({
       id: meta.externalId,
@@ -1575,6 +1569,12 @@ export class DaemonShard {
     return this.#piBridge.runCommand(conversation.id, meta, name, args, BACKGROUND_CONTEXT);
   }
 
+  async presentDecision(externalId: string, id: string, holder: string, signal: AbortSignal): Promise<void> {
+    if (!this.#piBridge || signal.aborted) return;
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    if (meta.piExtensionsEnabled === false || !this.#interactiveUiConversations.has(externalId)) return;
+    await this.#piBridge.presentDecision(conversation.id, meta, id, holder, signal, BACKGROUND_CONTEXT);
+  }
   listShortcuts(): DaemonShortcutInfo[] {
     return this.#piBridge?.listShortcuts() ?? [];
   }
