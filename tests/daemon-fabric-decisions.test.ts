@@ -3,6 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxProvider } from "@earendil-works/pi-ai";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { ConversationId } from "@earendil-works/pi-durable";
+import { createPiExtensionBridge, type PiExtensionBridgeOptions } from "../src/daemon/pi-extension-bridge.js";
 import { FabricDaemonClient } from "../src/daemon/client.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 import type { DaemonQuestionPresentationRequest, DaemonUiPromptRequest } from "../src/daemon/protocol.js";
@@ -131,6 +134,110 @@ const attachClient = async (client: FabricDaemonClient, conversationId: string, 
   );
   return { requests, prompts };
 };
+
+describe("bridge question delivery", () => {
+  const setupBridge = async (deliver: NonNullable<PiExtensionBridgeOptions["onQuestionPresentation"]>) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "pf-bridge-questions-"));
+    roots.push(cwd);
+    fs.writeFileSync(path.join(cwd, "fabric.json"), JSON.stringify({ ui: { questionRenderers: true } }));
+    const store = new DecisionStore(new MeshStore(path.join(cwd, "mesh"), 256 * 1024, 1_000), {
+      id: "test-agent", name: "test-agent", kind: "agent",
+    });
+    const presented: Presented[] = [];
+    const bridge = await createPiExtensionBridge({
+      agentDir: cwd, defaultCwd: cwd, models: createModels(), builtInTools: new Map(), discoverFromSettings: false,
+      hasInteractiveUi: () => true, resolveDecisionStore: () => store, onQuestionPresentation: deliver,
+      piExtensionFactories: [
+        { name: "renderer", factory: presentingRenderer(presented) },
+        {
+          name: "abort",
+          factory: (pi) => {
+            pi.registerCommand("stop", { description: "Abort turn", handler: async (_, ctx) => ctx.abort() });
+          },
+        },
+      ],
+    });
+    cleanups.push(() => bridge.close());
+    const id = 1 as ConversationId;
+    const meta = {
+      externalId: "live", kind: "session", name: "live", cwd, fullCodeMode: true,
+      recursive: false, approvalMode: "allow", createdAt: Date.now(),
+    } as const;
+    const offer = async () => {
+      const record = await store.raise({ title: "Ship?", holder: "user", options: [{ id: "yes", label: "Yes" }] });
+      await bridge.presentDecision(id, meta, record.id, "user", new AbortController().signal, BACKGROUND_CONTEXT);
+    };
+    return {
+      presented, offer,
+      stop: () => bridge.runCommand(id, meta, "stop", "", BACKGROUND_CONTEXT),
+      evict: () => bridge.evictConversation(id),
+    };
+  };
+
+  it("withdraws an interrupted delivery as unavailable and presents the next question after ctx.abort()", async () => {
+    const signals: AbortSignal[] = [];
+    const { offer, stop, presented } = await setupBridge(async (_, __, ___, signal) => {
+      signals.push(signal);
+      if (signals.length === 1) {
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        return { status: "cancelled" };
+      }
+      return { status: "dismissed" };
+    });
+    const pending = offer();
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    await stop();
+    await pending;
+    expect(signals[0]!.aborted).toBe(true);
+    await offer();
+    expect(presented.map(({ result }) => result.status)).toEqual(["unavailable", "dismissed"]);
+  });
+
+  it("rejects invalid data and copies only wire fields before delivery to a process shard", async () => {
+    const deliveries: string[] = [];
+    const { offer, presented } = await setupBridge(async (_, __, presentation) => {
+      deliveries.push(JSON.stringify(presentation));
+      return { status: "dismissed" };
+    });
+    await offer();
+    const present = presented[0]!.input.present!;
+    const signal = new AbortController().signal;
+    const question = { id: "q", question: "Ship?", options: [{ label: "Yes" }] };
+    const invalid = { ...question, options: [{ label: "bad\nlabel" }] };
+    await expect(present({ version: 1, questions: [invalid] }, { signal })).resolves.toMatchObject({ status: "unavailable" });
+    expect(deliveries).toHaveLength(1);
+    const circular = { ...question, extension: {} };
+    circular.extension = circular;
+    await expect(present({ version: 1, questions: [circular] }, { signal })).resolves.toEqual({ status: "dismissed" });
+    expect(JSON.parse(deliveries[1]!)).toEqual({ version: 1, questions: [question] });
+  });
+
+  it("distinguishes renderer cancellation from eviction before and during delivery", async () => {
+    const signals: AbortSignal[] = [];
+    const { offer, presented, evict } = await setupBridge(async (_, __, ___, signal) => {
+      signals.push(signal);
+      if (signals.length > 1) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { status: "dismissed" };
+    });
+    await offer();
+    const present = presented[0]!.input.present!;
+    const show = (signal: AbortSignal) => present(
+      { version: 1, questions: [{ id: "q", question: "Ship?", options: [{ label: "Yes" }] }] },
+      { signal },
+    );
+    const renderer = new AbortController();
+    const cancelled = show(renderer.signal);
+    renderer.abort();
+    await expect(cancelled).resolves.toEqual({ status: "cancelled" });
+    await expect(show(renderer.signal)).resolves.toEqual({ status: "cancelled" });
+    const live = new AbortController().signal;
+    const interrupted = show(live);
+    await evict();
+    await expect(interrupted).resolves.toMatchObject({ status: "unavailable" });
+    await expect(show(live)).resolves.toMatchObject({ status: "unavailable" });
+    expect(signals).toHaveLength(3);
+  });
+});
 
 describe("/fabric decisions in a daemon conversation", () => {
   it("routes a nested extension request to the nearest attached ancestor, never a project peer", async () => {

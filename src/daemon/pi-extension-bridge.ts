@@ -88,6 +88,7 @@ import type {
   DaemonUiPromptKind,
   DaemonUiPromptResult,
 } from "./protocol.js";
+import { parseFabricQuestionPresentationV1 } from "./question-presentation.js";
 
 export const PI_EXTENSION_BRIDGE_NAME = "fabric-pi-extension-bridge";
 export const PI_PROVIDER_BRIDGE_NAME = "fabric-pi-provider-bridge";
@@ -476,6 +477,7 @@ interface ConversationBridgeState {
   idleWaiters: Set<() => void>;
   lastAccessedAt: number;
   abortController: AbortController;
+  questionController: AbortController;
   decisionFeed?: DecisionChangeFeed;
   decisionFeedStop?: () => void;
   /** Renderers this conversation's extensions registered over `pi-fabric:question-renderer:register:v1`. */
@@ -1500,7 +1502,14 @@ export async function createPiExtensionBridge(
       isIdle: () => !(state?.runActive ?? false),
       isProjectTrusted: () => false,
       signal: signal ?? state?.abortController.signal,
-      abort: () => state?.abortController.abort(),
+      abort: () => {
+        if (!state) return;
+        // Withdraw current questions without disabling later offers on this conversation.
+        const questions = state.questionController;
+        if (convStates.get(state.conversationId) === state) state.questionController = new AbortController();
+        questions.abort();
+        state.abortController.abort();
+      },
       hasPendingMessages: () => (state?.pendingUserMessages.length ?? 0) > 0,
       shutdown: () => {},
       getContextUsage: () => state?.lastContextUsage,
@@ -1610,13 +1619,23 @@ export async function createPiExtensionBridge(
   ): FabricQuestionPresentV1 | undefined => {
     const deliver = options.onQuestionPresentation;
     if (!deliver) return undefined;
-    return async (presentation, presentOptions) => {
-      const signal = AbortSignal.any([presentOptions.signal, state.abortController.signal]);
-      if (signal.aborted) return { status: "cancelled" };
+    const conversation = state.questionController.signal;
+    return async (value, { signal: renderer }) => {
+      const interrupted = (): FabricQuestionPresentationResultV1 | undefined => {
+        if (conversation.aborted) return { status: "unavailable", reason: "conversation interrupted" };
+        if (renderer.aborted) return { status: "cancelled" };
+        return undefined;
+      };
+      const stopped = interrupted();
+      if (stopped) return stopped;
       try {
-        return await deliver(state.conversationId, surface, presentation, signal);
+        // A process shard must not send renderer-owned objects over IPC.
+        const presentation = parseFabricQuestionPresentationV1(value);
+        if (!presentation) return { status: "unavailable", reason: "invalid question presentation" };
+        const result = await deliver(state.conversationId, surface, presentation, AbortSignal.any([renderer, conversation]));
+        return interrupted() ?? result;
       } catch (error) {
-        return { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+        return interrupted() ?? { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
       }
     };
   };
@@ -1645,6 +1664,7 @@ export async function createPiExtensionBridge(
     const state = convStates.get(conversationId);
     if (!state) return;
     convStates.delete(conversationId);
+    state.questionController.abort();
     state.decisionFeedStop?.();
     const ctx = makeExtensionContext(state, undefined);
     for (const inst of state.instances) {
@@ -1709,6 +1729,7 @@ export async function createPiExtensionBridge(
       idleWaiters: new Set(),
       lastAccessedAt: Date.now(),
       abortController: new AbortController(),
+      questionController: new AbortController(),
       questionRenderers: new FabricQuestionRenderers(),
       sessionStartEmitted: false,
     };
@@ -2628,7 +2649,7 @@ export async function createPiExtensionBridge(
       const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
       if (!store || signal.aborted) return;
       await openDecisionsCommand(state, makeExtensionContext(state, meta), store, id, {
-        holder, signal: AbortSignal.any([signal, state.abortController.signal]),
+        holder, signal: AbortSignal.any([signal, state.questionController.signal]),
       });
     },
     runCommand: async (conversationId, meta, name, args, context) => {
