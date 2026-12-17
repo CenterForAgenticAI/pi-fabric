@@ -2,11 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import type { FabricWritePolicy } from "../agents/child-env.js";
+import { readOnlyToolsFromCaptureRisks, type FabricWritePolicy } from "../agents/child-env.js";
+import { loadFabricConfig } from "../config.js";
 import { FabricDaemonClient, type DaemonClientOptions } from "../daemon/client.js";
-import type {
-  DaemonConversationSummary,
-  DaemonCreateConversationParams,
+import {
+  resolveDaemonPaths,
+  type DaemonConversationSummary,
+  type DaemonCreateConversationParams,
 } from "../daemon/protocol.js";
 import type { FabricThinking } from "../thinking.js";
 
@@ -54,6 +56,7 @@ export interface JsonRpcResponse {
 export interface DelegateMcpOptions {
   getClient: () => Promise<FabricDaemonClient>;
   defaultCwd?: string;
+  agentDir?: string;
   version?: string;
   signal?: AbortSignal;
 }
@@ -431,10 +434,19 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
 
           let writePolicy: FabricWritePolicy | undefined;
           if (readOnly || (writableRoots && writableRoots.length > 0)) {
+            let readOnlyTools: string[] | undefined;
+            try {
+              const paths = resolveDaemonPaths(options.agentDir ? { agentDir: options.agentDir } : {});
+              const config = loadFabricConfig({ cwd, agentDir: paths.agentDir, projectTrusted: false });
+              readOnlyTools = readOnlyToolsFromCaptureRisks(config.capture.risks);
+            } catch {
+              // Missing/unreadable config falls back cleanly to built-in READ_ONLY_TOOLS.
+            }
             writePolicy = {
               readOnly,
               writableRoots: readOnly ? [] : (writableRoots ?? []),
               shell: readOnly ? "deny" : "unconfined",
+              ...(readOnlyTools ? { readOnlyTools } : {}),
             };
           }
 
@@ -748,6 +760,7 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
   const handleMessage = createDelegateMcpHandler({
     getClient,
     defaultCwd: process.cwd(),
+    ...(parsed.daemonOptions.agentDir ? { agentDir: parsed.daemonOptions.agentDir } : {}),
     signal: shutdown.signal,
   });
 
