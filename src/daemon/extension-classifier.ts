@@ -89,6 +89,87 @@ const isFabricSpec = (spec: string, pkgName?: string): boolean => {
   );
 };
 
+interface ExtensionPackageManifest {
+  name?: string;
+  keywords?: unknown;
+  pi?: {
+    extensions?: string[];
+    durableExtensions?: string[];
+    headless?: boolean;
+    daemonBridge?: boolean;
+  };
+}
+
+const HEADLESS_EXCLUDED_PACKAGE_NAMES = new Set([
+  "pi-antigravity-thin-client",
+  "pi-agy",
+]);
+
+const HEADLESS_EXCLUDED_SPEC_RE =
+  /(?:^|[/:])(?:pi-antigravity-thin-client|pi-agy)(?:$|[/@#]|\.(?:ts|tsx|js|mjs|cjs|git)$)/;
+
+const isHeadlessExcludedManifest = (pkg: ExtensionPackageManifest | undefined): boolean => {
+  if (!pkg) return false;
+  if (pkg.pi?.headless === false || pkg.pi?.daemonBridge === false) return true;
+  if (typeof pkg.name === "string") {
+    const unscoped = pkg.name.trim().toLowerCase().replace(/^@[^/]+\//, "");
+    if (HEADLESS_EXCLUDED_PACKAGE_NAMES.has(unscoped)) return true;
+  }
+  if (Array.isArray(pkg.keywords)) {
+    const keywords = new Set(
+      pkg.keywords
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim().toLowerCase()),
+    );
+    if (keywords.has("acp") && keywords.has("thin-client")) return true;
+  }
+  return false;
+};
+
+const readNearestPackageManifest = (targetPath: string | undefined): ExtensionPackageManifest | undefined => {
+  if (!targetPath) return undefined;
+  let dir: string;
+  try {
+    dir = fs.statSync(targetPath).isDirectory() ? targetPath : path.dirname(targetPath);
+  } catch {
+    dir = path.dirname(targetPath);
+  }
+  for (let depth = 0; depth < 5; depth++) {
+    const candidate = path.join(dir, "package.json");
+    if (fs.existsSync(candidate)) {
+      try {
+        return JSON.parse(fs.readFileSync(candidate, "utf8")) as ExtensionPackageManifest;
+      } catch {
+        return undefined;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
+};
+
+/**
+ * True for interactive-only ACP thin-client extensions (such as
+ * `pi-antigravity-thin-client` and `pi-agy`, packages tagged with both `acp`
+ * and `thin-client` keywords, or packages opting out via `pi.headless: false`
+ * / `pi.daemonBridge: false`) that must never bridge into headless `pi-fabricd`.
+ */
+export function isHeadlessExcludedExtension(
+  spec: string,
+  resolvedPath?: string,
+  pkg?: ExtensionPackageManifest,
+): boolean {
+  const candidates = resolvedPath ? [spec, resolvedPath] : [spec];
+  for (const raw of candidates) {
+    const normalized = raw.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+    if (HEADLESS_EXCLUDED_SPEC_RE.test(normalized)) return true;
+  }
+  const manifest = pkg ?? readNearestPackageManifest(resolvedPath);
+  return isHeadlessExcludedManifest(manifest);
+}
+
 interface SettingsSpec {
   spec: string;
   baseDir: string;
@@ -241,6 +322,22 @@ function scanExtensionTarget(spec: string, resolvedPath: string | undefined): Ca
       },
     };
   }
+  if (isHeadlessExcludedExtension(spec, resolvedPath)) {
+    return {
+      mtimeMs: 0,
+      piEntryPaths: [],
+      durableEntryPaths: [],
+      capabilities: {
+        isFabric: false,
+        hasDurableExport: false,
+        loadFailed: false,
+        registersProvider: false,
+        hasRuntimeHooks: false,
+        hasCustomTools: false,
+        hasCustomTuiRenderer: true,
+      },
+    };
+  }
   if (!resolvedPath) {
     return {
       mtimeMs: 0,
@@ -293,10 +390,10 @@ function scanExtensionTarget(spec: string, resolvedPath: string | undefined): Ca
     return cached;
   }
 
-  let pkg: { name?: string; pi?: { extensions?: string[]; durableExtensions?: string[] } } | undefined;
+  let pkg: ExtensionPackageManifest | undefined;
   if (pkgPath && fs.existsSync(pkgPath)) {
     try {
-      pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as typeof pkg;
+      pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as ExtensionPackageManifest;
     } catch {
       return {
         mtimeMs,
@@ -313,6 +410,25 @@ function scanExtensionTarget(spec: string, resolvedPath: string | undefined): Ca
         },
       };
     }
+  }
+
+  if (isHeadlessExcludedExtension(resolvedPath, resolvedPath, pkg)) {
+    const result: CachedScan = {
+      mtimeMs,
+      piEntryPaths: [],
+      durableEntryPaths: [],
+      capabilities: {
+        isFabric: false,
+        hasDurableExport: false,
+        loadFailed: false,
+        registersProvider: false,
+        hasRuntimeHooks: false,
+        hasCustomTools: false,
+        hasCustomTuiRenderer: true,
+      },
+    };
+    scanCache.set(resolvedPath, result);
+    return result;
   }
 
   if (isFabricSpec(resolvedPath, pkg?.name)) {
