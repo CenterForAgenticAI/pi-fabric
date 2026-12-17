@@ -1,3 +1,4 @@
+import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
 import { DaemonShard } from "./shard.js";
 import type {
   DaemonAnswerApprovalParams,
@@ -24,11 +25,11 @@ export interface ShardWorkerConfig {
 
 type ParentToShardMessage =
   | { type: "rpc"; id: number; method: string; params?: unknown }
-  | { type: "bridge_res"; id: number; ok: boolean; result?: unknown; error?: string };
+  | { type: "bridge_res"; id: number; ok: boolean; result?: unknown; error?: string; refusal?: boolean };
 
 type ShardToParentMessage =
   | { type: "ready"; shardId: number; pid: number }
-  | { type: "rpc_res"; id: number; ok: boolean; result?: unknown; error?: string }
+  | { type: "rpc_res"; id: number; ok: boolean; result?: unknown; error?: string; refusal?: boolean }
   | { type: "bridge_req"; id: number; method: string; params?: unknown }
   | { type: "event"; event: Record<string, unknown> };
 
@@ -177,13 +178,23 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       if (!pending) return;
       pendingBridge.delete(message.id);
       if (message.ok) pending.resolve(message.result);
-      else pending.reject(new Error(message.error ?? "Coordinator bridge failed"));
+      else {
+        const text = message.error ?? "Coordinator bridge failed";
+        pending.reject(message.refusal ? new FabricDurableRefusal(text) : new Error(text));
+      }
       return;
     }
     if (message.type === "rpc") {
       void dispatch(message.method, message.params).then(
         (result) => send({ type: "rpc_res", id: message.id, ok: true, result }),
-        (error) => send({ type: "rpc_res", id: message.id, ok: false, error: error instanceof Error ? error.message : String(error) }),
+        (error) =>
+          send({
+            type: "rpc_res",
+            id: message.id,
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+            ...(isFabricDurableRefusal(error) ? { refusal: true } : {}),
+          }),
       );
     }
   });
