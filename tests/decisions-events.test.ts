@@ -28,10 +28,10 @@ const main: MeshIdentity = { id: "session:main", name: "main", kind: "main", ses
 const human = { answeredBy: "alice", via: "cli" };
 const context = {} as ExtensionContext;
 
-const decisionStore = (): DecisionStore => {
+const decisionStore = (identity: MeshIdentity = main): DecisionStore => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-decision-events-"));
   roots.push(root);
-  return new DecisionStore(new MeshStore(root, 64 * 1024, 500), main);
+  return new DecisionStore(new MeshStore(root, 64 * 1024, 500), identity);
 };
 
 afterEach(() => {
@@ -152,6 +152,18 @@ describe("decisions event channel", () => {
     expect(open.raisedBy).toEqual({ participantId: "extension:@acme/ask-tool", sessionId: "main" });
     controller.abort();
     await pending.result;
+  });
+
+  it("keeps the extension and managed run on a question until the caller cancels", async () => {
+    const store = decisionStore({ id: "run-child", name: "child", kind: "agent", sessionId: "child" });
+    const controller = new AbortController();
+    const pending = ask({ title: "Name?" }, async () => ({ store }), { signal: controller.signal, source: "ask-tool" });
+    const id = await pending.raised;
+    const open = await stored(store, id);
+    controller.abort();
+    await expect(pending.result).resolves.toMatchObject({ ok: false, id });
+    expect(open.raisedBy).toEqual({ participantId: "extension:ask-tool", runId: "run-child", sessionId: "child" });
+    expect((await stored(store, id)).status).toBe("cancelled");
   });
 
   it("records the session as the raiser when no source is given", async () => {
