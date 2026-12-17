@@ -17,7 +17,11 @@ const managers: AgentManager[] = [];
 const roots: string[] = [];
 const pids: number[] = [];
 
-const manager = (root: string, durableWorkerRecovery: boolean): AgentManager => {
+const manager = (
+  root: string,
+  durableWorkerRecovery: boolean,
+  options: ConstructorParameters<typeof AgentManager>[2] = {},
+): AgentManager => {
   const created = new AgentManager(
     process.cwd(),
     {
@@ -28,7 +32,7 @@ const manager = (root: string, durableWorkerRecovery: boolean): AgentManager => 
       sessionExport: false,
       durableWorkerRecovery,
     },
-    { workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: root },
+    { workerPath: path.resolve("tests/fixtures/fake-worker.mjs"), runRoot: root, ...options },
   );
   managers.push(created);
   return created;
@@ -411,6 +415,51 @@ describe.skipIf(process.platform === "win32")("pi-durable worker recovery after 
       expect(JSON.parse(argument(freshRecovery.launch.workerArguments, "tools")!)).not.toContain("fabric_exec");
       fs.writeFileSync(path.join(freshDirectory, "release"), "");
       expect((await second.wait(fresh.id)).status).toBe("completed");
+    }
+  }, 30_000);
+
+  it.each([
+    { label: "revoked", next: [] as string[], allowed: false },
+    { label: "unchanged", next: ["context_recall"], allowed: true },
+  ])("checks operator-declared readOnlyTools recovery authority ($label)", async ({ next, allowed }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-worker-recovery-ro-"));
+    roots.push(root);
+    vi.stubEnv("PI_FABRIC_DEPTH", "0");
+    const first = manager(root, true, { readOnlyTools: () => ["context_recall"] });
+    const handle = await first.spawn({
+      task: "REATTACH",
+      runner: "pi-durable",
+      residency: "durable",
+      extensions: false,
+      readOnly: true,
+    });
+    const runDirectory = path.join(root, handle.id);
+    await until(() => readStatus(runDirectory)?.status === "running", "the first attempt to start");
+    const recovery = readWorkerRecovery(runDirectory)!;
+    pids.push(recovery.pid);
+    expect(JSON.parse(argument(recovery.launch.workerArguments, "write-policy")!)).toMatchObject({
+      readOnly: true,
+      readOnlyTools: ["context_recall"],
+    });
+    await first.close();
+    await killWorker(recovery.pid);
+
+    const second = manager(root, true, { readOnlyTools: () => next });
+    const recovered = await second.recoverWorkerRuns();
+    const relaunched = readWorkerRecovery(runDirectory);
+    if (relaunched && relaunched.pid !== recovery.pid) pids.push(relaunched.pid);
+    expect(recovered).toEqual(allowed ? [handle.id] : []);
+    if (allowed) {
+      expect(JSON.parse(argument(relaunched!.launch.workerArguments, "write-policy")!)).toMatchObject({
+        readOnly: true,
+        readOnlyTools: ["context_recall"],
+      });
+      fs.writeFileSync(path.join(runDirectory, "release"), "");
+      expect((await second.wait(handle.id)).status).toBe("completed");
+    } else {
+      expect(readStatus(runDirectory)).toMatchObject({ status: "failed", outcome: "indeterminate" });
+      expect(attempts(runDirectory)).toBe("1");
+      expect(relaunched).toBeUndefined();
     }
   }, 30_000);
 
