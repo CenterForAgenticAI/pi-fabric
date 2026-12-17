@@ -11,6 +11,7 @@ import {
   releaseShortLock,
   tryAcquireShortLock,
 } from "../core/atomic-write.js";
+import { stripPaneAttachmentEnv } from "../core/pane-env.js";
 import { resolveScriptRuntime } from "../agents/transports/process-utils.js";
 import {
   DAEMON_PROTOCOL_VERSION,
@@ -261,6 +262,7 @@ export class FabricDaemonClient {
         detached: true,
         stdio: ["ignore", logFd, logFd],
         windowsHide: true,
+        env: stripPaneAttachmentEnv(process.env),
       });
     } finally {
       fs.closeSync(logFd);
