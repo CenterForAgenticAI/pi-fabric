@@ -3215,7 +3215,8 @@ export class AgentManager {
           previous.status !== record.status ||
           previous.currentTool !== record.currentTool ||
           previous.blockedOn?.since !== record.blockedOn?.since ||
-          previous.blockedOn?.decisionId !== record.blockedOn?.decisionId
+          previous.blockedOn?.decisionId !== record.blockedOn?.decisionId ||
+          previous.blockedOn?.externalQuestion?.requestId !== record.blockedOn?.externalQuestion?.requestId
         ) {
           managed.latestUiRecord = compactUiRecord(record);
           this.#invalidateUiList();
