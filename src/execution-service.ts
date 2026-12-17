@@ -23,7 +23,7 @@ import {
   type FabricAssessmentTraceV1,
 } from "./audit/assessment.js";
 import type { CapturedToolCatalog } from "./capture/catalog.js";
-import { isPiShellRef, PI_CORE_TOOL_NAME_SET } from "./core/pi-tools.js";
+import { isCodemodeScriptGuideline, isPiShellRef, PI_CORE_TOOL_NAME_SET } from "./core/pi-tools.js";
 import { piBashExitMetadata } from "./core/pi-bash-error.js";
 import { normalizePiArguments } from "./core/pi-arguments.js";
 import { pythonErrorRecoveryHint } from "./runtime/python-error-guidance.js";
@@ -1664,7 +1664,20 @@ export class FabricExecutionService {
                   setStage("guard");
                   guardFullCodeRef(targetRef);
                   setStage("resolve");
-                  return this.registry.describe(targetRef, callContext);
+                  const action = await this.registry.describe(targetRef, callContext);
+                  if (
+                    !action.promptGuidelines?.length ||
+                    (this.config.executor.kernel === "typescript" &&
+                      this.config.executor.codemodeProfile === "native")
+                  ) {
+                    return action;
+                  }
+                  return {
+                    ...action,
+                    promptGuidelines: action.promptGuidelines.map((rule) =>
+                      isCodemodeScriptGuideline(rule) ? `nativeTools only: ${rule}` : rule,
+                    ),
+                  };
                 },
               );
             case "fabric.$call": {

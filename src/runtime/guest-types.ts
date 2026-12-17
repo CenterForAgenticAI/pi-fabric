@@ -50,6 +50,7 @@ interface FabricAction {
   description: string;
   inputSchema: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
+  promptGuidelines?: string[];
   risk: "read" | "write" | "execute" | "network" | "agent";
   namespace?: string;
   effect?: FabricActionEffect;
