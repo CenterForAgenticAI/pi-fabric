@@ -340,6 +340,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       if (!isLocator(locator)) throw new Error("Invalid shared daemon locator");
       const client = await getClient();
       const seedMessages = !context.actorId ? readPiSeedMessages(context.sessionFile) : undefined;
+      // The run's own limit (request maxTurns) wins over the runner-wide default.
+      const maxTurns = context.maxTurns ?? options.maxTurnsPerChild;
       await client.createConversation({
         id: locator.conversationId,
         kind: context.actorId ? "actor" : "agent",
@@ -357,7 +359,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         recursive: context.recursive === true,
         ...(options.piExtensionsEnabled !== undefined ? { piExtensionsEnabled: options.piExtensionsEnabled } : {}),
         ...(context.systemPrompt ? { systemPrompt: context.systemPrompt } : {}),
-        ...(options.maxTurnsPerChild && options.maxTurnsPerChild > 0 ? { maxTurns: options.maxTurnsPerChild } : {}),
+        ...(maxTurns && maxTurns > 0 ? { maxTurns } : {}),
         ...(context.writePolicy ? { writePolicy: context.writePolicy } : {}),
         ...(context.scope ? { scope: context.scope } : {}),
         lineage: context.lineage,

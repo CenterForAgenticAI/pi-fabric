@@ -90,6 +90,12 @@ export interface AgentRunRequest {
   /** Host-only attenuation across resident dispatch. Presence can only deny, never grant. */
   recursiveToolAuthority?: "deny";
   timeoutMs?: number;
+  /**
+   * Turn limit for this child alone, replacing agents.maxTurnsPerChild. A positive
+   * integer up to max(agents.maxTurnsPerChildCeiling, agents.maxTurnsPerChild);
+   * see src/agents/child-limits.ts.
+   */
+  maxTurns?: number;
   extensions?: boolean;
   recursive?: boolean;
   /** Leaf or recursive execution cwd; relative to the immediate caller, independent of project/mesh lineage. */
