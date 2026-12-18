@@ -235,14 +235,14 @@ async function flushStdout(): Promise<void> {
   }
 }
 
-export async function pickSessionInteractively(
-  cwd: string,
-  sessionDir: string | undefined,
+type TransientScreenOptions = { terminal?: Terminal };
+
+async function openTransientScreen(
   agentDir: string,
   settingsManager: SettingsManager,
   sdk: typeof import("@earendil-works/pi-coding-agent"),
-  options?: { terminal?: Terminal; exitProcessOnCancel?: boolean },
-): Promise<string | null> {
+  options?: TransientScreenOptions,
+) {
   const {
     KeybindingsManager: TuiKeybindingsManager,
     ProcessTerminal,
@@ -252,23 +252,36 @@ export async function pickSessionInteractively(
     setKeybindings,
   } = await import("@earendil-works/pi-tui");
   setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
-  // Transient picker: do not start a persistent fs.watch theme watcher.
+  // Transient screen: do not start a persistent fs.watch theme watcher.
   sdk.initTheme(settingsManager.getTheme(), false);
   setKeybindings(new TuiKeybindingsManager(TUI_KEYBINDINGS));
   const terminal = options?.terminal ?? new ProcessTerminal();
   const isLocalProcessTerminal = options?.terminal === undefined;
   const ui = new TuiMainScreen(terminal, settingsManager.getShowHardwareCursor(), agentDir);
   ui.setClearOnShrink(settingsManager.getClearOnShrink());
+  const stop = async (): Promise<void> => {
+    ui.stop();
+    if (isLocalProcessTerminal) await flushStdout();
+  };
+  return { ui, stop, isLocalProcessTerminal, setKeybindings };
+}
+
+export async function pickSessionInteractively(
+  cwd: string,
+  sessionDir: string | undefined,
+  agentDir: string,
+  settingsManager: SettingsManager,
+  sdk: typeof import("@earendil-works/pi-coding-agent"),
+  options?: TransientScreenOptions & { exitProcessOnCancel?: boolean },
+): Promise<string | null> {
+  const screen = await openTransientScreen(agentDir, settingsManager, sdk, options);
+  const { ui } = screen;
   return new Promise<string | null>((resolve) => {
     let resolved = false;
-    const stopUi = async (): Promise<void> => {
-      ui.stop();
-      if (isLocalProcessTerminal) await flushStdout();
-    };
     const done = (selected: string | null) => {
       if (resolved) return;
       resolved = true;
-      void stopUi().then(() => resolve(selected));
+      void screen.stop().then(() => resolve(selected));
     };
     const selector = new sdk.SessionSelectorComponent(
       (onProgress, signal) => sdk.SessionManager.list(cwd, sessionDir, onProgress, signal),
@@ -278,8 +291,8 @@ export async function pickSessionInteractively(
       () => {
         if (resolved) return;
         resolved = true;
-        void stopUi().then(() => {
-          if (options?.exitProcessOnCancel !== false && isLocalProcessTerminal) {
+        void screen.stop().then(() => {
+          if (options?.exitProcessOnCancel !== false && screen.isLocalProcessTerminal) {
             process.exit(0);
           } else {
             resolve(null);
@@ -291,14 +304,44 @@ export async function pickSessionInteractively(
     );
     // Register the selector's Pi KeybindingsManager (including user keybindings.json)
     // globally so child TUI inputs and SelectList honor user-configured keys.
-    const selectorKeybindings = (selector as unknown as { keybindings?: Parameters<typeof setKeybindings>[0] })
+    const selectorKeybindings = (selector as unknown as { keybindings?: Parameters<typeof screen.setKeybindings>[0] })
       .keybindings;
     if (selectorKeybindings) {
-      setKeybindings(selectorKeybindings);
+      screen.setKeybindings(selectorKeybindings);
     }
     ui.addChild(selector);
     ui.setFocus(selector.getSessionList());
     ui.start();
+  });
+}
+
+/** Yes/No prompt drawn on the given terminal (works for daemon socket terminals, unlike readline). */
+async function confirmInteractively(
+  message: string,
+  agentDir: string,
+  settingsManager: SettingsManager,
+  sdk: typeof import("@earendil-works/pi-coding-agent"),
+  options?: TransientScreenOptions,
+): Promise<boolean> {
+  const screen = await openTransientScreen(agentDir, settingsManager, sdk, options);
+  return new Promise<boolean>((resolve) => {
+    let resolved = false;
+    const done = (confirmed: boolean) => {
+      if (resolved) return;
+      resolved = true;
+      selector.dispose();
+      void screen.stop().then(() => resolve(confirmed));
+    };
+    const selector = new sdk.ExtensionSelectorComponent(
+      message,
+      ["Yes", "No"],
+      (option) => done(option === "Yes"),
+      () => done(false),
+      { tui: screen.ui },
+    );
+    screen.ui.addChild(selector);
+    screen.ui.setFocus(selector);
+    screen.ui.start();
   });
 }
 
@@ -335,7 +378,20 @@ export async function openInteractiveSessionManager(options: {
     if (resolved.type === "not_found") {
       return { kind: "error", message: `No session found matching '${resolved.arg}'` };
     }
-    sessionManager = sdk.SessionManager.open(resolved.path, sessionDir);
+    if (resolved.type === "global") {
+      // Match pi: a session from another project is forked into this cwd, never reopened in place.
+      const fork = await confirmInteractively(
+        `Session found in different project: ${resolved.cwd}\nFork this session into current directory?`,
+        agentDir,
+        settingsManager,
+        sdk,
+        options.terminal ? { terminal: options.terminal } : undefined,
+      );
+      if (!fork) return { kind: "cancelled" };
+      sessionManager = sdk.SessionManager.forkFrom(resolved.path, cwd, sessionDir);
+    } else {
+      sessionManager = sdk.SessionManager.open(resolved.path, sessionDir);
+    }
   } else if (parsed.resume) {
     const selectedPath = await pickSessionInteractively(cwd, sessionDir, agentDir, settingsManager, sdk, {
       ...(options.terminal ? { terminal: options.terminal } : {}),
