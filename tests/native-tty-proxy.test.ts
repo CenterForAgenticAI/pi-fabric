@@ -547,8 +547,12 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
     expect(tail).toContain("pi-fabric --session /tmp/demo.jsonl");
   }, 30_000);
 
-  it("execs the installed pi-fabric in the session cwd when the host sends reexec", async () => {
-    const tempDir = makeTempDir("pf-native-reexec-");
+  async function runReexecProxy(opts: {
+    prefix: string;
+    frame: (args: { agentDir: string; workDir: string }) => Buffer;
+    reexecBin?: (tempDir: string) => string;
+  }): Promise<{ exitCode: number | null; stderrText: string; tempDir: string; agentDir: string; workDir: string }> {
+    const tempDir = makeTempDir(opts.prefix);
     const asanBin = compileSanitizedBinary(tempDir);
     expect(asanBin).toBeDefined();
 
@@ -564,8 +568,8 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
     const paths0 = resolveInteractiveHostPaths({ agentDir, runtimeDir: runtimeBase, buildHash, shardIndex: 0 });
     fs.mkdirSync(paths0.runtimeDir, { recursive: true, mode: 0o700 });
     const token = "c".repeat(64);
+    const frame = opts.frame({ agentDir, workDir });
 
-    const reexecArgv = ["--agent-dir", agentDir, "--session", "/sessions/a b 🚀.jsonl"];
     const srv = net.createServer((socket) => {
       let magicChecked = false;
       const dec = createBinaryClientFrameDecoder();
@@ -580,7 +584,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
             socket.write(encodeBinaryHostMessage({ type: "auth_ok", pid: process.pid, buildHash, startedAt: 0 }));
           } else if (msg.type === "attach") {
             socket.write(encodeBinaryHostMessage({ type: "raw_mode", enabled: true }));
-            socket.write(encodeBinaryHostMessage({ type: "reexec", argv: reexecArgv, cwd: workDir }));
+            socket.write(frame);
             socket.end();
           }
         }
@@ -594,14 +598,6 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
       { mode: 0o600 },
     );
 
-    const record = path.join(tempDir, "reexec.txt");
-    const fakeBin = path.join(tempDir, "fake-pi-fabric");
-    fs.writeFileSync(
-      fakeBin,
-      `#!/bin/sh\npwd > "${record}"\nfor a in "$@"; do printf '%s\\n' "$a" >> "${record}"; done\nexit 7\n`,
-      { mode: 0o755 },
-    );
-
     const child = spawn(asanBin!, ["--offline"], {
       env: {
         ...process.env,
@@ -609,7 +605,7 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         PI_FABRIC_UI_HOST_DIR: runtimeBase,
         PI_CODING_AGENT_DIR: agentDir,
         PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
-        PI_FABRIC_REEXEC_BIN: fakeBin,
+        PI_FABRIC_REEXEC_BIN: opts.reexecBin ? opts.reexecBin(tempDir) : path.join(tempDir, "missing-pi-fabric"),
         ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
         UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
       },
@@ -626,12 +622,62 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
         resolve(code);
       });
     });
+    return { exitCode, stderrText, tempDir, agentDir, workDir };
+  }
 
-    expect(stderrText).toBe("");
-    expect(exitCode).toBe(7);
+  it("execs the installed pi-fabric in the session cwd when the host sends reexec", async () => {
+    let reexecArgv: string[] = [];
+    let record = "";
+    const result = await runReexecProxy({
+      prefix: "pf-native-reexec-",
+      frame: ({ agentDir, workDir }) => {
+        reexecArgv = ["--agent-dir", agentDir, "--session", "/sessions/a b 🚀.jsonl"];
+        return encodeBinaryHostMessage({ type: "reexec", argv: reexecArgv, cwd: workDir });
+      },
+      reexecBin: (tempDir) => {
+        record = path.join(tempDir, "reexec.txt");
+        const fakeBin = path.join(tempDir, "fake-pi-fabric");
+        fs.writeFileSync(
+          fakeBin,
+          `#!/bin/sh\npwd > "${record}"\nfor a in "$@"; do printf '%s\\n' "$a" >> "${record}"; done\nexit 7\n`,
+          { mode: 0o755 },
+        );
+        return fakeBin;
+      },
+    });
+
+    expect(result.stderrText).toBe("");
+    expect(result.exitCode).toBe(7);
     const lines = fs.readFileSync(record, "utf8").trimEnd().split("\n");
-    expect(fs.realpathSync(lines[0]!)).toBe(fs.realpathSync(workDir));
+    expect(fs.realpathSync(lines[0]!)).toBe(fs.realpathSync(result.workDir));
     expect(lines.slice(1)).toEqual(reexecArgv);
+  }, 30_000);
+
+  it("prints a shell-quoted resume command when the reexec binary cannot start", async () => {
+    const result = await runReexecProxy({
+      prefix: "pf-native-reexec-fail-",
+      frame: ({ workDir }) =>
+        encodeBinaryHostMessage({ type: "reexec", argv: ["--session", "/s/it's here.jsonl"], cwd: workDir }),
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderrText).toContain("could not reopen the session on the new build");
+    expect(result.stderrText).toContain(`pi-fabric '--session' '/s/it'\\''s here.jsonl'`);
+  }, 30_000);
+
+  it("rejects a reexec frame whose lengths overrun the payload", async () => {
+    const result = await runReexecProxy({
+      prefix: "pf-native-reexec-bad-",
+      frame: () => {
+        // cwd length 0xffff with a 6-byte payload.
+        const payload = Buffer.from([0x00, 0x00, 0xff, 0xff, 0x00, 0x00]);
+        const header = Buffer.alloc(5);
+        header.writeUInt8(0x8b, 0);
+        header.writeUInt32BE(payload.length, 1);
+        return Buffer.concat([header, payload]);
+      },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderrText).toContain("malformed reexec frame");
   }, 30_000);
 
   it("sends the terminal's allowlisted window identity in the ATTACH frame", async () => {

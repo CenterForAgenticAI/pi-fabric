@@ -5,6 +5,8 @@ import { computeInteractiveHostBuildHash } from "./protocol.js";
 
 /** What the host can see about one window when deciding whether it may move to a new build. */
 export interface WindowDrainSnapshot {
+  /** The window has not finished starting (init, or its initial CLI prompts are not in yet). */
+  starting: boolean;
   /** The session has a file on disk that a new process can reopen. */
   persisted: boolean;
   /** The conversation has any entries; an empty unsaved window loses nothing by moving. */
@@ -13,9 +15,10 @@ export interface WindowDrainSnapshot {
   agentIdle: boolean;
   bashRunning: boolean;
   retrying: boolean;
+  /** Queued steering/follow-up messages, unflushed bash output and typed-ahead input. */
   pendingMessages: number;
   editorText: string;
-  /** An extension dialog (ask, confirm, input) is open. */
+  /** An extension dialog (ask, confirm, input) or overlay is open. */
   dialogOpen: boolean;
   /** A built-in selector (model, session, settings) is open. */
   selectorOpen: boolean;
@@ -27,6 +30,7 @@ export interface WindowDrainSnapshot {
 
 /** The reason a window must stay put for now, or undefined when it may move. */
 export function windowDrainBlocker(s: WindowDrainSnapshot): string | undefined {
+  if (s.starting) return "window starting";
   if (!s.agentIdle) return "agent turn running";
   if (s.bashRunning) return "bash command running";
   if (s.retrying) return "retry pending";
@@ -40,9 +44,14 @@ export function windowDrainBlocker(s: WindowDrainSnapshot): string | undefined {
   return undefined;
 }
 
-/** With `now`, only a conversation that cannot be reopened keeps a window in place. */
+/**
+ * With `now`, running work is interrupted, but a window still stays put while it starts, while
+ * its client is busy in an external editor or suspended, or when its conversation cannot be reopened.
+ */
 export function drainBlocker(s: WindowDrainSnapshot, now: boolean): string | undefined {
   if (!now) return windowDrainBlocker(s);
+  if (s.starting) return "window starting";
+  if (s.externalEditorOpen) return "external editor open";
   return !s.persisted && s.hasMessages ? "unsaved conversation" : undefined;
 }
 

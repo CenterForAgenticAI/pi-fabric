@@ -14,13 +14,14 @@ it("reports its session busy while a child agent runs, and stops reporting on sh
   fs.mkdirSync(agentDir);
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   vi.stubEnv("PI_FABRIC_PROJECT_ROOT", cwd);
+  let sessionId = "busy-test";
   const target = { provider: "dest", id: "worker", name: "Worker", contextWindow: 48_000 };
   const pi = { events: { emit: vi.fn(), on: vi.fn(() => () => undefined) }, getThinkingLevel: () => "off", sendMessage: vi.fn() } as unknown as ExtensionAPI;
   const context = {
     cwd, hasUI: false, isProjectTrusted: () => true, isIdle: () => true, hasPendingMessages: () => false,
     model: target,
     modelRegistry: { getAvailable: () => [target], find: () => target, getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }) },
-    sessionManager: { getSessionId: () => "busy-test", getSessionFile: () => undefined, getBranch: () => [], getLeafId: () => null },
+    sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined, getBranch: () => [], getLeafId: () => null },
     ui: { setStatus: vi.fn(), notify: vi.fn() },
   } as unknown as ExtensionContext;
   const runtime = new FabricRuntimeState(pi, new CapturedToolCatalog(), { paths: {
@@ -35,11 +36,16 @@ it("reports its session busy while a child agent runs, and stops reporting on sh
     await vi.waitFor(() => expect(isSessionBusy("busy-test")).toBe(false));
     await runtime.agents.spawn({ task: "HANG", model: "dest/worker" });
     expect(isSessionBusy("busy-test")).toBe(true);
+    // /new in the same cwd switches the session id without re-initializing the runtime.
+    sessionId = "busy-test-next";
+    await runtime.ensure(context);
+    expect(isSessionBusy("busy-test")).toBe(false);
+    expect(isSessionBusy("busy-test-next")).toBe(true);
   } finally {
     await runtime.shutdown();
     vi.unstubAllEnvs();
     fs.rmSync(cwd, { recursive: true, force: true });
   }
   // The probe is gone with the runtime, even though the child never settled on its own.
-  expect(isSessionBusy("busy-test")).toBe(false);
+  expect(isSessionBusy("busy-test-next")).toBe(false);
 });

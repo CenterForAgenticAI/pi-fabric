@@ -1535,7 +1535,17 @@ static bool read_u16_str_from_fd(int fd, char *dst, size_t cap, size_t *rem) {
  * new build in this same pane. Strings are unpacked in place in
  * g_attach_buf (the attach frame is no longer needed at this point).
  */
-static int handle_reexec(int sock_fd, uint32_t len) {
+static void write_shell_quoted(int fd, const char *s) {
+    (void)write_all(fd, "'", 1u);
+    for (const char *p = s; *p; p++) {
+        if (*p == '\'') (void)write_all(fd, "'\\''", 4u);
+        else (void)write_all(fd, p, 1u);
+    }
+    (void)write_all(fd, "'", 1u);
+}
+
+static int handle_reexec(int *sock_fd_ptr, uint32_t len) {
+    int sock_fd = *sock_fd_ptr;
     set_local_raw_mode(false);
     const char *reset = "\x1b[?2004l\x1b[<u\x1b[>4;0m\x1b[?25h";
     (void)write_all(STDOUT_FILENO, reset, strlen(reset));
@@ -1547,6 +1557,7 @@ static int handle_reexec(int sock_fd, uint32_t len) {
     }
     if (len > 0u && !read_exact(sock_fd, buf, len)) return 1;
     close(sock_fd);
+    *sock_fd_ptr = -1;
 
     if (len < 6u) goto bad;
     uint32_t cwd_len = get_u32be(buf);
@@ -1578,13 +1589,16 @@ static int handle_reexec(int sock_fd, uint32_t len) {
     if (cwd[0] && chdir(cwd) != 0) {
         /* Keep going: the session path in argv is absolute. */
     }
+    /* Ignored dispositions survive exec; give the new process default ones. */
+    signal(SIGINT, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
     execvp(bin, g_exec_argv);
     {
         const char *msg = "pi-fabric: could not reopen the session on the new build. Resume with:\npi-fabric";
         (void)write_all(STDERR_FILENO, msg, strlen(msg));
         for (uint16_t i = 0; i < count; i++) {
             (void)write_all(STDERR_FILENO, " ", 1u);
-            (void)write_all(STDERR_FILENO, g_exec_argv[i + 1u], strlen(g_exec_argv[i + 1u]));
+            write_shell_quoted(STDERR_FILENO, g_exec_argv[i + 1u]);
         }
         (void)write_all(STDERR_FILENO, "\n", 1u);
     }
@@ -1747,7 +1761,7 @@ static int run_session_loop(
                 continue;
             }
             if (tag == TAG_H_REEXEC) {
-                return handle_reexec(sock_fd, len);
+                return handle_reexec(sock_fd_ptr, len);
             }
             if (tag == TAG_H_DETACHED) {
                 size_t rem = len;

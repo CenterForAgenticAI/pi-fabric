@@ -297,6 +297,7 @@ export class FabricRuntimeState {
   #observations: AttachedMonitors | undefined;
   #shellJobs = new FabricShellJobStore();
   #stopBusyProbe: (() => void) | undefined;
+  #busySessionId: (() => string | undefined) | undefined;
   get shellJobs(): FabricShellJobStore { return this.#shellJobs; }
   readonly prewalk: PrewalkController;
   readonly prewalkDrift: PrewalkDriftTracker;
@@ -545,8 +546,10 @@ export class FabricRuntimeState {
       }
       // A host draining to a new build keeps this session in place while its work runs.
       if (sessionId) {
+        // Read the id on each probe so /new, /resume and /fork in the same cwd stay covered.
+        this.#busySessionId = () => context.sessionManager?.getSessionId?.();
         this.#stopBusyProbe = registerSessionBusyProbe(
-          sessionId,
+          () => this.#busySessionId?.(),
           () => this.#shellJobs.live().length > 0 || (this.#agents?.activity().length ?? 0) > 0,
         );
       }
@@ -1346,6 +1349,7 @@ export class FabricRuntimeState {
 
   async ensure(context: ExtensionContext): Promise<void> {
     if (!this.initialized || this.#cwd !== context.cwd) await this.initialize(context);
+    else if (this.#busySessionId) this.#busySessionId = () => context.sessionManager?.getSessionId?.();
   }
 
   // Accepts the config FabricState just loaded so a /fabric settings save

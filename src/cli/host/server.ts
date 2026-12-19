@@ -82,6 +82,11 @@ interface HostedInteractiveWindow {
   /** `reexec` tells the client to reopen the session in a fresh `pi-fabric` instead of exiting. */
   shutdown: (options?: { fromSignal?: boolean; exitCode?: number; stderr?: string; reexec?: boolean }) => Promise<void>;
   drainSnapshot: () => WindowDrainSnapshot;
+  /**
+   * Opened while this host was already draining. Such a client resolved `pi-fabric` to this
+   * build (stale PATH, pinned runtime dir), so migrating it would bring it straight back.
+   */
+  drainExempt: boolean;
   requestRender: () => void;
   socket: net.Socket | undefined;
   detached: boolean;
@@ -119,6 +124,7 @@ export interface InteractiveHostServerOptions {
 const BUILD_WATCH_ENV = "PI_FABRIC_UI_HOST_BUILD_WATCH_MS";
 const DEFAULT_DRAIN_POLL_MS = 2_000;
 const DEFAULT_BUILD_WATCH_MS = 30_000;
+const MIGRATING_SOCKET_TIMEOUT_MS = 5_000;
 
 function tokensEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, "utf8");
@@ -174,6 +180,8 @@ export class InteractiveHostServer {
   #drainTimer: NodeJS.Timeout | undefined;
   #buildWatchTimer: NodeJS.Timeout | undefined;
   readonly #migrations = new Set<Promise<void>>();
+  /** Sockets that were sent `reexec` and have not closed yet; the host waits for them before closing. */
+  readonly #migratingSockets = new Set<net.Socket>();
 
   #server: net.Server | undefined;
   #stopHeartbeat: (() => void) | undefined;
@@ -382,6 +390,7 @@ export class InteractiveHostServer {
     const draining = this.#draining;
     if (!draining || this.#closed) return;
     for (const win of [...this.#activeWindows.values()]) {
+      if (win.drainExempt) continue;
       let blocker: string | undefined;
       try {
         blocker = drainBlocker(win.drainSnapshot(), draining.now);
@@ -404,17 +413,28 @@ export class InteractiveHostServer {
       this.#activeWindows.size === 0 &&
       this.#detachedWindows.size === 0 &&
       this.#pendingAttaches === 0 &&
-      this.#migrations.size === 0
+      this.#migrations.size === 0 &&
+      this.#migratingSockets.size === 0
     );
   }
 
   #closeIfDrained(): void {
     if (!this.#draining || this.#closed || !this.#isDrained()) return;
-    // Let the last reexec frame reach its client before connections are destroyed.
+    void this.close();
+  }
+
+  /** Keep the host up until the client has read `reexec` and hung up, or a safety timeout passes. */
+  #trackMigratingSocket(socket: net.Socket): void {
+    this.#migratingSockets.add(socket);
+    let timer: NodeJS.Timeout | undefined;
     runOutsideWindowScope(() => {
-      setTimeout(() => {
-        if (this.#isDrained()) void this.close();
-      }, 25);
+      timer = setTimeout(() => socket.destroy(), MIGRATING_SOCKET_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    socket.once("close", () => {
+      clearTimeout(timer);
+      this.#migratingSockets.delete(socket);
+      this.#closeIfDrained();
     });
   }
 
@@ -1116,6 +1136,15 @@ export class InteractiveHostServer {
         const exitCode = opts?.exitCode ?? 0;
         let resumeCommand: string | undefined;
         let reexecArgv: string[] | undefined;
+        let reexecCwd = sessionCwd;
+        let releaseFailed = false;
+        const release = async (step: () => Promise<unknown>) => {
+          try {
+            await step();
+          } catch {
+            releaseFailed = true;
+          }
+        };
 
         try {
           if (opts?.fromSignal) {
@@ -1134,13 +1163,15 @@ export class InteractiveHostServer {
             } catch {
               // Ignore stop errors on closing terminal.
             }
-            await runtime.dispose().catch(() => undefined);
-            await closeActiveDurable().catch(() => undefined);
+            await release(() => runtime.dispose());
+            await release(() => closeActiveDurable());
             const sm = runtime.session.sessionManager;
-            if (opts?.reexec) {
-              reexecArgv =
-                hostedResumeArgs(sm, effectiveAgentDir, sdk.getAgentDir(), { byPath: true }) ??
-                hostedStoreArgs(sm, effectiveAgentDir, sdk.getAgentDir());
+            // Reopen only once the old process let go of the session; otherwise hand back a resume command.
+            if (opts?.reexec && !releaseFailed) {
+              const resumeArgs = hostedResumeArgs(sm, effectiveAgentDir, sdk.getAgentDir(), { byPath: true });
+              const storeArgs = hostedStoreArgs(sm, effectiveAgentDir, sdk.getAgentDir());
+              reexecArgv = resumeArgs ?? (sm.isPersisted() ? storeArgs : [...storeArgs, "--no-session"]);
+              reexecCwd = sm.getCwd();
             } else {
               resumeCommand = formatHostedResumeCommand(sm, effectiveAgentDir, sdk.getAgentDir());
             }
@@ -1150,7 +1181,8 @@ export class InteractiveHostServer {
           const targetSocket = win?.socket;
           if (targetSocket && !targetSocket.destroyed) {
             if (reexecArgv) {
-              this.#send(targetSocket, { type: "reexec", argv: reexecArgv, cwd: sessionCwd });
+              this.#send(targetSocket, { type: "reexec", argv: reexecArgv, cwd: reexecCwd });
+              this.#trackMigratingSocket(targetSocket);
             } else {
               this.#send(targetSocket, {
                 type: "exit",
@@ -1240,6 +1272,12 @@ export class InteractiveHostServer {
       }
     };
 
+    // A window is starting until init finishes and any prompts passed on the command line are in the session.
+    let initDone = false;
+    const hasInitialPrompts = initialMessage !== undefined || remainingMessages.length > 0;
+    const startupSettled = () =>
+      initDone && (!hasInitialPrompts || runtime.session.messages.some((m) => m.role === "user"));
+
     const hostedWindow: HostedInteractiveWindow = {
       windowId,
       agentDir: effectiveAgentDir,
@@ -1252,21 +1290,38 @@ export class InteractiveHostServer {
       shutdown: shutdownWindow,
       drainSnapshot: () => {
         const session = runtime.session;
-        const view = mode as unknown as { extensionDialogs?: unknown[]; activeSelectorToken?: unknown };
+        const sm = session.sessionManager;
+        // Private InteractiveMode state; if Pi renames these, the window counts as busy (fails closed).
+        const view = mode as unknown as {
+          extensionDialogs?: unknown;
+          extensionOverlays?: unknown;
+          pendingUserInputs?: unknown;
+          activeSelectorToken?: unknown;
+        };
+        const dialogs = view.extensionDialogs;
+        const overlays = view.extensionOverlays;
+        const typedAhead = view.pendingUserInputs;
+        const sessionFile = sm.getSessionFile();
         return {
-          persisted: session.sessionManager.isPersisted(),
+          starting: !startupSettled(),
+          persisted: sm.isPersisted() && sessionFile !== undefined && fs.existsSync(sessionFile),
           hasMessages: session.messages.length > 0,
           agentIdle: session.isIdle,
           bashRunning: session.isBashRunning,
           retrying: session.isRetrying,
-          pendingMessages: session.pendingMessageCount,
+          pendingMessages:
+            session.pendingMessageCount +
+            (session.hasPendingBashMessages ? 1 : 0) +
+            (Array.isArray(typedAhead) ? typedAhead.length : 1),
           editorText: mode.editor.getText(),
-          dialogOpen: (view.extensionDialogs?.length ?? 0) > 0,
+          dialogOpen:
+            !Array.isArray(dialogs) || dialogs.length > 0 || !(overlays instanceof Map) || overlays.size > 0,
           selectorOpen: view.activeSelectorToken !== undefined,
           externalEditorOpen: hostedWindow.pendingEditor !== undefined || hostedWindow.onResumed !== undefined,
           fabricBusy: isSessionBusy(session.sessionId),
         };
       },
+      drainExempt: this.#draining !== undefined,
       requestRender: () => mode.ui.requestRender(true),
       socket,
       detached: false,
@@ -1278,6 +1333,7 @@ export class InteractiveHostServer {
     const origInit = mode.init.bind(mode);
     mode.init = async () => {
       await origInit();
+      initDone = true;
       socketTerminal.flush();
       this.#send(hostedWindow.socket, {
         type: "ready",

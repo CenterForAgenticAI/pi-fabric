@@ -6,7 +6,7 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { drainInteractiveHosts } from "../src/cli/daemon.js";
 import { InteractiveHostClient } from "../src/cli/host/client.js";
-import { resolveInstalledBuildHash, windowDrainBlocker, type WindowDrainSnapshot } from "../src/cli/host/drain.js";
+import { drainBlocker, resolveInstalledBuildHash, windowDrainBlocker, type WindowDrainSnapshot } from "../src/cli/host/drain.js";
 import {
   createBinaryHostFrameDecoder,
   encodeBinaryHostMessage,
@@ -30,6 +30,7 @@ const makeTempDir = (prefix: string): string => {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const idle: WindowDrainSnapshot = {
+  starting: false,
   persisted: true,
   hasMessages: true,
   agentIdle: true,
@@ -53,6 +54,7 @@ describe("windowDrainBlocker", () => {
   });
 
   it.each<[string, Partial<WindowDrainSnapshot>]>([
+    ["window starting", { starting: true }],
     ["agent turn running", { agentIdle: false }],
     ["bash command running", { bashRunning: true }],
     ["retry pending", { retrying: true }],
@@ -65,6 +67,13 @@ describe("windowDrainBlocker", () => {
     ["unsaved conversation", { persisted: false, hasMessages: true }],
   ])("holds the window while %s", (reason, change) => {
     expect(windowDrainBlocker({ ...idle, ...change })).toBe(reason);
+  });
+
+  it("with now, interrupts running work but not a starting window, an open editor or an unsaved conversation", () => {
+    expect(drainBlocker({ ...idle, agentIdle: false, bashRunning: true, editorText: "x", dialogOpen: true, fabricBusy: true }, true)).toBeUndefined();
+    expect(drainBlocker({ ...idle, starting: true }, true)).toBe("window starting");
+    expect(drainBlocker({ ...idle, externalEditorOpen: true }, true)).toBe("external editor open");
+    expect(drainBlocker({ ...idle, persisted: false }, true)).toBe("unsaved conversation");
   });
 
   it("treats whitespace-only editor text as empty", () => {
@@ -100,6 +109,16 @@ describe("session busy registry", () => {
     cleanup.push(stopNew);
     stopOld();
     expect(isSessionBusy("sess-d")).toBe(true);
+  });
+
+  it("follows a probe's current session id when given a function", () => {
+    let id = "sess-e";
+    const stop = registerSessionBusyProbe(() => id, () => true);
+    cleanup.push(stop);
+    expect(isSessionBusy("sess-e")).toBe(true);
+    id = "sess-f";
+    expect(isSessionBusy("sess-e")).toBe(false);
+    expect(isSessionBusy("sess-f")).toBe(true);
   });
 });
 
@@ -143,7 +162,8 @@ async function createOfflineModelRuntime(agentDir: string): Promise<ModelRuntime
     models: [{ id: "test", reasoning: true, input: ["text", "image"] }],
     tokensPerSecond: 100_000,
   });
-  faux.setResponses([() => fauxAssistantMessage("host reply")]);
+  // The faux provider consumes one response per turn; leave room for several windows.
+  faux.setResponses(Array.from({ length: 8 }, () => () => fauxAssistantMessage("host reply")));
   modelRuntime.registerNativeProvider({
     ...faux.provider,
     auth: { apiKey: { name: "Offline", resolve: async () => ({ auth: { apiKey: "offline-key" } }) } },
@@ -299,6 +319,66 @@ describe("InteractiveHostServer drain", () => {
     await sleep(200);
     expect(server.status().detachedWindows).toBe(1);
     expect(fs.existsSync(server.paths.socketPath)).toBe(true);
+  });
+
+  it("reopens the moved session in a host of the new build without a journal clash", async () => {
+    const { server, agentDir, cwd } = await startServer("pf-drain-reopen-");
+    const win = await attach(server, cwd, [...baseFlags, "--session-id", "drain-reopen"]);
+    await chat(win);
+    server.drain();
+    const reexec = await win.waitFor("reexec");
+
+    const next = await InteractiveHostServer.start({
+      agentDir,
+      runtimeDir: path.join(path.dirname(agentDir), "rt-new"),
+      buildHash: "build-new",
+      idleExitMs: 0,
+      skipPrewarm: true,
+      modelRuntimeFactory: createOfflineModelRuntime,
+      installedBuildHash: () => undefined,
+    });
+    cleanup.push(() => next.close());
+    const reopened = await attach(next, reexec.cwd, [...baseFlags, ...reexec.argv]);
+    await reopened.waitForOutput("host reply");
+    expect(reopened.output()).not.toContain("Durable journal");
+    expect(next.status().windows[0]?.sessionFile).toBe(reexec.argv.at(-1));
+  });
+
+  it("keeps a window that attached after the drain began, so an old-build client cannot loop", async () => {
+    const { server, cwd } = await startServer("pf-drain-exempt-");
+    const first = await attach(server, cwd, [...baseFlags, "--session-id", "drain-exempt-a"]);
+    await chat(first);
+    first.client.send({ type: "input", data: "draft" });
+    await first.waitForOutput("draft");
+    server.drain();
+
+    const late = await attach(server, cwd, [...baseFlags, "--session-id", "drain-exempt-b"]);
+    await chat(late);
+    first.client.send({ type: "input", data: "\x7f".repeat(5) });
+    await first.waitFor("reexec");
+    await sleep(200);
+    expect(late.seen.some((m) => m.type === "reexec")).toBe(false);
+    expect(server.status().activeWindows).toBe(1);
+    expect(fs.existsSync(server.paths.socketPath)).toBe(true);
+  });
+
+  it("carries --no-session across the move for an empty in-memory window", async () => {
+    const { server, cwd } = await startServer("pf-drain-nosession-");
+    const win = await attach(server, cwd, [...baseFlags, "--no-session"]);
+    server.drain();
+    const reexec = await win.waitFor("reexec");
+    expect(reexec.argv).toContain("--no-session");
+    expect(reexec.argv).not.toContain("--session");
+  });
+
+  it("holds an in-memory window that has a conversation, even with now", async () => {
+    const { server, cwd } = await startServer("pf-drain-unsaved-");
+    const win = await attach(server, cwd, [...baseFlags, "--no-session"]);
+    await chat(win);
+    server.drain({ now: true });
+    await sleep(300);
+    expect(win.seen.some((m) => m.type === "reexec")).toBe(false);
+    expect(server.status().activeWindows).toBe(1);
   });
 
   it("accepts a drain_host request over the socket", async () => {
