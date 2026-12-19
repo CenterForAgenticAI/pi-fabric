@@ -127,7 +127,7 @@ describe("openInteractiveSessionManager --session", () => {
   it.each([
     ["escape", "\x1b"],
     ["ctrl+c", "\x03"],
-  ])("cancels when the fork prompt is dismissed with %s", async (_name, key) => {
+  ])("cancels when the fork question is dismissed with %s", async (_name, key) => {
     const f = fixture();
     const terminal = new RecordingTerminal();
     const pending = open(f, f.projectB, f.sourceId, terminal);
@@ -137,7 +137,7 @@ describe("openInteractiveSessionManager --session", () => {
     expect(terminal.stops).toBe(1);
   });
 
-  it("closes the fork prompt and cancels when the client disconnects", async () => {
+  it("closes the fork question and cancels when the client disconnects", async () => {
     const f = fixture();
     const terminal = new RecordingTerminal();
     const before = sessionFileCount(f);
