@@ -1101,8 +1101,13 @@ export class InteractiveHostServer {
     }
 
     // 3. Make getUserInput() abort cleanly on window close so run() exits and releases all references for GC.
+    //    run() first asks for input after init and every command-line prompt, so that call also ends startup.
+    let startupSettled = false;
     const origGetUserInput = mode.getUserInput.bind(mode);
-    mode.getUserInput = () => Promise.race([origGetUserInput(), windowClosedPromise]);
+    mode.getUserInput = () => {
+      startupSettled = true;
+      return Promise.race([origGetUserInput(), windowClosedPromise]);
+    };
 
     // 4. Per-window shutdown: stop TUI, dispose AgentSessionRuntime + DurableAgent + SQLite WAL/lease,
     //    and tell ONLY this proxy client to exit (never process.exit() the shared daemon!).
@@ -1272,12 +1277,6 @@ export class InteractiveHostServer {
       }
     };
 
-    // A window is starting until init finishes and any prompts passed on the command line are in the session.
-    let initDone = false;
-    const hasInitialPrompts = initialMessage !== undefined || remainingMessages.length > 0;
-    const startupSettled = () =>
-      initDone && (!hasInitialPrompts || runtime.session.messages.some((m) => m.role === "user"));
-
     const hostedWindow: HostedInteractiveWindow = {
       windowId,
       agentDir: effectiveAgentDir,
@@ -1303,7 +1302,7 @@ export class InteractiveHostServer {
         const typedAhead = view.pendingUserInputs;
         const sessionFile = sm.getSessionFile();
         return {
-          starting: !startupSettled(),
+          starting: !startupSettled,
           persisted: sm.isPersisted() && sessionFile !== undefined && fs.existsSync(sessionFile),
           hasMessages: session.messages.length > 0,
           agentIdle: session.isIdle,
@@ -1316,7 +1315,7 @@ export class InteractiveHostServer {
           editorText: mode.editor.getText(),
           dialogOpen:
             !Array.isArray(dialogs) || dialogs.length > 0 || !(overlays instanceof Map) || overlays.size > 0,
-          selectorOpen: view.activeSelectorToken !== undefined,
+          selectorOpen: !("activeSelectorToken" in view) || view.activeSelectorToken !== undefined,
           externalEditorOpen: hostedWindow.pendingEditor !== undefined || hostedWindow.onResumed !== undefined,
           fabricBusy: isSessionBusy(session.sessionId),
         };
@@ -1333,7 +1332,6 @@ export class InteractiveHostServer {
     const origInit = mode.init.bind(mode);
     mode.init = async () => {
       await origInit();
-      initDone = true;
       socketTerminal.flush();
       this.#send(hostedWindow.socket, {
         type: "ready",

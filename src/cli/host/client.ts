@@ -709,7 +709,7 @@ async function flushStdout(): Promise<void> {
  * Reopens a session that a draining host handed back, using the installed
  * `pi-fabric` so the window lands on the new build.
  */
-function runReexec(argv: string[], cwd: string): number {
+export function runReexec(argv: string[], cwd: string): number {
   const bin = process.env.PI_FABRIC_REEXEC_BIN || "pi-fabric";
   // The session path in argv is absolute, so a vanished cwd is not fatal.
   const spawnCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd();

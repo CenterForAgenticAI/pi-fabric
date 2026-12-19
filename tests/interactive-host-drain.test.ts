@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { drainInteractiveHosts } from "../src/cli/daemon.js";
-import { InteractiveHostClient } from "../src/cli/host/client.js";
+import { InteractiveHostClient, runReexec } from "../src/cli/host/client.js";
 import { drainBlocker, resolveInstalledBuildHash, windowDrainBlocker, type WindowDrainSnapshot } from "../src/cli/host/drain.js";
 import {
   createBinaryHostFrameDecoder,
@@ -151,6 +151,53 @@ describe("resolveInstalledBuildHash", () => {
   });
 });
 
+describe("runReexec", () => {
+  const withBin = (bin: string) => {
+    const previous = process.env.PI_FABRIC_REEXEC_BIN;
+    process.env.PI_FABRIC_REEXEC_BIN = bin;
+    cleanup.push(() => {
+      if (previous === undefined) delete process.env.PI_FABRIC_REEXEC_BIN;
+      else process.env.PI_FABRIC_REEXEC_BIN = previous;
+    });
+  };
+  const fakeBin = (root: string, record: string) => {
+    const bin = path.join(root, "fake-pi-fabric");
+    fs.writeFileSync(bin, `#!/bin/sh\npwd > '${record}'\nprintf '%s\\n' "$@" >> '${record}'\nexit 7\n`, { mode: 0o755 });
+    return bin;
+  };
+
+  it("runs the installed pi-fabric in the session cwd and returns its exit code", () => {
+    const root = fs.realpathSync(makeTempDir("pf-reexec-"));
+    const record = path.join(root, "record.txt");
+    withBin(fakeBin(root, record));
+    const cwd = path.join(root, "work dir");
+    fs.mkdirSync(cwd);
+
+    expect(runReexec(["--session", "/s/a b.jsonl"], cwd)).toBe(7);
+    expect(fs.readFileSync(record, "utf8")).toBe(`${cwd}\n--session\n/s/a b.jsonl\n`);
+  });
+
+  it("falls back to the current directory when the session cwd is gone", () => {
+    const root = fs.realpathSync(makeTempDir("pf-reexec-gone-"));
+    const record = path.join(root, "record.txt");
+    withBin(fakeBin(root, record));
+
+    expect(runReexec(["--session", "/s/x.jsonl"], path.join(root, "missing"))).toBe(7);
+    expect(fs.readFileSync(record, "utf8").split("\n")[0]).toBe(fs.realpathSync(process.cwd()));
+  });
+
+  it("prints a quoted resume command when pi-fabric cannot start", () => {
+    const root = makeTempDir("pf-reexec-fail-");
+    withBin(path.join(root, "no-such-bin"));
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+    cleanup.push(() => stderr.mockRestore());
+
+    expect(runReexec(["--session", "/s/it's.jsonl"], root)).toBe(1);
+    const written = stderr.mock.calls.map((call) => String(call[0])).join("");
+    expect(written).toContain("pi-fabric '--session' '/s/it'\\''s.jsonl'");
+  });
+});
+
 async function createOfflineModelRuntime(agentDir: string): Promise<ModelRuntime> {
   const modelRuntime = await ModelRuntime.create({
     authPath: path.join(agentDir, "auth.json"),
@@ -182,7 +229,12 @@ interface Harness {
   waitForOutput: (text: string, timeoutMs?: number) => Promise<void>;
 }
 
-async function attach(server: InteractiveHostServer, cwd: string, argv: string[]): Promise<Harness> {
+async function attach(
+  server: InteractiveHostServer,
+  cwd: string,
+  argv: string[],
+  extra: { windowId?: string } = {},
+): Promise<Harness> {
   const client = await InteractiveHostClient.connectExisting({
     agentDir: server.paths.agentDir,
     runtimeDir: server.paths.runtimeDir,
@@ -217,7 +269,7 @@ async function attach(server: InteractiveHostServer, cwd: string, argv: string[]
     await until(() => seen.some((m) => m.type === type), `host message ${type}`, timeoutMs);
     return seen.find((m) => m.type === type) as Extract<HostToClientMessage, { type: T }>;
   };
-  client.send({ type: "attach", argv, cwd, columns: 120, rows: 40 });
+  client.send({ type: "attach", argv, cwd, columns: 120, rows: 40, ...extra });
   setTimeout(() => client.send({ type: "input", data: "\x1b[?62;c" }), 10);
   const ready = await waitFor("ready");
   return {
@@ -319,6 +371,36 @@ describe("InteractiveHostServer drain", () => {
     await sleep(200);
     expect(server.status().detachedWindows).toBe(1);
     expect(fs.existsSync(server.paths.socketPath)).toBe(true);
+  });
+
+  it("moves a reattached window once its terminal is back", async () => {
+    const { server, cwd } = await startServer("pf-drain-reattach-");
+    const win = await attach(server, cwd, [...baseFlags, "--session-id", "drain-reattach"]);
+    await chat(win);
+    win.client.send({ type: "detach" });
+    await win.waitFor("detached");
+    expect(server.drain()).toEqual({ windows: 0 });
+    await sleep(100);
+    expect(server.status().detachedWindows).toBe(1);
+
+    const back = await attach(server, cwd, [], { windowId: win.ready.windowId });
+    expect(back.ready.reattached).toBe(true);
+    await back.waitFor("reexec");
+    await sleep(100);
+    expect(fs.existsSync(server.paths.socketPath)).toBe(false);
+  });
+
+  it("settles startup after a command-line extension command that adds no user message", async () => {
+    const { server, cwd } = await startServer("pf-drain-slash-");
+    const ext = path.join(cwd, "noop-command.mjs");
+    fs.writeFileSync(
+      ext,
+      'export default (pi) => pi.registerCommand("noop", { description: "noop", handler: async (_args, ctx) => ctx.ui.notify("noop ran") });\n',
+    );
+    const win = await attach(server, cwd, [...baseFlags, "-e", ext, "--session-id", "drain-slash", "/noop"]);
+    await win.waitForOutput("noop ran");
+    server.drain({ now: true });
+    await win.waitFor("reexec", 3_000);
   });
 
   it("reopens the moved session in a host of the new build without a journal clash", async () => {
