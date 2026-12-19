@@ -1787,7 +1787,8 @@ export class AgentManager {
       import("../daemon/runner-factory.js"),
     ]);
     const factory = getSharedDaemonRunnerFactory() ?? createSharedDaemonHostedRunner;
-    this.#sharedDaemonRunner = factory({
+    // Another first-use run may have initialized the runner during the imports.
+    this.#sharedDaemonRunner ??= factory({
       maxShards: daemonCfg.maxShards,
       idleExitMs: daemonCfg.idleExitMs,
       contextRetentionMs: daemonCfg.contextRetentionMs,
