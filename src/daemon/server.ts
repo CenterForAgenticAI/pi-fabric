@@ -535,6 +535,23 @@ async function spawnRemoteShard(options: {
   };
 }
 
+const isLiveUnixSocket = (socketPath: string): Promise<boolean> =>
+  new Promise((resolve) => {
+    const probe = net.createConnection(socketPath);
+    let settled = false;
+    const finish = (live: boolean): void => {
+      if (settled) return;
+      settled = true;
+      probe.destroy();
+      resolve(live);
+    };
+    probe.setTimeout(500, () => finish(true));
+    probe.once("connect", () => finish(true));
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      finish(error.code !== "ECONNREFUSED" && error.code !== "ENOENT");
+    });
+  });
+
 /**
  * Shared sharded `pi-durable` daemon coordinator server.
  *
@@ -566,6 +583,7 @@ export class FabricDaemonServer {
   #idleTimer: NodeJS.Timeout | undefined;
   #idleState: VerifiedIdleState = { phase: "Running", clients: 0, activeRuns: 0, idleSince: 0 };
   #closing = false;
+  #ownsSocket = false;
   #closedPromise: Promise<void> | undefined;
 
   private constructor(
@@ -600,6 +618,9 @@ export class FabricDaemonServer {
     }
 
     if (process.platform !== "win32" && fs.existsSync(paths.socketPath)) {
+      if (await isLiveUnixSocket(paths.socketPath)) {
+        throw new Error(`Fabric daemon is already running (socket ${paths.socketPath})`);
+      }
       fs.rmSync(paths.socketPath, { force: true });
     }
 
@@ -632,6 +653,7 @@ export class FabricDaemonServer {
         server.once("error", reject);
         server.listen(paths.socketPath, () => {
           server.off("error", reject);
+          daemon.#ownsSocket = true;
           resolve();
         });
       });
@@ -702,9 +724,10 @@ export class FabricDaemonServer {
     fabricConfig: FabricConfig,
   ): Promise<AgentManager> {
     const key = `${parentMeta.externalId}:${targetCwd}`;
+    const { AgentManager: AgentManagerCtor } = await import("../agents/manager.js");
+    // Concurrent spawns must share the same admission limits.
     const existing = this.#externalManagers.get(key);
     if (existing) return existing;
-    const { AgentManager: AgentManagerCtor } = await import("../agents/manager.js");
     const workerPaths = resolveDaemonWorkerPaths(import.meta.url);
     const manager = new AgentManagerCtor(targetCwd, fabricConfig.agents, {
       ...workerPaths,
@@ -713,10 +736,6 @@ export class FabricDaemonServer {
       ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
       mainAgentId: parentMeta.rootId ?? parentMeta.externalId,
       retention: fabricConfig.retention,
-      onBackgroundComplete: (result) => {
-        const entry = this.#externalAgents.get(result.id);
-        if (entry) this.#markExternalAgentSettled(entry, result);
-      },
     });
     this.#externalManagers.set(key, manager);
     return manager;
@@ -755,12 +774,23 @@ export class FabricDaemonServer {
         parentId: parentMeta.externalId,
         rootId: parentMeta.rootId ?? parentMeta.externalId,
       };
-      this.#externalAgents.set(handle.id, {
+      const entry: ExternalAgentEntry = {
         manager,
         parentId: parentMeta.externalId,
         summary,
         settled: false,
-      });
+      };
+      this.#externalAgents.set(handle.id, entry);
+      // agents.spawn may never be waited on. Notification settings and
+      // caller timeouts must not control daemon liveness.
+      void manager.wait(handle.id).then(
+        (result) => this.#markExternalAgentSettled(entry, result),
+        (error) => {
+          if (entry.settled) return;
+          entry.summary = { ...entry.summary, status: "failed", lastError: String(error), updatedAt: Date.now() };
+          this.#markExternalAgentSettled(entry);
+        },
+      );
       return summary;
     } catch (error) {
       this.#stepIdle({ type: "RunEnd" });
@@ -1079,7 +1109,10 @@ export class FabricDaemonServer {
       (sum, s) => sum + (s.inProcess ? 0 : s.rssBytes),
       process.memoryUsage().rss,
     );
-    const activeConversations = shardStatuses.reduce((sum, s) => sum + s.activeConversations, 0);
+    let activeConversations = shardStatuses.reduce((sum, s) => sum + s.activeConversations, 0);
+    for (const entry of this.#externalAgents.values()) {
+      if (!entry.settled) activeConversations++;
+    }
     return {
       pid: process.pid,
       protocolVersion: DAEMON_PROTOCOL_VERSION,
@@ -1090,7 +1123,7 @@ export class FabricDaemonServer {
       uptimeMs: Date.now() - this.startedAt,
       connectedClients: this.#clients.size,
       maxShards: this.maxShards,
-      totalConversations: this.#indexDb.totalCount(),
+      totalConversations: this.#indexDb.totalCount() + this.#externalAgents.size,
       activeConversations,
       totalRssBytes,
       shards: shardStatuses,
@@ -1681,6 +1714,7 @@ export class FabricDaemonServer {
       }
       this.#clients.clear();
 
+      const ownsSocket = this.#ownsSocket || this.#server.listening;
       await new Promise<void>((resolve) => {
         if (!this.#server.listening) return resolve();
         this.#server.close(() => resolve());
@@ -1702,7 +1736,7 @@ export class FabricDaemonServer {
       } catch {
         // Best-effort owner cleanup.
       }
-      if (process.platform !== "win32") {
+      if (process.platform !== "win32" && ownsSocket) {
         try { fs.rmSync(this.paths.socketPath, { force: true }); } catch {}
       }
     })();
