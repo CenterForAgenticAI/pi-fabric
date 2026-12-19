@@ -547,6 +547,93 @@ describePosix("Native C11 TTY proxy (pi-fabric-tty)", () => {
     expect(tail).toContain("pi-fabric --session /tmp/demo.jsonl");
   }, 30_000);
 
+  it("execs the installed pi-fabric in the session cwd when the host sends reexec", async () => {
+    const tempDir = makeTempDir("pf-native-reexec-");
+    const asanBin = compileSanitizedBinary(tempDir);
+    expect(asanBin).toBeDefined();
+
+    const fakeDist = path.join(tempDir, "dist");
+    fs.mkdirSync(path.join(fakeDist, "cli", "host"), { recursive: true });
+    const buildHash = "beef12345678";
+    fs.writeFileSync(path.join(fakeDist, "cli", "host", "build-hash.txt"), `${buildHash}\n`, "utf8");
+    const agentDir = path.join(tempDir, "agent");
+    const workDir = path.join(tempDir, "work dir");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+    const runtimeBase = path.join(tempDir, "rt");
+    const paths0 = resolveInteractiveHostPaths({ agentDir, runtimeDir: runtimeBase, buildHash, shardIndex: 0 });
+    fs.mkdirSync(paths0.runtimeDir, { recursive: true, mode: 0o700 });
+    const token = "c".repeat(64);
+
+    const reexecArgv = ["--agent-dir", agentDir, "--session", "/sessions/a b 🚀.jsonl"];
+    const srv = net.createServer((socket) => {
+      let magicChecked = false;
+      const dec = createBinaryClientFrameDecoder();
+      socket.on("data", (chunk: Buffer | string) => {
+        let data = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+        if (!magicChecked) {
+          magicChecked = true;
+          data = data.subarray(4);
+        }
+        for (const msg of dec.push(data)) {
+          if (msg.type === "auth") {
+            socket.write(encodeBinaryHostMessage({ type: "auth_ok", pid: process.pid, buildHash, startedAt: 0 }));
+          } else if (msg.type === "attach") {
+            socket.write(encodeBinaryHostMessage({ type: "raw_mode", enabled: true }));
+            socket.write(encodeBinaryHostMessage({ type: "reexec", argv: reexecArgv, cwd: workDir }));
+            socket.end();
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => srv.listen(paths0.socketPath, resolve));
+    cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
+    fs.writeFileSync(
+      paths0.ownerEnvPath,
+      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=4\n`,
+      { mode: 0o600 },
+    );
+
+    const record = path.join(tempDir, "reexec.txt");
+    const fakeBin = path.join(tempDir, "fake-pi-fabric");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/bin/sh\npwd > "${record}"\nfor a in "$@"; do printf '%s\\n' "$a" >> "${record}"; done\nexit 7\n`,
+      { mode: 0o755 },
+    );
+
+    const child = spawn(asanBin!, ["--offline"], {
+      env: {
+        ...process.env,
+        PI_FABRIC_DIST_DIR: fakeDist,
+        PI_FABRIC_UI_HOST_DIR: runtimeBase,
+        PI_CODING_AGENT_DIR: agentDir,
+        PI_FABRIC_NATIVE_ALLOW_NON_TTY: "1",
+        PI_FABRIC_REEXEC_BIN: fakeBin,
+        ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
+        UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderrText = "";
+    child.stderr.on("data", (buf: Buffer) => {
+      stderrText += buf.toString("utf8");
+    });
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`reexec proxy timed out; stderr=${stderrText}`)), 15_000);
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    expect(stderrText).toBe("");
+    expect(exitCode).toBe(7);
+    const lines = fs.readFileSync(record, "utf8").trimEnd().split("\n");
+    expect(fs.realpathSync(lines[0]!)).toBe(fs.realpathSync(workDir));
+    expect(lines.slice(1)).toEqual(reexecArgv);
+  }, 30_000);
+
   it("sends the terminal's allowlisted window identity in the ATTACH frame", async () => {
     const tempDir = makeTempDir("pf-native-ident-");
     const asanBin = compileSanitizedBinary(tempDir);
