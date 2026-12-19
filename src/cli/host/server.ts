@@ -444,6 +444,8 @@ export class InteractiveHostServer {
     let pendingTerminal: SocketTerminal | undefined;
     let pendingScope: WindowScope | undefined;
     let disconnectedBeforeReady = false;
+    // Aborted when the client goes away before its window is ready, closing any startup prompt.
+    const startupAbort = new AbortController();
     const activeScope = () => attachedWindow?.scope ?? pendingScope;
 
     const authTimer = setTimeout(() => {
@@ -549,6 +551,7 @@ export class InteractiveHostServer {
                 pendingTerminal = terminal;
               },
               isDisconnected: () => disconnectedBeforeReady,
+              signal: startupAbort.signal,
             }),
           )
             .then((win) => {
@@ -590,6 +593,7 @@ export class InteractiveHostServer {
             void attachedWindow.shutdown({ fromSignal: true });
           } else {
             disconnectedBeforeReady = true;
+            startupAbort.abort();
           }
           continue;
         }
@@ -647,6 +651,7 @@ export class InteractiveHostServer {
       clearTimeout(authTimer);
       this.#connections.delete(socket);
       disconnectedBeforeReady = true;
+      startupAbort.abort();
       if (attachedWindow && !attachedWindow.detached) {
         const win = attachedWindow;
         attachedWindow = undefined;
@@ -675,6 +680,7 @@ export class InteractiveHostServer {
     hooks: {
       onTerminalCreated: (terminal: SocketTerminal) => void;
       isDisconnected: () => boolean;
+      signal: AbortSignal;
     },
   ): Promise<HostedInteractiveWindow | undefined> {
     const t0 = performance.now();
@@ -746,6 +752,7 @@ export class InteractiveHostServer {
     hooks: {
       onTerminalCreated: (terminal: SocketTerminal) => void;
       isDisconnected: () => boolean;
+      signal: AbortSignal;
     },
     t0: number,
   ): Promise<HostedInteractiveWindow | undefined> {
@@ -797,6 +804,12 @@ export class InteractiveHostServer {
       (envSessionDir ? path.resolve(expandHome(envSessionDir)) : undefined) ??
       startupSettingsManager.getSessionDir();
 
+    // A startup prompt (session picker, fork confirmation) renders before the runtime exists.
+    if (!this.#themeInitialized) {
+      runOutsideWindowScope(() => {
+        sdk.initTheme(startupSettingsManager.getTheme(), false);
+      });
+    }
     const opened = await openInteractiveSessionManager({
       parsed,
       cwd: effectiveCwd,
@@ -806,6 +819,7 @@ export class InteractiveHostServer {
       sdk,
       terminal: socketTerminal,
       exitProcessOnCancel: false,
+      signal: hooks.signal,
     });
     if (opened.kind === "cancelled") {
       this.#send(socket, { type: "exit", code: 0 });

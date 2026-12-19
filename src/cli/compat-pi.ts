@@ -235,8 +235,15 @@ async function flushStdout(): Promise<void> {
   }
 }
 
-type TransientScreenOptions = { terminal?: Terminal };
+type TransientScreenOptions = { terminal?: Terminal; signal?: AbortSignal };
 
+type TransientScreen = Awaited<ReturnType<typeof openTransientScreen>>;
+
+/**
+ * A short-lived TUI for a startup prompt. With a supplied terminal (the shared daemon) it leaves
+ * process-wide state alone: other windows in the process own the theme, capability overrides and
+ * keybindings. Keybindings changed while the screen is open are restored when it stops.
+ */
 async function openTransientScreen(
   agentDir: string,
   settingsManager: SettingsManager,
@@ -248,23 +255,83 @@ async function openTransientScreen(
     ProcessTerminal,
     TUI_KEYBINDINGS,
     TuiMainScreen,
+    getKeybindings,
     setCapabilityOverrides,
     setKeybindings,
   } = await import("@earendil-works/pi-tui");
-  setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
-  // Transient screen: do not start a persistent fs.watch theme watcher.
-  sdk.initTheme(settingsManager.getTheme(), false);
-  setKeybindings(new TuiKeybindingsManager(TUI_KEYBINDINGS));
-  const terminal = options?.terminal ?? new ProcessTerminal();
   const isLocalProcessTerminal = options?.terminal === undefined;
+  const previousKeybindings = getKeybindings();
+  if (isLocalProcessTerminal) {
+    setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
+    // Transient screen: do not start a persistent fs.watch theme watcher.
+    sdk.initTheme(settingsManager.getTheme(), false);
+    setKeybindings(new TuiKeybindingsManager(TUI_KEYBINDINGS));
+  }
+  const terminal = options?.terminal ?? new ProcessTerminal();
   const ui = new TuiMainScreen(terminal, settingsManager.getShowHardwareCursor(), agentDir);
   ui.setClearOnShrink(settingsManager.getClearOnShrink());
+  let stopped = false;
   const stop = async (): Promise<void> => {
-    ui.stop();
+    if (stopped) return;
+    stopped = true;
+    try {
+      // Erase the prompt so it does not stay in scrollback above the session.
+      ui.clear();
+      ui.renderNow();
+      ui.stop();
+    } finally {
+      setKeybindings(previousKeybindings);
+    }
     if (isLocalProcessTerminal) await flushStdout();
   };
   return { ui, stop, isLocalProcessTerminal, setKeybindings };
 }
+
+/**
+ * Mounts a prompt on a transient screen and settles once: with the prompt's value, with
+ * `cancelValue` when `signal` aborts, or with the error thrown while mounting. The screen is
+ * stopped (and keybindings restored) before the promise settles on every path.
+ */
+function runTransientPrompt<T>(
+  screen: TransientScreen,
+  cancelValue: T,
+  signal: AbortSignal | undefined,
+  mount: (finish: (value: T) => void) => { dispose?: () => void },
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let mounted: { dispose?: () => void } | undefined;
+    const settle = (outcome: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      try {
+        mounted?.dispose?.();
+      } catch {
+        // The prompt is going away either way; teardown continues.
+      }
+      void screen
+        .stop()
+        .catch(() => undefined)
+        .finally(outcome);
+    };
+    const finish = (value: T) => settle(() => resolve(value));
+    const onAbort = () => finish(cancelValue);
+    if (signal?.aborted) {
+      finish(cancelValue);
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      mounted = mount(finish);
+      screen.ui.start();
+    } catch (error) {
+      settle(() => reject(error));
+    }
+  });
+}
+
+const EXIT_REQUESTED = Symbol("exit-requested");
 
 export async function pickSessionInteractively(
   cwd: string,
@@ -274,45 +341,40 @@ export async function pickSessionInteractively(
   sdk: typeof import("@earendil-works/pi-coding-agent"),
   options?: TransientScreenOptions & { exitProcessOnCancel?: boolean },
 ): Promise<string | null> {
+  if (options?.signal?.aborted) return null;
   const screen = await openTransientScreen(agentDir, settingsManager, sdk, options);
   const { ui } = screen;
-  return new Promise<string | null>((resolve) => {
-    let resolved = false;
-    const done = (selected: string | null) => {
-      if (resolved) return;
-      resolved = true;
-      void screen.stop().then(() => resolve(selected));
-    };
-    const selector = new sdk.SessionSelectorComponent(
-      (onProgress, signal) => sdk.SessionManager.list(cwd, sessionDir, onProgress, signal),
-      (onProgress, signal) => sdk.SessionManager.listAll(sessionDir, onProgress, signal),
-      (selectedPath) => done(selectedPath),
-      () => done(null),
-      () => {
-        if (resolved) return;
-        resolved = true;
-        void screen.stop().then(() => {
-          if (options?.exitProcessOnCancel !== false && screen.isLocalProcessTerminal) {
-            process.exit(0);
-          } else {
-            resolve(null);
-          }
-        });
-      },
-      () => ui.requestRender(),
-      { showRenameHint: false },
-    );
-    // Register the selector's Pi KeybindingsManager (including user keybindings.json)
-    // globally so child TUI inputs and SelectList honor user-configured keys.
-    const selectorKeybindings = (selector as unknown as { keybindings?: Parameters<typeof screen.setKeybindings>[0] })
-      .keybindings;
-    if (selectorKeybindings) {
-      screen.setKeybindings(selectorKeybindings);
-    }
-    ui.addChild(selector);
-    ui.setFocus(selector.getSessionList());
-    ui.start();
-  });
+  const selected = await runTransientPrompt<string | null | typeof EXIT_REQUESTED>(
+    screen,
+    null,
+    options?.signal,
+    (finish) => {
+      const selector = new sdk.SessionSelectorComponent(
+        (onProgress, signal) => sdk.SessionManager.list(cwd, sessionDir, onProgress, signal),
+        (onProgress, signal) => sdk.SessionManager.listAll(sessionDir, onProgress, signal),
+        (selectedPath) => finish(selectedPath),
+        () => finish(null),
+        () => finish(EXIT_REQUESTED),
+        () => ui.requestRender(),
+        { showRenameHint: false },
+      );
+      // Register the selector's Pi KeybindingsManager (including user keybindings.json)
+      // globally so child TUI inputs and SelectList honor user-configured keys.
+      const selectorKeybindings = (selector as unknown as { keybindings?: Parameters<typeof screen.setKeybindings>[0] })
+        .keybindings;
+      if (selectorKeybindings) {
+        screen.setKeybindings(selectorKeybindings);
+      }
+      ui.addChild(selector);
+      ui.setFocus(selector.getSessionList());
+      return {};
+    },
+  );
+  if (selected === EXIT_REQUESTED) {
+    if (options?.exitProcessOnCancel !== false && screen.isLocalProcessTerminal) process.exit(0);
+    return null;
+  }
+  return selected;
 }
 
 /** Yes/No prompt drawn on the given terminal (works for daemon socket terminals, unlike readline). */
@@ -323,25 +385,19 @@ async function confirmInteractively(
   sdk: typeof import("@earendil-works/pi-coding-agent"),
   options?: TransientScreenOptions,
 ): Promise<boolean> {
+  if (options?.signal?.aborted) return false;
   const screen = await openTransientScreen(agentDir, settingsManager, sdk, options);
-  return new Promise<boolean>((resolve) => {
-    let resolved = false;
-    const done = (confirmed: boolean) => {
-      if (resolved) return;
-      resolved = true;
-      selector.dispose();
-      void screen.stop().then(() => resolve(confirmed));
-    };
+  return runTransientPrompt(screen, false, options?.signal, (finish) => {
     const selector = new sdk.ExtensionSelectorComponent(
       message,
       ["Yes", "No"],
-      (option) => done(option === "Yes"),
-      () => done(false),
+      (option) => finish(option === "Yes"),
+      () => finish(false),
       { tui: screen.ui },
     );
     screen.ui.addChild(selector);
     screen.ui.setFocus(selector);
-    screen.ui.start();
+    return selector;
   });
 }
 
@@ -354,6 +410,8 @@ export async function openInteractiveSessionManager(options: {
   sdk: typeof import("@earendil-works/pi-coding-agent");
   terminal?: Terminal;
   exitProcessOnCancel?: boolean;
+  /** Aborting closes any open session prompt and yields `{ kind: "cancelled" }` (daemon client disconnects). */
+  signal?: AbortSignal;
 }): Promise<{ kind: "ready"; sessionManager: SessionManager } | { kind: "cancelled" } | { kind: "error"; message: string }> {
   const { parsed, cwd, agentDir, sessionDir, settingsManager, sdk } = options;
   let sessionManager: SessionManager;
@@ -381,20 +439,28 @@ export async function openInteractiveSessionManager(options: {
     if (resolved.type === "global") {
       // Match pi: a session from another project is forked into this cwd, never reopened in place.
       const fork = await confirmInteractively(
-        `Session found in different project: ${resolved.cwd}\nFork this session into current directory?`,
+        `Session found in different project: ${resolved.cwd || path.dirname(resolved.path)}\nFork this session into current directory?`,
         agentDir,
         settingsManager,
         sdk,
-        options.terminal ? { terminal: options.terminal } : undefined,
+        {
+          ...(options.terminal ? { terminal: options.terminal } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        },
       );
       if (!fork) return { kind: "cancelled" };
-      sessionManager = sdk.SessionManager.forkFrom(resolved.path, cwd, sessionDir);
+      try {
+        sessionManager = sdk.SessionManager.forkFrom(resolved.path, cwd, sessionDir);
+      } catch (error) {
+        return { kind: "error", message: error instanceof Error ? error.message : String(error) };
+      }
     } else {
       sessionManager = sdk.SessionManager.open(resolved.path, sessionDir);
     }
   } else if (parsed.resume) {
     const selectedPath = await pickSessionInteractively(cwd, sessionDir, agentDir, settingsManager, sdk, {
       ...(options.terminal ? { terminal: options.terminal } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
       ...(options.exitProcessOnCancel !== undefined ? { exitProcessOnCancel: options.exitProcessOnCancel } : {}),
     });
     if (!selectedPath) return { kind: "cancelled" };
