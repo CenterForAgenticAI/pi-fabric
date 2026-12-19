@@ -242,7 +242,8 @@ type TransientScreen = Awaited<ReturnType<typeof openTransientScreen>>;
 /**
  * A short-lived TUI for a startup prompt. With a supplied terminal (the shared daemon) it leaves
  * process-wide state alone: other windows in the process own the theme, capability overrides and
- * keybindings. Keybindings changed while the screen is open are restored when it stops.
+ * keybindings, so the caller must have initialized the theme. On the local process terminal it
+ * owns that state and restores the keybindings it installed when it stops.
  */
 async function openTransientScreen(
   agentDir: string,
@@ -261,30 +262,49 @@ async function openTransientScreen(
   } = await import("@earendil-works/pi-tui");
   const isLocalProcessTerminal = options?.terminal === undefined;
   const previousKeybindings = getKeybindings();
+  let installedKeybindings: Parameters<typeof setKeybindings>[0] | undefined;
+  /** Installs keybindings process-wide; a no-op on a supplied terminal, where other windows own them. */
+  const installKeybindings = (keybindings: Parameters<typeof setKeybindings>[0]): void => {
+    if (!isLocalProcessTerminal) return;
+    installedKeybindings = keybindings;
+    setKeybindings(keybindings);
+  };
   if (isLocalProcessTerminal) {
     setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
     // Transient screen: do not start a persistent fs.watch theme watcher.
     sdk.initTheme(settingsManager.getTheme(), false);
-    setKeybindings(new TuiKeybindingsManager(TUI_KEYBINDINGS));
+    installKeybindings(new TuiKeybindingsManager(TUI_KEYBINDINGS));
   }
   const terminal = options?.terminal ?? new ProcessTerminal();
   const ui = new TuiMainScreen(terminal, settingsManager.getShowHardwareCursor(), agentDir);
   ui.setClearOnShrink(settingsManager.getClearOnShrink());
+  let started = false;
   let stopped = false;
+  const start = (): void => {
+    if (started || stopped) return;
+    started = true;
+    ui.start();
+  };
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
     try {
-      // Erase the prompt so it does not stay in scrollback above the session.
-      ui.clear();
-      ui.renderNow();
-      ui.stop();
+      if (started) {
+        try {
+          // Erase the prompt so it does not stay in scrollback above the session.
+          ui.clear();
+          ui.renderNow();
+        } finally {
+          ui.stop();
+        }
+      }
     } finally {
-      setKeybindings(previousKeybindings);
+      // Restore only what this screen installed and nobody has replaced since.
+      if (installedKeybindings && getKeybindings() === installedKeybindings) setKeybindings(previousKeybindings);
     }
     if (isLocalProcessTerminal) await flushStdout();
   };
-  return { ui, stop, isLocalProcessTerminal, setKeybindings };
+  return { ui, start, stop, isLocalProcessTerminal, installKeybindings };
 }
 
 /**
@@ -324,7 +344,7 @@ function runTransientPrompt<T>(
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
       mounted = mount(finish);
-      screen.ui.start();
+      screen.start();
     } catch (error) {
       settle(() => reject(error));
     }
@@ -360,10 +380,10 @@ export async function pickSessionInteractively(
       );
       // Register the selector's Pi KeybindingsManager (including user keybindings.json)
       // globally so child TUI inputs and SelectList honor user-configured keys.
-      const selectorKeybindings = (selector as unknown as { keybindings?: Parameters<typeof screen.setKeybindings>[0] })
+      const selectorKeybindings = (selector as unknown as { keybindings?: Parameters<typeof screen.installKeybindings>[0] })
         .keybindings;
       if (selectorKeybindings) {
-        screen.setKeybindings(selectorKeybindings);
+        screen.installKeybindings(selectorKeybindings);
       }
       ui.addChild(selector);
       ui.setFocus(selector.getSessionList());
@@ -410,6 +430,10 @@ export async function openInteractiveSessionManager(options: {
   sdk: typeof import("@earendil-works/pi-coding-agent");
   terminal?: Terminal;
   exitProcessOnCancel?: boolean;
+  /**
+   * With `terminal` (the shared daemon) prompts leave process-wide TUI state alone, so the caller
+   * must have called `initTheme` first.
+   */
   /** Aborting closes any open session prompt and yields `{ kind: "cancelled" }` (daemon client disconnects). */
   signal?: AbortSignal;
 }): Promise<{ kind: "ready"; sessionManager: SessionManager } | { kind: "cancelled" } | { kind: "error"; message: string }> {

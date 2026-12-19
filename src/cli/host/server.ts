@@ -160,6 +160,7 @@ export class InteractiveHostServer {
   #sdkPromise: Promise<typeof import("@earendil-works/pi-coding-agent")> | undefined;
   #tuiPromise: Promise<typeof import("@earendil-works/pi-tui")> | undefined;
   #themeInitialized = false;
+  #startupThemeInitialized = false;
 
   readonly #sharedModelRuntimes = new Map<string, Promise<ModelRuntime>>();
   readonly #activeWindows = new Map<string, HostedInteractiveWindow>();
@@ -558,7 +559,10 @@ export class InteractiveHostServer {
               attachInFlight = false;
               pendingTerminal = undefined;
               pendingScope = undefined;
-              if (!win) return;
+              if (!win) {
+                this.#armIdleTimer();
+                return;
+              }
               if (disconnectedBeforeReady) {
                 void win.shutdown({ fromSignal: true });
                 return;
@@ -805,7 +809,9 @@ export class InteractiveHostServer {
       startupSettingsManager.getSessionDir();
 
     // A startup prompt (session picker, fork confirmation) renders before the runtime exists.
-    if (!this.#themeInitialized) {
+    // Once per daemon; the first runtime re-initializes it with its trusted settings below.
+    if (!this.#themeInitialized && !this.#startupThemeInitialized) {
+      this.#startupThemeInitialized = true;
       runOutsideWindowScope(() => {
         sdk.initTheme(startupSettingsManager.getTheme(), false);
       });
