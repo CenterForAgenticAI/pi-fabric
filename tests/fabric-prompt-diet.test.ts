@@ -11,7 +11,8 @@ import { CapturedToolCatalog } from "../src/capture/catalog.js";
 import { builtinModelGuidance } from "../src/components/builtin-guidance.js";
 import { DEFAULT_FABRIC_CONFIG } from "../src/config.js";
 import { ActionRegistry } from "../src/core/action-registry.js";
-import { extensionToolRosterGuidance } from "../src/core/system-guidance.js";
+import { JEV_ACTION_DESCRIPTORS } from "../src/providers/jev-provider.js";
+import { extensionToolRosterGuidance, fabricExecutionKernelGuidance } from "../src/core/system-guidance.js";
 import { fabricToolLoadout } from "../src/core/tool-ownership.js";
 import { FabricExecutionService } from "../src/execution-service.js";
 import { CapturedToolsProvider } from "../src/providers/captured-tools-provider.js";
@@ -57,6 +58,24 @@ describe("fabric prompt diet", () => {
     const changes = fabricToolLoadout(loadout, true);
     expect(changes?.hiddenDeclarations).toEqual(["read", "mcp_huge"]);
     expect(changes?.descriptions).toBeUndefined();
+  });
+
+  it("separates discovery and reference skills from manual workflows across kernels", () => {
+    for (const [kernel, profile, lookup] of [
+      ["typescript", "additive", "tools.describe({ref})"],
+      ["typescript", "native", "fabric.tools.describe({ref})"],
+      ["python", "additive", "tools.describe(ref=ref)"],
+    ] as const) {
+      const guidance = fabricExecutionKernelGuidance(true, kernel, "monty", profile);
+      expect(guidance).toContain(lookup);
+      expect(guidance).toContain("promptGuidelines");
+      expect(guidance).toContain("fabric-exec");
+      expect(guidance).toContain("user-invoked only");
+    }
+    for (const name of ["run", "spawn", "evaluate"]) {
+      expect(JEV_ACTION_DESCRIPTORS.find(d => d.name === name)?.description).toContain("/skill:fabric-jev (user-invoked only)");
+    }
+    expect(JEV_ACTION_DESCRIPTORS.find(d => d.name === "evaluate")?.description).toContain("consumes API credits");
   });
 
   it("omits the static Jev lecture from builtinModelGuidance", () => {
