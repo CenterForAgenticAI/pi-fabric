@@ -4,6 +4,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import v8 from "node:v8";
 import type { AgentSessionRuntime, ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   ownerHeartbeatFields,
@@ -298,6 +299,13 @@ export class InteractiveHostServer {
     this.#armIdleTimer();
   }
 
+  // Session restore can allocate well beyond the steady-state window cost.
+  // Leave room for those allocations and for work in existing windows.
+  #hasHeapHeadroom(): boolean {
+    const { used_heap_size, heap_size_limit } = v8.getHeapStatistics();
+    return used_heap_size < heap_size_limit * 0.6;
+  }
+
   #buildOwnerRecord(heartbeatAt: number): InteractiveHostOwnerRecord {
     return {
       format: INTERACTIVE_HOST_OWNER_FORMAT,
@@ -309,6 +317,7 @@ export class InteractiveHostServer {
       agentDir: this.paths.agentDir,
       shardIndex: this.#shardIndex,
       activeWindows: this.#activeWindows.size + this.#detachedWindows.size + this.#pendingAttaches,
+      accepting: this.#hasHeapHeadroom(),
       maxWindows: this.#maxWindows,
       startedAt: this.startedAt,
       readyAt: this.#readyAt,
@@ -714,10 +723,17 @@ export class InteractiveHostServer {
 
     // Spill new windows to the next shard once this shard reaches capacity.
     const currentLoad = this.#activeWindows.size + this.#detachedWindows.size + this.#pendingAttaches;
-    if (currentLoad >= this.#maxWindows && this.#shardIndex + 1 < this.#maxShards) {
+    const hasHeadroom = this.#hasHeapHeadroom();
+    if (!hasHeadroom || currentLoad >= this.#maxWindows) {
       this.#scheduleOwnerRefresh(true);
-      this.#send(socket, { type: "redirect", shardIndex: this.#shardIndex + 1 });
-      return undefined;
+      if (this.#shardIndex + 1 < this.#maxShards) {
+        this.#send(socket, { type: "redirect", shardIndex: this.#shardIndex + 1 });
+        if (!this.#pendingAttaches) this.#armIdleTimer();
+        return undefined;
+      }
+      if (!hasHeadroom) {
+        throw new Error("Interactive hosts are under memory pressure. Retry with pi-fabric --isolated.");
+      }
     }
 
     this.#pendingAttaches += 1;

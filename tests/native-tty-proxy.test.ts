@@ -1,10 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import v8 from "node:v8";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { InteractiveHostClient } from "../src/cli/host/client.js";
@@ -16,6 +17,8 @@ import {
   INTERACTIVE_HOST_BINARY_MAGIC,
   INTERACTIVE_HOST_BINARY_PROTOCOL_VERSION,
   parseWindowShardIndex,
+  resolveInteractiveHostMaxShards,
+  resolveInteractiveHostMaxWindows,
   resolveInteractiveHostPaths,
   type ClientToHostMessage,
   type HostToClientMessage,
@@ -64,6 +67,16 @@ async function createOfflineModelRuntime(agentDir: string): Promise<ModelRuntime
 }
 
 describe("Interactive Host Binary v2 protocol and sharding", () => {
+  it("spills after six windows and allows capacity for at least 65 sessions", () => {
+    vi.stubEnv("PI_FABRIC_UI_HOST_MAX_WINDOWS", undefined);
+    vi.stubEnv("PI_FABRIC_UI_HOST_SHARDS", undefined);
+    cleanup.push(() => vi.unstubAllEnvs());
+    expect(resolveInteractiveHostMaxWindows()).toBe(6);
+    expect(resolveInteractiveHostMaxShards()).toBe(32);
+    expect(resolveInteractiveHostMaxWindows(16)).toBe(16);
+    expect(resolveInteractiveHostMaxShards(4)).toBe(4);
+  });
+
   it("round-trips every client and host Binary v2 message including fragmented chunks", () => {
     const clientMessages: ClientToHostMessage[] = [
       { type: "auth", protocolVersion: INTERACTIVE_HOST_BINARY_PROTOCOL_VERSION, token: "deadbeef".repeat(8) },
@@ -218,6 +231,31 @@ describe("Interactive Host Binary v2 protocol and sharding", () => {
     expect(parseWindowShardIndex("s99-outofrange")).toBeUndefined();
   });
 
+  it.each([0, 1])("checks heap pressure before accepting a new window on shard %i", async (shardIndex) => {
+    const options = {
+      agentDir: makeTempDir("pf-heap-agent-"),
+      runtimeDir: path.join(makeTempDir("pf-heap-rt-"), "ui"),
+      buildHash: "deadbeef1234",
+      shardIndex, maxShards: 2, maxWindows: 6, idleExitMs: 0,
+    };
+    const host = await InteractiveHostServer.start({ ...options, skipPrewarm: true, modelRuntimeFactory: createOfflineModelRuntime });
+    cleanup.push(() => host.close());
+    const client = (await InteractiveHostClient.connectExisting(options))!;
+    cleanup.push(() => client.close());
+    const stats = v8.getHeapStatistics();
+    const heap = vi.spyOn(v8, "getHeapStatistics").mockReturnValue({ ...stats, used_heap_size: 700, heap_size_limit: 1000 });
+    cleanup.push(() => heap.mockRestore());
+    const reply = new Promise<HostToClientMessage>((resolve) => client.onMessage(resolve));
+    client.send({ type: "attach", cwd: options.agentDir, argv: ["--no-session", "--offline", "--no-extensions"], columns: 80, rows: 24 });
+    expect(await reply).toMatchObject(shardIndex === 0
+      ? { type: "redirect", shardIndex: 1 }
+      : { type: "exit", code: 1, stderr: expect.stringContaining("--isolated") });
+    expect(JSON.parse(fs.readFileSync(host.paths.ownerPath, "utf8")).accepting).toBe(false);
+    expect(fs.readFileSync(host.paths.ownerEnvPath, "utf8")).toContain("accepting=0");
+    expect(InteractiveHostClient.selectShardIndex({ agentDir: options.agentDir, runtimeDir: options.runtimeDir,
+      buildHash: options.buildHash, maxShards: 2 })).toBe(shardIndex === 0 ? 1 : 0);
+  });
+
   it("redirects overflow attaches to the next shard and updates owner.env", async () => {
     const agentDir = makeTempDir("pf-shard-agent-");
     const runtimeBase = path.join(makeTempDir("pf-shard-rt-"), "ui");
@@ -349,7 +387,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     return fs.existsSync(built) ? built : undefined;
   }
 
-  it("handles attach, 512 KiB streaming, redirect, external editor, and exit", async () => {
+  it.each([false, true])("handles attach, 512 KiB streaming, redirect, external editor, and exit (pressure: %s)", async (pressured) => {
     const nativeBin = resolveCompiledNativeBinary();
     if (!nativeBin) return;
     const tempDir = makeTempDir("pf-native-tty-");
@@ -371,6 +409,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     const token0 = "a".repeat(64);
     const token1 = "b".repeat(64);
 
+    let firstShardAttaches = 0;
     // Mock shard 0: authenticates binary v2, then immediately redirects to shard 1.
     const srv0 = net.createServer((socket) => {
       let magicChecked = false;
@@ -387,6 +426,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
             expect(msg.token).toBe(token0);
             socket.write(encodeBinaryHostMessage({ type: "auth_ok", pid: process.pid, buildHash, startedAt: 0 }));
           } else if (msg.type === "attach") {
+            firstShardAttaches++;
             socket.write(encodeBinaryHostMessage({ type: "redirect", shardIndex: 1 }));
           }
         }
@@ -396,7 +436,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv0.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token0}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
+      `v=1\npid=${process.pid}\ntoken=${token0}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n${pressured ? "accepting=0\n" : ""}`,
       { mode: 0o600 },
     );
 
@@ -505,6 +545,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
 
     expect(stderrText).toBe("");
     expect(exitCode).toBe(0);
+    expect(firstShardAttaches).toBe(pressured ? 0 : 1);
     expect(stdoutBytes).toBeGreaterThanOrEqual(512 * 1024);
     expect(editorResultSeen).toEqual({
       type: "editor_result",

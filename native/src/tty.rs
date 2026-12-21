@@ -22,9 +22,9 @@ use crate::tty_win as platform;
 pub const PFU2_MAGIC: &[u8; 4] = b"PFU2";
 pub const PFU2_PROTO_VERSION: u16 = 2;
 pub const PFU2_MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
-pub const PFU2_DEFAULT_MAX_SHARDS: i32 = 8;
+pub const PFU2_DEFAULT_MAX_SHARDS: i32 = 32;
 pub const PFU2_MAX_SHARDS_CAP: i32 = 64;
-pub const PFU2_DEFAULT_MAX_WINDOWS: i32 = 256;
+pub const PFU2_DEFAULT_MAX_WINDOWS: i32 = 6;
 pub const PFU2_STARTUP_TIMEOUT_MS: u64 = 20_000;
 pub const PFU2_LOCK_STALE_SEC: u64 = 15;
 
@@ -56,6 +56,7 @@ pub struct HostOwnerInfo {
     pub shard: i32,
     pub windows: i32,
     pub max_windows: i32,
+    pub accepting: bool,
     pub token: String,
     pub socket_path: String,
 }
@@ -376,6 +377,7 @@ pub fn read_live_owner_env(shard_dir: &Path) -> Option<HostOwnerInfo> {
         shard: 0,
         windows: 0,
         max_windows: PFU2_DEFAULT_MAX_WINDOWS,
+        accepting: true,
         token: String::new(),
         socket_path: String::new(),
     };
@@ -389,6 +391,7 @@ pub fn read_live_owner_env(shard_dir: &Path) -> Option<HostOwnerInfo> {
             "pid" => info.pid = v.parse().unwrap_or(0),
             "shard" => info.shard = v.parse().unwrap_or(0),
             "windows" => info.windows = v.parse().unwrap_or(0),
+            "accepting" => info.accepting = v != "0",
             "max_windows" => info.max_windows = v.parse().unwrap_or(PFU2_DEFAULT_MAX_WINDOWS),
             "token" => info.token = v.to_string(),
             "socket" => info.socket_path = v.to_string(),
@@ -415,7 +418,7 @@ fn select_initial_shard(base_runtime_dir: &Path, max_shards: i32, max_windows: i
         } else {
             max_windows
         };
-        if owner.windows < cap || i == max_shards - 1 {
+        if (owner.accepting && owner.windows < cap) || i == max_shards - 1 {
             return i;
         }
     }
