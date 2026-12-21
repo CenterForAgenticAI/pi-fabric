@@ -14,6 +14,15 @@ export type PiCoreToolName = (typeof PI_CORE_TOOL_NAMES)[number];
 /** A tool guideline about "a codemode script" (Pi native codemode results); see core-override-guidance.ts. */
 export const isCodemodeScriptGuideline = (guideline: string): boolean => /\bcodemode script\b/i.test(guideline);
 
+/** Return non-empty tool promptGuidelines entries when defined, or undefined when empty. */
+export const normalizePromptGuidelines = (
+  guidelines: readonly string[] | undefined,
+): string[] | undefined => {
+  if (!Array.isArray(guidelines) || guidelines.length === 0) return undefined;
+  const normalized = guidelines.filter((rule): rule is string => typeof rule === "string" && rule.trim().length > 0);
+  return normalized.length > 0 ? normalized : undefined;
+};
+
 const PI_SHELL_TOOL_NAMES = ["bash", "powershell"] as const;
 export type PiShellToolName = (typeof PI_SHELL_TOOL_NAMES)[number];
 

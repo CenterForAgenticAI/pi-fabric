@@ -14,6 +14,7 @@ import { CapturedToolCatalog } from "../capture/catalog.js";
 import { readFabricBashMiddleware } from "../core/shell-middleware.js";
 import {
   isPiShellToolName,
+  normalizePromptGuidelines,
   PI_CORE_TOOL_NAMES,
   type PiCoreToolName,
 } from "../core/pi-tools.js";
@@ -393,6 +394,7 @@ export class PiToolsProvider implements FabricProvider {
     );
     return descriptors
       .filter((descriptor): descriptor is FabricActionDescriptor => descriptor !== undefined)
+      .map(({ promptGuidelines: _promptGuidelines, ...descriptor }) => descriptor)
       .filter((descriptor) =>
         query ? `${descriptor.name} ${descriptor.description}`.toLowerCase().includes(query) : true,
       );
@@ -422,7 +424,11 @@ export class PiToolsProvider implements FabricProvider {
     }
     const tool = this.#tools[name];
     if (!tool || this.#requireCapturedOverrides) return undefined;
-    return this.#descriptor(name, tool);
+    const promptGuidelines = normalizePromptGuidelines(tool.promptGuidelines);
+    return {
+      ...this.#descriptor(name, tool),
+      ...(promptGuidelines ? { promptGuidelines } : {}),
+    };
   }
 
   prepareArguments(actionName: string, args: Record<string, unknown>): Record<string, unknown> {

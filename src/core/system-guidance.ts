@@ -31,6 +31,7 @@ export const fabricExecutionKernelGuidance = (fullCodeMode: boolean, kernel: Fab
     fullCodeMode
       ? "Pi Fabric full code mode: `fabric_exec` is the only way to call Pi core tools — use them as `pi.*` inside `code`."
       : "Pi Fabric is in orchestration-only mode. Pi core and registered extension tools stay on their native direct execution path; inside fabric_exec, `pi.*` and `extensions.*` are unavailable.",
+    `For unfamiliar actions, check \`${kernel === "python" ? "tools.describe(ref=ref)" : profile === "native" ? "fabric.tools.describe({ref})" : "tools.describe({ref})"}\` for inputSchema and promptGuidelines. Load a matching available reference skill only as needed (fabric-exec for advanced contracts). Workflows like /skill:fabric-jev are user-invoked only. Jev evaluation sends data and costs credits; get permission first.`,
     // Files the model has not opened (images in particular) must be read before
     // use; this line rides the turn-stable kernel guidance so provider prefix
     // caches stay warm.
@@ -133,7 +134,7 @@ export const extensionToolRosterGuidance = (
     else groups.set(label, [tool.name]);
   }
   return [
-    `Registered extension tools are callable inside fabric_exec as \`extensions.<name>(args)\`; run \`${nativeProfile ? "fabric.tools" : "tools"}.list\` for full descriptions and schemas before re-implementing an effect with pi.bash.`,
+    `Registered extension tools are callable inside fabric_exec as \`extensions.<name>(args)\`; run \`${nativeProfile ? "fabric.tools" : "tools"}.list\` or \`${nativeProfile ? "fabric.tools" : "tools"}.describe\` before re-implementing an effect with pi.bash. List finds names; describe gives schemas and usage rules.`,
     ...[...groups.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([label, names]) => "- " + label + ": " + names.join(", ")),

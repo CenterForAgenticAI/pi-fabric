@@ -970,7 +970,7 @@ export class ActionRegistry {
       }
     }
     matches.splice(0, matches.length, ...this.#policyActions(matches));
-    if (matches.length === 1) return matches[0]!;
+    if (matches.length === 1) return this.describe(matches[0]!.ref, context);
     if (matches.length > 1) {
       throw new Error(
         `"${ref}" matches ${matches.length} Fabric actions; qualify with provider.action: ` +
