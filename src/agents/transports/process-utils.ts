@@ -137,6 +137,11 @@ const missingRuntimeError = (execPath: string, requireNode: boolean, requireBun 
 };
 
 // Transports launch the worker (a .js module) as `<runtime> worker.js args`.
+export function runtimeLoaderDiagnostic(stderr: string | undefined): string | undefined {
+  if (!stderr || !/^(?:dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found)|[^\n]*error while loading shared libraries:)/i.test(stderr)) return undefined;
+  return stderr.slice(0, 512).replace(/[\x00-\x1f\x7f]/g, " ");
+}
+
 // A long-lived parent can outlive a Homebrew upgrade. Keep the formula's
 // symlink (not its realpath) and never search the project PATH for a replacement.
 export function stableNodePath(execPath: string): string {

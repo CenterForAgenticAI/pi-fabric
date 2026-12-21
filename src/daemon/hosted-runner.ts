@@ -9,6 +9,7 @@ import type {
 } from "../agents/runner-registry.js";
 import type { AgentUsage } from "../agents/types.js";
 import { FabricDaemonClient, type DaemonClientOptions, type DaemonSettlementEvent } from "./client.js";
+import { runtimeLoaderDiagnostic } from "../agents/transports/process-utils.js";
 import type { DaemonConversationSummary, DaemonPendingApproval } from "./protocol.js";
 
 export interface SharedDaemonLocator {
@@ -354,13 +355,14 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       }).catch((error: unknown) => {
         // Older daemons send only the pre-ready exit message over RPC.
         const message = error instanceof Error ? error.message : String(error);
-        if (!/^Shard \d+ exited before ready \([^)]+\): (?:dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found)|[^\n]*error while loading shared libraries:)/i.test(message)) {
+        const loader = runtimeLoaderDiagnostic(/^Shard \d+ exited before ready \([^)]+\): ([\s\S]*)$/.exec(message)?.[1]);
+        if (!loader) {
           throw error;
         }
         reporter.fail({
           retryable: false,
           error: "Shard runtime loader failed. Verify Node works, then when workers are idle run pi-fabric daemon stop and pi-fabric daemon start with the matching build. " +
-            `Diagnostic: ${message.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 512)}`,
+            `Diagnostic: ${loader}`,
         });
         return undefined;
       });
