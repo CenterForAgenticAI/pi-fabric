@@ -20,6 +20,7 @@ import type {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { openInteractiveDurableStorage } from "../durable/interactive-storage.js";
+import { piBuiltinExtensions } from "../core/pi-builtin-extensions.js";
 import { installWorkerSdkHooks } from "../durable/sdk-hooks.js";
 
 const HOST_RUNNERS_SYMBOL = Symbol.for("pi-fabric.host-extension-runners.v1");
@@ -528,9 +529,6 @@ export async function createDurableInteractiveRuntime(
   const {
     createAgentSessionRuntime,
     createAgentSessionServices,
-    createCodemodeExtension,
-    createMcpExtension,
-    createToolSearchExtension,
     ProjectTrustStore,
     SettingsManager: SettingsManagerCtor,
     hasTrustRequiringProjectResources,
@@ -546,13 +544,7 @@ export async function createDurableInteractiveRuntime(
   const trustStore = new ProjectTrustStore(options.agentDir);
   const startupGlobalSettings = SettingsManagerCtor.create(options.cwd, options.agentDir, { projectTrusted: false });
   const projectTrustByCwd = new Map<string, boolean>();
-  const extensionFactories = [
-    { name: "codemode", factory: createCodemodeExtension(), replaceable: true, builtin: true },
-    { name: "tool-search", factory: createToolSearchExtension(), replaceable: true, builtin: true },
-    ...(parsed.noMcp
-      ? []
-      : [{ name: "mcp", factory: createMcpExtension(), replaceable: true, builtin: true }]),
-  ];
+  const extensionFactories = piBuiltinExtensions(sdk, { noMcp: parsed.noMcp === true });
 
   let activeClose: (() => Promise<void>) | undefined;
   const closeActiveDurable = async (): Promise<void> => {
