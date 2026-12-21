@@ -2,6 +2,7 @@ import type { AgentRunRequest } from "./types.js";
 import { isFabricThinking, normalizeThinkingBounds } from "../thinking.js";
 import { aliasThinking, assertExactModelRequest, type FabricModelAliases } from "../core/model-resolution.js";
 import { isFabricRunnerId } from "./runner-registry.js";
+import { checkedChildMaxTurns } from "./child-limits.js";
 
 const stringArray = (value: unknown): string[] | undefined => {
   if (value === undefined) return undefined;
@@ -17,7 +18,7 @@ const checkedKernel = (value: unknown): AgentRunRequest["kernel"] => {
 
 export const normalizeAgentRunRequest = (
   args: Record<string, unknown>,
-  defaults: {runner: NonNullable<AgentRunRequest["runner"]>; model?: string; timeoutMs: number; inheritedModel?: {provider: string; id: string}; models?: {aliases?: FabricModelAliases}},
+  defaults: {runner: NonNullable<AgentRunRequest["runner"]>; model?: string; timeoutMs: number; maxTurnsPerChild?: number; maxTurnsPerChildCeiling?: number; inheritedModel?: {provider: string; id: string}; models?: {aliases?: FabricModelAliases}},
   options: {allowCwd?: boolean} = {},
 ): AgentRunRequest => {
   const transport =
@@ -58,6 +59,7 @@ export const normalizeAgentRunRequest = (
       ? `${defaults.inheritedModel.provider}/${defaults.inheritedModel.id}`
       : undefined;
   const kernel = checkedKernel(args.kernel);
+  const maxTurns = checkedChildMaxTurns(args.maxTurns, defaults);
   const thinkingBounds = args.thinkingBounds === undefined
     ? undefined
     : normalizeThinkingBounds(args.thinkingBounds, "thinkingBounds");
@@ -88,6 +90,7 @@ export const normalizeAgentRunRequest = (
     ...(thinkingBounds ? { thinkingBounds } : {}),
     ...(tools ? { tools } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(maxTurns !== undefined ? { maxTurns } : {}),
     ...(typeof args.extensions === "boolean"
       ? { extensions: args.extensions }
       : args.recursive === true ? { extensions: true } : {}),

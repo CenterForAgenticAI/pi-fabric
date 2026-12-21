@@ -120,6 +120,7 @@ import {
   type FabricWritePolicy,
 } from "./child-env.js";
 import { launchScope, normalizeScope } from "../scope.js";
+import { effectiveChildMaxTurns } from "./child-limits.js";
 import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
 import type { FabricCompactionBudget } from "../compaction/hook.js";
 
@@ -1289,6 +1290,8 @@ export class AgentManager {
     const scope = asDurableRefusal(() => launchScope(request.scope, request.inheritedScope));
     asDurableRefusal(() => checkedTraceContext(request));
     const thinkingBounds = asDurableRefusal(() => this.childThinkingBounds(request.thinkingBounds));
+    // The run's own turn limit (or agents.maxTurnsPerChild); 0 means none. Checked before launch side effects.
+    const maxTurns = asDurableRefusal(() => effectiveChildMaxTurns(request.maxTurns, this.config));
     const requiresFabricKernel = kernel === "python" || request.kernel === "typescript";
     let tools = asDurableRefusal(() => this.#childTools(request, runnerAdapter, requiresFabricKernel));
     if (runner === "claude") asDurableRefusal(() => mapClaudeTools(tools));
@@ -1497,6 +1500,7 @@ export class AgentManager {
         runDirectory,
         residency,
         deadlineAt: Date.now() + timeoutMs,
+        ...(maxTurns > 0 ? { maxTurns } : {}),
         depth: this.#currentDepth + 1,
         lineage,
         ...(traceContext ? { traceContext } : {}),
@@ -1603,9 +1607,7 @@ export class AgentManager {
         ...(this.config.maxTokensPerChild > 0
           ? ["--max-tokens", String(this.config.maxTokensPerChild)]
           : []),
-        ...(this.config.maxTurnsPerChild > 0
-          ? ["--max-turns", String(this.config.maxTurnsPerChild)]
-          : []),
+        ...(maxTurns > 0 ? ["--max-turns", String(maxTurns)] : []),
         "--transport",
         adapter.kind,
         ...(recursive || inheritedFullCodeMode || requiresFabricKernel
