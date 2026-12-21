@@ -100,6 +100,9 @@ export interface FabricAgentRunEventV1 {
 /** Host-local request: run a saved program or caller-supplied code without the model, like `/fabric run`. */
 export const FABRIC_PROGRAM_RUN_EVENT = "pi-fabric:program:run:v1";
 
+/** @caair/pi-agy asks this window for a fabric_exec adapter: payload `{ register(adapter) }`, emitted synchronously. */
+export const PI_AGY_HOST_BRIDGE_QUERY_EVENT = "pi-agy:host-bridge:query:v1";
+
 export type FabricProgramRunReplyV1 =
   | { ok: true; program: string; value: unknown; logs: string[] }
   | { ok: false; error: string; program?: string };
