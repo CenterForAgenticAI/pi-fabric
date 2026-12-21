@@ -63,7 +63,7 @@ Python uses the same calls, for example `await decisions.raise(title="Deploy?", 
 | --- | --- | --- |
 | `decisions.raise({kind?, title, body?, options?, input?, holder?, deadline? \| timeoutMs?, onExpire?, defaultOptionId?, escalation?})` | agent | `{ id }` |
 | `decisions.wait({id, timeoutMs?})` | read | the record once it leaves `open`; the still-open record when `timeoutMs` passes |
-| `decisions.list({status?, holder?, limit?})` | read, no effect, speculation-eligible | records, newest first (limit 1..200, default 50); `holder` matches the current holder |
+| `decisions.list({status?, holder?, limit?, includeExternal?})` | read, no effect, speculation-eligible | records, newest first (limit 1..200, default 50); `holder` matches the current holder. `includeExternal: true` adds the session's open [external-record child questions](#external-record-questions) |
 | `decisions.answer({id, optionId?, text?})` | agent | the answered record |
 | `decisions.escalate({id, reason?})` | agent | the record, now held by the next holder in its chain |
 | `decisions.cancel({id})` | agent | the cancelled record |
@@ -128,6 +128,18 @@ By default a child Pi run cancels every dialog (`select`, `confirm`, `input`, `e
 The deadline is the dialog's own timeout, or `agents.childQuestionTimeoutMs` (default 10 minutes). The worker owns that deadline and answers `cancelled` when it passes, so a child never waits on a parent that has gone away. A settled run, including a stopped one, cancels its open question decision. Runners that declare the `questions` capability route dialogs: the built-in `pi` and `pi-durable` runners, and hosted runners through `reporter.question`. Other runners cancel them.
 
 Routing also gives a Pi child with extensions the tools listed in `agents.childQuestionTools` (default `["ask"]`), so a caller does not have to name a question tool in `tools`. The grant never widens an allowlist the child inherited, and it is skipped when `tools` is empty, uses `+name`/`-name` modifiers, or `extensions` is `false`. Set `childQuestionTools: []` to route dialogs without granting a tool; a caller then names the question tool in `tools`. A child's system prompt lists only the extension tools its allowlist permits, so a tool left out is not offered and cannot be called.
+
+### External-record questions
+
+A child ask that carries an `externalRecord: { system, id }` (for example `pi-decision`) gets no Fabric decision: the outside system owns the record. So that a supervisor does not have to read the child's `events.jsonl`, the run record names the open ask:
+
+```
+blockedOn: { since, externalQuestion: { requestId, title, externalRecord: { system, id }, hold, options?, openedAt, deadline? } }
+```
+
+- `externalQuestion` is the oldest open external-record ask of the run. The worker writes it, so `agents.status`, `agents.list`, `agents.wait` snapshots, and a durable run's `status.json` (a resident host's runs included) all show it. `title` is one line, at most 200 characters. `hold` is `true` when the run holds the ask with no deadline; otherwise `deadline` is the epoch ms at which the worker withdraws it. `options` appears only when the child's open frame lists them.
+- It clears when the ask settles (the parent answers it, a renderer settles it), when the child withdraws it, and when the run settles or stops. Another open external ask then takes its place.
+- `decisions.list({ status: "open", holder: "root", includeExternal: true })` returns the native decisions plus one record per open external ask of this session's runs, newest first. An external record has the shape of a native question decision, with `id: "ext:<system>:<id>"`, `externalRecord`, `status: "open"`, `holder: "root"`, `onExpire: "cancel"`, and `external: true`. It is never written to the decision store: `decisions.answer`, `escalate`, and `cancel` refuse its id as an invalid decision id, and the answer belongs in the outside system. Without `includeExternal`, `decisions.list` is unchanged. Under a `status` other than `open` or a `holder` other than `root`, no external record matches.
 
 A durable run's decision lives in the project mesh, so it outlives the session that spawned the run. Any root session on the same mesh, `/fabric decisions`, or `pi-fabric decisions answer` can answer it until its deadline.
 
