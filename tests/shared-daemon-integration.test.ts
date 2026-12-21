@@ -407,7 +407,8 @@ describe("AgentManager integration with shared daemon hosted runner", () => {
       const result = await manager.run({ task: "never submitted", runner: "pi-durable", model: "offline/test" });
       expect(result.error).toContain("libmissing.dylib");
       expect(result.retryable).toBe(false);
-      expect(result.error).toContain("pi-fabric daemon stop");
+      expect(result.error).toContain("worker daemon");
+      expect(result.error).not.toContain("pi-fabric daemon stop");
       expect(result.error).not.toMatch(/[\r\n]/);
     } finally {
       process.execPath = original;

@@ -361,7 +361,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         }
         reporter.fail({
           retryable: false,
-          error: "Shard runtime loader failed. Verify Node works, then when workers are idle run pi-fabric daemon stop and pi-fabric daemon start with the matching build. " +
+          error: "Shard runtime loader failed. Verify Node works. Restart only the affected worker daemon when idle; stopping all daemons also closes interactive windows. " +
             `Diagnostic: ${loader}`,
         });
         return undefined;
