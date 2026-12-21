@@ -142,15 +142,15 @@ export function runtimeLoaderDiagnostic(stderr: string | undefined): string | un
   return stderr.slice(0, 512).replace(/[\x00-\x1f\x7f]/g, " ");
 }
 
-// A long-lived parent can outlive a Homebrew upgrade. Keep the formula's
-// symlink (not its realpath) and never search the project PATH for a replacement.
+// Preserve the running Node's argv while its keg is current. After a Homebrew
+// upgrade follow the same formula's opt link, never the project PATH.
 export function stableNodePath(execPath: string): string {
   const keg = /^(\/.*)\/Cellar\/(node(?:@\d+)?)\/[^/]+\/bin\/node$/.exec(execPath);
   if (!keg) return execPath;
   const candidate = `${keg[1]}/opt/${keg[2]}/bin/node`;
   try {
     fs.accessSync(candidate, fs.constants.X_OK);
-    if (fs.statSync(candidate).isFile()) return candidate;
+    if (fs.statSync(candidate).isFile() && fs.realpathSync.native(candidate) !== execPath) return candidate;
   } catch {
     // Missing or inaccessible opt link: preserve the original runtime.
   }
@@ -186,6 +186,8 @@ export const resolveScriptRuntime = async (options?: ScriptRuntimeOptions): Prom
   ) {
     return resolveScriptRuntimeUncached(options);
   }
+  // Only cache fallback discovery. A long-lived Node can outlive a keg relink.
+  if (isGenericRuntime(process.execPath, false)) return stableNodePath(process.execPath);
   if (cachedDefaultRuntime) return cachedDefaultRuntime;
   cachedDefaultRuntime = await resolveScriptRuntimeUncached();
   return cachedDefaultRuntime;
