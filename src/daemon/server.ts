@@ -33,6 +33,7 @@ import { DecisionChangeFeed } from "../decisions/changes.js";
 import { QuestionInbox, type QuestionOrigin, type QuestionTarget } from "../decisions/presentation.js";
 import { MeshStore } from "../mesh/store.js";
 import type { AgentManager } from "../agents/manager.js";
+import { stableNodePath } from "../agents/transports/process-utils.js";
 import type { FabricAgentRunner, FabricConfig } from "../config.js";
 import type { FabricThinking } from "../thinking.js";
 import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
@@ -391,6 +392,7 @@ async function spawnRemoteShard(options: {
     "--document-retention-ms", String(options.documentRetentionMs),
   ];
   const child: ChildProcess = fork(entry, args, {
+    execPath: stableNodePath(process.execPath),
     stdio: ["ignore", "ignore", "pipe", "ipc"],
     execArgv: import.meta.url.endsWith(".ts") ? process.execArgv : [],
   });
@@ -428,12 +430,19 @@ async function spawnRemoteShard(options: {
       const msg = raw as { type?: string; shardId?: number };
       if (msg?.type === "ready") {
         clearTimeout(timer);
-        child.off("exit", onExit);
+        child.off("close", onExit);
+        child.off("error", onError);
         child.off("message", onMessage);
         resolve();
       }
     };
-    child.once("exit", onExit);
+    const onError = (error: Error) => {
+      clearTimeout(timer);
+      reject(error);
+    };
+    child.once("error", onError);
+    // Wait for stderr to drain before reporting a loader failure.
+    child.once("close", onExit);
     child.on("message", onMessage);
   });
 

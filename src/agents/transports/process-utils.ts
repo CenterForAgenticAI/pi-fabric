@@ -137,6 +137,26 @@ const missingRuntimeError = (execPath: string, requireNode: boolean, requireBun 
 };
 
 // Transports launch the worker (a .js module) as `<runtime> worker.js args`.
+export function runtimeLoaderDiagnostic(stderr: string | undefined): string | undefined {
+  if (!stderr || !/^(?:dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found)|[^\n]*error while loading shared libraries:)/i.test(stderr)) return undefined;
+  return stderr.slice(0, 512).replace(/[\x00-\x1f\x7f]/g, " ");
+}
+
+// A long-lived parent can outlive a Homebrew upgrade. Keep the formula's
+// symlink (not its realpath) and never search the project PATH for a replacement.
+export function stableNodePath(execPath: string): string {
+  const keg = /^(\/.*)\/Cellar\/(node(?:@\d+)?)\/[^/]+\/bin\/node$/.exec(execPath);
+  if (!keg) return execPath;
+  const candidate = `${keg[1]}/opt/${keg[2]}/bin/node`;
+  try {
+    fs.accessSync(candidate, fs.constants.X_OK);
+    if (fs.statSync(candidate).isFile()) return candidate;
+  } catch {
+    // Missing or inaccessible opt link: preserve the original runtime.
+  }
+  return execPath;
+}
+
 // Under the new Bun-compiled pi binary, process.execPath is the pi executable,
 // not node/bun, so it cannot run an arbitrary script. Resolve a real runtime
 // before spawning: reuse process.execPath when it IS node/bun, else fall back
@@ -146,7 +166,7 @@ const resolveScriptRuntimeUncached = async (options: ScriptRuntimeOptions = {}):
   const env = options.env ?? process.env;
   const requireNode = options.requireNode === true;
   const requireBun = options.requireBun === true;
-  if (isGenericRuntime(execPath, requireNode, requireBun)) return execPath;
+  if (isGenericRuntime(execPath, requireNode, requireBun)) return stableNodePath(execPath);
   const override = runtimeOverride(env);
   if (override) return override;
   for (const candidate of requireNode ? ["node"] : requireBun ? ["bun"] : ["node", "bun"]) {
@@ -180,7 +200,7 @@ export const resolveScriptRuntimeSync = (options: ScriptRuntimeOptions = {}): st
   const env = options.env ?? process.env;
   const requireNode = options.requireNode === true;
   const requireBun = options.requireBun === true;
-  if (isGenericRuntime(execPath, requireNode, requireBun)) return execPath;
+  if (isGenericRuntime(execPath, requireNode, requireBun)) return stableNodePath(execPath);
   const override = runtimeOverride(env);
   if (override) return override;
   throw missingRuntimeError(execPath, requireNode, requireBun);
