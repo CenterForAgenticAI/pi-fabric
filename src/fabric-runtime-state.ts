@@ -890,6 +890,10 @@ export class FabricRuntimeState {
       thinkingBounds: () => this.#config?.thinking?.bounds ?? {},
       sessionId: () => context.sessionManager?.getSessionId?.(),
       executorRuntime: () => this.#config?.schema.mode === "enforce" ? "quickjs" : this.#config?.executor.runtime,
+      readOnlyTools: () =>
+        Object.entries(this.#config?.capture?.risks ?? {})
+          .filter(([, risk]) => risk === "read")
+          .map(([name]) => name),
       resolveParticipantGuidance: ({ model, runner }) => {
         const targetModel = model ?? ((runner === "pi" || runner === "pi-durable") && context.model
           ? `${context.model.provider}/${context.model.id}`
