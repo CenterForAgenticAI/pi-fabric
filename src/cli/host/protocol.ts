@@ -17,10 +17,10 @@ export const INTERACTIVE_HOST_ENV_MAX_SHARDS = "PI_FABRIC_UI_HOST_SHARDS";
 export const INTERACTIVE_HOST_ENV_MAX_WINDOWS = "PI_FABRIC_UI_HOST_MAX_WINDOWS";
 /** Keep the warm interactive host daemon alive for 10 minutes after the last window closes. */
 export const DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS = 10 * 60_000;
-/** Default max lazy UI host shards (shard 0 serves normal usage; shards 1..7 boot only under heavy scale). */
-export const DEFAULT_INTERACTIVE_HOST_MAX_SHARDS = 8;
+/** Default max lazy UI host shards (shard 0 serves normal usage; additional shards boot on demand). */
+export const DEFAULT_INTERACTIVE_HOST_MAX_SHARDS = 32;
 /** Default soft window cap per UI host shard before spilling new windows to the next shard. */
-export const DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS = 256;
+export const DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS = 6;
 export const MAX_INTERACTIVE_HOST_FRAME_BYTES = 32 * 1024 * 1024;
 /**
  * Version byte of the optional window-identity section at the end of a Binary v2
@@ -83,6 +83,7 @@ export interface InteractiveHostOwnerRecord extends OwnerHeartbeatFields {
   readyAt: number;
   shardIndex?: number;
   activeWindows?: number;
+  accepting?: boolean;
   maxWindows?: number;
 }
 
@@ -447,6 +448,7 @@ export function formatInteractiveHostOwnerEnv(record: InteractiveHostOwnerRecord
     `socket=${record.socketPath}`,
     `shard=${record.shardIndex ?? 0}`,
     `windows=${record.activeWindows ?? 0}`,
+    `accepting=${record.accepting === false ? 0 : 1}`,
     `max_windows=${record.maxWindows ?? DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS}`,
     `heartbeat_at=${record.heartbeatAt ?? record.readyAt}`,
     "",

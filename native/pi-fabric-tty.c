@@ -63,9 +63,9 @@
 #define PFU2_MAGIC_LEN            4u
 #define PFU2_PROTO_VERSION        2u
 #define PFU2_MAX_FRAME_BYTES      (32u * 1024u * 1024u)
-#define PFU2_DEFAULT_MAX_SHARDS   8
+#define PFU2_DEFAULT_MAX_SHARDS   32
 #define PFU2_MAX_SHARDS_CAP       64
-#define PFU2_DEFAULT_MAX_WINDOWS  256
+#define PFU2_DEFAULT_MAX_WINDOWS  6
 #define PFU2_STARTUP_TIMEOUT_MS   20000
 #define PFU2_LOCK_STALE_SEC       15
 
@@ -662,6 +662,7 @@ typedef struct {
     int shard;
     int windows;
     int max_windows;
+    bool under_pressure;
     char token[128];
     char socket_path[256];
 } HostOwnerInfo;
@@ -708,6 +709,7 @@ static bool read_live_owner_env(const char *shard_dir, HostOwnerInfo *out) {
             else if (strcmp(k, "pid") == 0) out->pid = (pid_t)strtol(v, NULL, 10);
             else if (strcmp(k, "shard") == 0) out->shard = (int)strtol(v, NULL, 10);
             else if (strcmp(k, "windows") == 0) out->windows = (int)strtol(v, NULL, 10);
+            else if (strcmp(k, "accepting") == 0) out->under_pressure = strcmp(v, "0") == 0;
             else if (strcmp(k, "max_windows") == 0) out->max_windows = (int)strtol(v, NULL, 10);
             else if (strcmp(k, "token") == 0) (void)str_copy_checked(out->token, sizeof(out->token), v);
             else if (strcmp(k, "socket") == 0) (void)str_copy_checked(out->socket_path, sizeof(out->socket_path), v);
@@ -970,7 +972,7 @@ static int select_initial_shard(const char *base_runtime_dir, int max_shards, in
             return i;
         }
         int cap = owner.max_windows > 0 ? owner.max_windows : max_windows;
-        if (owner.windows < cap || i == max_shards - 1) {
+        if ((!owner.under_pressure && owner.windows < cap) || i == max_shards - 1) {
             return i;
         }
     }
