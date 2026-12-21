@@ -239,6 +239,42 @@ Fabric asks renderers one at a time in registration order. For Fabric-stored dec
 
 With an active renderer and a decision store, a routed child question that would use the parent's UI is recorded first as a root-held `kind: "question"` decision with the question's own deadline, so the renderer and Fabric's fallback dialog show the same record. `/fabric decisions` and `pi-fabric decisions answer` can answer it too; the first answer wins and the child gets what the record says. A `select` with more than 12 options keeps Fabric's direct dialog and is not recorded. A [held question](#holding-a-question-for-a-person) is also offered to registered renderers when its decision is lossless; dismissing or declining leaves the decision open and notifies the UI without opening a blocking dialog. When a child routes an ask that already has an outside record (`externalRecord: { system, id }`), Fabric creates no duplicate decision: it offers the ask to registered renderers with synthetic `decision.id` `ext:<system>:<id>` and `decision.externalRecord`, and clears the parent's blocked state once the renderer settles it or the child withdraws it. Only the main session consults renderers; a child session forwards both RPC dialogs and external-record asks upstream to its parent.
 
+### Automatic questions
+
+With `ui.questionRenderers` enabled and a renderer registered, Fabric offers new user-held questions from `decisions.raise` and extension requests without waiting for `/fabric decisions`. A supervisor chain prompts only on its `user` hop. Routed child dialogs held for a person use the same queue. This does not grant the decisions provider to a guest that lacks it.
+
+Plain Pi uses the session's renderer. The daemon chooses the asking conversation's interactive client first, then the nearest interactive invoking ancestor in the same mesh. It uses exact conversation and managed run identities, not the current project or the most recent terminal. An open question with no identifiable owner stays in the manual inbox. A change notification wakes the router; attachment checks for outstanding questions without polling the project inbox.
+
+Only one prompt is shown at a time per session. Detaching withdraws an in-flight offer; returning gets a new attempt, and old replies cannot answer it. Dismissing an automatic offer leaves the decision open for `/fabric decisions [id]` or the CLI. An answer, cancellation or expiry elsewhere withdraws the prompt. Outside records remain in their own store.
+
+### Presenting on a daemon client
+
+In a shared-daemon conversation the renderer runs inside the daemon, for a routed child question and for `/fabric decisions [id]` typed in the attached thin TUI alike, where `ui` has no terminal (`ctx.mode` is `"rpc"`, and `ui.custom()` shows nothing). There the input also carries `present(presentation, { signal })`. It shows a `FabricQuestionPresentationV1` (questions with options by index, multi-select, free text, notes, a one-line `text` field) on the terminal of the interactive client attached to that conversation, and resolves with what the person did. The renderer keeps lookup, authorization and settlement: map the answer back to the decision and return it as above. `present` never rejects and never settles a record. It resolves:
+
+| Result | Meaning |
+|---|---|
+| `{ status: "answered", answers, comment? }` | One answer per question, in the order given, with option indices. |
+| `{ status: "dismissed" }` | The person closed it without deciding. |
+| `{ status: "cancelled" }` | The person cancelled, or `signal` aborted; the client's view is withdrawn. |
+| `{ status: "declined" }` | The client has no presenter configured: fall back. |
+| `{ status: "unavailable", reason? }` | No attached client handles presentations, the client disconnected or left the conversation, or its presenter failed or answered malformed data. |
+
+Only the client the attempt was sent to may answer it, once; answers from another client, for a finished attempt, or with a malformed result are refused. A client handles presentations only if it says so when it attaches, so an older client never receives one.
+
+The client decides what draws the question: a trusted local presenter module, named by absolute path in the person's own client settings and never by the daemon. Set it in `~/.pi/agent/settings.json` (or the `--agent-dir` in use), or for one run with `PI_FABRIC_QUESTION_PRESENTER`, which wins:
+
+```json
+{
+  "fabricQuestionPresenter": "/Users/me/presenters/question-presenter.mjs"
+}
+```
+
+```sh
+PI_FABRIC_QUESTION_PRESENTER=/Users/me/presenters/question-presenter.mjs pi-fabric attach <conversation-id>
+```
+
+The value must be an absolute path to an existing `.js`, `.mjs`, `.cjs`, `.ts` or `.mts` file; URLs and relative paths are refused, and the thin TUI says so in its notice line. The module exports `createFabricQuestionPresenter(host)` (`FABRIC_LOCAL_QUESTION_PRESENTER_EXPORT`) returning `{ present(request, { signal }), dispose? }`. The thin TUI (`pi-fabric attach`, `--thin-tui`) imports it on the first question, not at startup, and hands it Pi's primitives on the client terminal: `ui.custom` (overlay; `blocked` reports OSC 7501 status until `done()`), `ui.input` (honours `signal`, `timeout` and `blockedKind`), `ui.notify`, and `on("ui_prompt_start" | "ui_prompt_end")` for the client's own blocking dialogs. `ui.custom` receives the client's own keybindings manager and a Pi `Theme` built from the configured Pi theme file. Returning `undefined` from `present` declines. Without a configured presenter the client answers `declined`, and Fabric's own dialogs still work.
+
 ### Routing external-record child asks
 
 Inside a routed Pi RPC worker (`PI_FABRIC_CHILD_QUESTIONS=route`), a child extension whose question already has an authoritative record in an outside system (for example `pi-decision`) can surface it to the parent without opening a blocking RPC dialog by emitting `FABRIC_CHILD_QUESTION_ROUTE_EVENT` (`pi-fabric:child-question:route:v1`) on `pi.events`:

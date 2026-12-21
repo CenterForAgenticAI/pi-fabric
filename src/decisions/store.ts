@@ -529,14 +529,14 @@ export class DecisionStore {
    * Resolve when the decision leaves `open` (answer, expiry, cancel) or the
    * wait times out; a timed-out wait returns the still-open record.
    */
-  async wait(id: string, options: { timeoutMs?: number; signal?: AbortSignal; pollMs?: number } = {}): Promise<DecisionRecord> {
+  async wait(id: string, options: { timeoutMs?: number; signal?: AbortSignal; pollMs?: number; holder?: string } = {}): Promise<DecisionRecord> {
     const started = this.now();
     let pollMs = Math.max(10, options.pollMs ?? 200);
     while (true) {
       options.signal?.throwIfAborted();
       const record = await this.get(id);
       if (!record) throw new Error(`Unknown decision: ${id}`);
-      if (record.status !== "open") return record;
+      if (record.status !== "open" || (options.holder && record.holder !== options.holder)) return record;
       const now = this.now();
       if (options.timeoutMs !== undefined && now - started >= options.timeoutMs) return record;
       const remaining = [

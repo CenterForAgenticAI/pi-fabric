@@ -28,9 +28,14 @@ import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { AgentChildQuestionRequest, AgentChildQuestionResponse, AgentUsage } from "../agents/types.js";
 import { validateAgentResult } from "../agents/result.js";
-import { DecisionStore } from "../decisions/store.js";
+import { DECISION_PREFIX, DecisionStore } from "../decisions/store.js";
 import { createFabricExtension, FabricDurableRefusal, prewarmFabricDurableKernel, type FabricDurableProvider } from "../durable-extension.js";
 import { MeshStore } from "../mesh/store.js";
+import type {
+  FabricQuestionPresentationResultV1,
+  FabricQuestionPresentationV1,
+  FabricQuestionRenderSurfaceV1,
+} from "../protocol.js";
 import { StateStore } from "../state/store.js";
 import {
   DEFAULT_DAEMON_CONTEXT_RETENTION_MS,
@@ -89,6 +94,16 @@ export interface DaemonShardCoordinatorBridge {
     conversationId: string,
     prompt: Omit<DaemonUiPromptRequest, "requestId" | "conversationId" | "requestedAt">,
   ): Promise<DaemonUiPromptResult>;
+  /**
+   * Show a question presentation on the interactive client of `conversationId`
+   * (external id). Never rejects; aborting `signal` withdraws it.
+   */
+  presentQuestion(
+    conversationId: string,
+    surface: FabricQuestionRenderSurfaceV1,
+    presentation: FabricQuestionPresentationV1,
+    signal: AbortSignal,
+  ): Promise<FabricQuestionPresentationResultV1>;
   onSubmissionSettled(event: {
     conversationId: string;
     submissionId: number;
@@ -360,7 +375,6 @@ export class DaemonShard {
     }
 
     const meshStores = new Map<string, MeshStore>();
-    const decisionStores = new Map<string, DecisionStore>();
     const getMeshForRoot = (root: string): MeshStore => {
       let store = meshStores.get(root);
       if (!store) {
@@ -373,15 +387,10 @@ export class DaemonShard {
       const root = meta.meshRoot ?? path.join(meta.projectRoot ?? meta.cwd, ".pi", "fabric", "mesh");
       return getMeshForRoot(root);
     };
-    const resolveDecisionStore = (cwd: string, projectRoot?: string): DecisionStore => {
-      const root = path.join(projectRoot ?? cwd, ".pi", "fabric", "mesh");
-      let store = decisionStores.get(root);
-      if (!store) {
-        store = new DecisionStore(getMeshForRoot(root), { id: "daemon", name: "daemon", kind: "main" });
-        decisionStores.set(root, store);
-      }
-      return store;
-    };
+    const resolveDecisionStore = (cwd: string, projectRoot?: string, meshRoot?: string): DecisionStore =>
+      new DecisionStore(getMeshForRoot(meshRoot ?? path.join(projectRoot ?? cwd, ".pi", "fabric", "mesh")), {
+        id: "daemon", name: "daemon", kind: "main",
+      });
 
     const meshIdentity = (meta: DaemonConversationMeta) => ({
       id: meta.externalId,
@@ -477,6 +486,8 @@ export class DaemonShard {
           if (!meta) throw new FabricDurableRefusal("Missing conversation metadata");
           const key = typeof args.key === "string" ? args.key : "";
           if (!key) throw new FabricDurableRefusal("mesh.put requires key");
+          // Like MeshProvider, never allow guest writes to manufacture a human prompt.
+          if (key.startsWith(DECISION_PREFIX)) throw new FabricDurableRefusal("Decision keys are reserved for host coordination");
           const ifVersion =
             typeof args.ifVersion === "number"
               ? args.ifVersion
@@ -719,6 +730,11 @@ export class DaemonShard {
               },
             );
           });
+        },
+        onQuestionPresentation: (conversationId, surface, presentation, signal) => {
+          const extId = durableToExternal.get(conversationId);
+          if (!extId) return Promise.resolve({ status: "unavailable", reason: "no interactive client" });
+          return options.bridge.presentQuestion(extId, surface, presentation, signal);
         },
         getContextUsage: async (conversationId) => {
           if (!harnessRef) return undefined;
@@ -1566,6 +1582,12 @@ export class DaemonShard {
     return this.#piBridge.runCommand(conversation.id, meta, name, args, BACKGROUND_CONTEXT);
   }
 
+  async presentDecision(externalId: string, id: string, holder: string, signal: AbortSignal): Promise<void> {
+    if (!this.#piBridge || signal.aborted) return;
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    if (meta.piExtensionsEnabled === false || !this.#interactiveUiConversations.has(externalId)) return;
+    await this.#piBridge.presentDecision(conversation.id, meta, id, holder, signal, BACKGROUND_CONTEXT);
+  }
   listShortcuts(): DaemonShortcutInfo[] {
     return this.#piBridge?.listShortcuts() ?? [];
   }

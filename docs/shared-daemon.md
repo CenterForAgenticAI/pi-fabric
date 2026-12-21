@@ -208,7 +208,12 @@ kernel's executable basename remains `pi-fabric-tty-darwin-*`).
 - **Slash commands**: `/new`, `/resume`, `/agents` (jump to any of 2,000 live
   daemon agents/actors), `/fork`, `/tree`, `/compact`, `/model`, `/thinking`,
   `/name`, `/more` (load older history), `/daemon` (live shard & RSS stats),
-  `/clear`, `/help`, `/quit`.
+  `/clear`, `/help`, `/quit`. The daemon also serves `/fabric decisions [id]`
+  (other `/fabric` subcommands are Pi-only).
+- **Question presentations**: question renderers in the daemon can show their
+  questions on this terminal through a presenter module you configure locally
+  (`fabricQuestionPresenter` in settings, or `PI_FABRIC_QUESTION_PRESENTER`).
+  See [presenting on a daemon client](decisions.md#presenting-on-a-daemon-client).
 
 ## Isolation & durability
 

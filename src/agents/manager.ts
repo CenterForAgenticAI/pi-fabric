@@ -2629,6 +2629,17 @@ export class AgentManager {
     return value;
   }
 
+  /** Resolve a child id against runs this manager actually launched, including nested workers. */
+  ownsRun(id: string): boolean {
+    if (this.#runs.has(id)) return true;
+    const contains = (runs: AgentRunRecord[]): boolean => runs.some((run) =>
+      run.id === id || (!!run.nestedAgents && contains(run.nestedAgents)));
+    for (const run of this.#runs.values()) {
+      if (run.recursive && contains(this.#nestedAgents(run, true))) return true;
+    }
+    return false;
+  }
+
   runDirectory(id: string): string | undefined {
     return this.#runs.get(id)?.runDirectory;
   }
