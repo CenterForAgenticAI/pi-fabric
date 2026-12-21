@@ -17,6 +17,25 @@ const genericExecPaths = ["/usr/local/bin/node", "/usr/local/bin/bun", "/x/bun.e
 if (process.platform === "win32") genericExecPaths.push("C:\\node\\node.exe", "C:\\bun\\bun.exe");
 
 describe("script runtime resolution", () => {
+  it.skipIf(process.platform === "win32")("follows the executable opt link for the same Homebrew Node formula", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "brew-"));
+    try {
+      for (const formula of ["node", "node@22"]) {
+        const execPath = path.join(root, "Cellar", formula, "22.1.0", "bin/node");
+        const stable = path.join(root, "opt", formula, "bin/node");
+        fs.mkdirSync(path.dirname(stable), { recursive: true });
+        fs.writeFileSync(stable, "", { mode: 0o644 });
+        expect(resolveScriptRuntimeSync({ execPath })).toBe(execPath);
+        fs.unlinkSync(stable);
+        fs.symlinkSync(process.execPath, stable);
+        expect(await resolveScriptRuntime({ execPath, requireNode: true })).toBe(stable);
+        expect(resolveScriptRuntimeSync({ execPath })).toBe(stable);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("reuses process.execPath when it is a generic node/bun runtime", async () => {
     for (const execPath of genericExecPaths) {
       expect(resolveScriptRuntimeSync({ execPath })).toBe(execPath);

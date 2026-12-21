@@ -328,7 +328,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       if (!isLocator(locator)) throw new Error("Invalid shared daemon locator");
       const client = await getClient();
       const seedMessages = !context.actorId ? readPiSeedMessages(context.sessionFile) : undefined;
-      await client.createConversation({
+      const conversation = await client.createConversation({
         id: locator.conversationId,
         kind: context.actorId ? "actor" : "agent",
         name: context.actorName ?? context.name,
@@ -351,7 +351,20 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         lineage: context.lineage,
         ...(context.schema ? { schema: context.schema } : {}),
         ...(seedMessages ? { seedMessages } : {}),
+      }).catch((error: unknown) => {
+        // Older daemons send only the pre-ready exit message over RPC.
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/^Shard \d+ exited before ready \([^)]+\): (?:dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found)|[^\n]*error while loading shared libraries:)/i.test(message)) {
+          throw error;
+        }
+        reporter.fail({
+          retryable: false,
+          error: "Shard runtime loader failed. Verify Node works, then when workers are idle run pi-fabric daemon stop and pi-fabric daemon start with the matching build. " +
+            `Diagnostic: ${message.replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 512)}`,
+        });
+        return undefined;
       });
+      if (!conversation) return;
 
       const active = await attachWatch(client, locator, reporter);
       const content = context.images?.length
