@@ -12,6 +12,7 @@ import { durableTypeScriptNodeArgs } from "./durable/node-runtime-options.js";
 import { explainMissingInstall } from "./worker/missing-install.js";
 import { normalizeRunDisplay } from "./run-display.js";
 import { nativeFabricExecExclusions } from "./core/child-tool-allowlist.js";
+import { stripPaneAttachmentEnv } from "./core/pane-env.js";
 
 import { StringDecoder } from "node:string_decoder";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -479,7 +480,7 @@ const main = async (): Promise<void> => {
     cwd: options.cwd,
     detached: process.platform !== "win32",
     env: {
-      ...process.env,
+      ...stripPaneAttachmentEnv(process.env),
       ...(options.inheritedSessionPins && options.inheritedSessionPins.length > 0
         ? {
             PI_MULTIPROVIDER_SESSION_PINS: JSON.stringify(options.inheritedSessionPins),
