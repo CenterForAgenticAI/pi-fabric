@@ -207,8 +207,8 @@ export class DecisionsProvider implements FabricProvider {
     if (error) throw new Error(`Invalid decisions.${name} arguments: ${error}`);
     switch (name) {
       case "raise": {
-        const runId = process.env.PI_FABRIC_PARENT_RUN?.trim();
-        const record = await this.store.raise(args, runId ? { runId } : {});
+        // Bind to the host's participant, not a mutable environment variable.
+        const record = await this.store.raise(args, this.identity.kind === "agent" ? { runId: this.identity.id } : {});
         this.#trackRaised(context.parentToolCallId, record.id);
         context.activity?.({ type: "progress", message: `Decision raised: ${record.title}` });
         return { id: record.id };

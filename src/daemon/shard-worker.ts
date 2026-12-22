@@ -1,5 +1,7 @@
 import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
 import { DaemonShard } from "./shard.js";
+import { randomUUID } from "node:crypto";
+import type { FabricQuestionPresentationResultV1 } from "../protocol.js";
 import type { AgentChildQuestionRequest } from "../agents/types.js";
 import type {
   DaemonAnswerApprovalParams,
@@ -79,6 +81,22 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       requestUiPrompt: (conversationId, prompt, requestId) =>
         callBridge<DaemonUiPromptResult>("requestUiPrompt", { conversationId, prompt, requestId }),
       cancelUiPrompt: (requestId) => send({ type: "event", event: { kind: "cancel_ui_prompt", requestId } }),
+      presentQuestion: (conversationId, surface, presentation, signal) => {
+        if (signal.aborted) return Promise.resolve({ status: "cancelled" });
+        // The coordinator owns the attempt; abort tells it to withdraw.
+        const key = randomUUID();
+        return new Promise<FabricQuestionPresentationResultV1>((resolve) => {
+          const onAbort = (): void => {
+            void callBridge("cancelQuestionPresentation", { key }).catch(() => undefined);
+            resolve({ status: "cancelled" });
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          callBridge<FabricQuestionPresentationResultV1>("presentQuestion", { key, conversationId, surface, presentation }).then(
+            (result) => resolve(result),
+            (error) => resolve({ status: "unavailable", reason: error instanceof Error ? error.message : String(error) }),
+          ).finally(() => signal.removeEventListener("abort", onAbort));
+        });
+      },
       onSubmissionSettled: (settled) => send({ type: "event", event: { kind: "submission_settled", ...settled } }),
     },
   });
@@ -164,6 +182,17 @@ export async function runShardWorker(config: ShardWorkerConfig): Promise<void> {
       case "conversation.syncUiState":
         await shard.syncUiClientState(params as DaemonSyncUiClientStateParams);
         return { ok: true };
+      case "conversation.presentDecision": {
+        const p = params as { conversationId: string; id: string; holder: string; questionId: string };
+        const controller = new AbortController();
+        childQuestions.set(p.questionId, controller);
+        try {
+          await shard.presentDecision(p.conversationId, p.id, p.holder, controller.signal);
+          return { ok: true };
+        } finally {
+          childQuestions.delete(p.questionId);
+        }
+      }
       case "conversation.childQuestion": {
         const p = params as {
           questionId: string;
