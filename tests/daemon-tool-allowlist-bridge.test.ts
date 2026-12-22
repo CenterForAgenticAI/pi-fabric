@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider, type Context, type Model, type Api } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { FabricDaemonClient } from "../src/daemon/client.js";
+import { createPiExtensionBridge } from "../src/daemon/pi-extension-bridge.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
+import type { ConversationId } from "../src/daemon/types.js";
 import {
   FABRIC_TOOL_PLACEMENT_EVENT,
   type FabricToolPlacementResultV1,
@@ -34,11 +36,12 @@ interface ObservedHook {
   eventEnvSection: string | undefined;
   sameSessionManagerAsStart: boolean;
   sameSessionManagerAtTurnEnd: boolean;
+  contextWithSystemPrompt?: string;
 }
 
-describe("daemon Pi extension bridge per-conversation tool allowlist (#626)", () => {
+describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
   it("scopes getActiveTools, getAllTools, tool-placement, environment context, and sessionManager per conversation", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-626-"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-allowlist-"));
     cleanupDirs.push(root);
     const workDir = path.join(root, "work");
     fs.mkdirSync(workDir, { recursive: true });
@@ -123,6 +126,12 @@ describe("daemon Pi extension bridge per-conversation tool allowlist (#626)", ()
         const base = eventWithOpts.systemPrompt ?? "";
         const guidance = "<context-tools>\n- context_compact: compact at phase boundary\n</context-tools>";
         return { systemPrompt: base ? `${base}\n\n${guidance}` : guidance };
+      });
+
+      pi.on("context_with_system" as never, (ev: { systemPrompt?: string }, ctx: ExtensionContext) => {
+        const obs = observedBySession.get(ctx.sessionManager.getSessionId());
+        if (obs) obs.contextWithSystemPrompt = ev.systemPrompt;
+        return undefined;
       });
 
       pi.on("turn_end", (_ev, ctx: ExtensionContext) => {
@@ -258,7 +267,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist (#626)", ()
   }, 60_000);
 
   it("propagates sections mutated on systemPromptOptions.sections when before_agent_start returns undefined", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-626-sec-"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-allowlist-sec-"));
     cleanupDirs.push(root);
     const workDir = path.join(root, "work");
     fs.mkdirSync(workDir, { recursive: true });
@@ -293,7 +302,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist (#626)", ()
       agentDir: path.join(root, "agent"),
       runtimeDir: path.join(root, "run"),
       stateDir: path.join(root, "state"),
-      buildHash: "test-626-sec",
+      buildHash: "test-allowlist-sec",
       maxShards: 1,
       idleExitMs: 0,
       inProcessShards: true,
@@ -320,7 +329,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist (#626)", ()
       agentDir: path.join(root, "agent"),
       runtimeDir: path.join(root, "run"),
       stateDir: path.join(root, "state"),
-      buildHash: "test-626-sec",
+      buildHash: "test-allowlist-sec",
     });
     if (!client) throw new Error("Failed to connect");
 
@@ -335,4 +344,129 @@ describe("daemon Pi extension bridge per-conversation tool allowlist (#626)", ()
       await server.close();
     }
   }, 60_000);
+
+  it("preserves narrowed tool policy across LRU eviction, syncs sessionManager cwd, and ignores provider-only shards", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-allowlist-lru-"));
+    cleanupDirs.push(root);
+    const dirA = path.join(root, "a");
+    const dirB = path.join(root, "b");
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+
+    const observed: Array<{
+      id: string;
+      active: string[];
+      all: string[];
+      ctxCwd: string;
+      smCwd: string;
+    }> = [];
+
+    const bridge = await createPiExtensionBridge({
+      agentDir: path.join(root, "agent"),
+      defaultCwd: dirA,
+      models: createModels(),
+      builtInTools: new Map(),
+      discoverFromSettings: false,
+      maxCachedConversations: 8,
+      piExtensionFactories: [
+        {
+          name: "lru-policy-probe",
+          factory: (pi) => {
+            pi.registerTool({
+              name: "context_compact",
+              label: "Context Compact",
+              description: "Compact session",
+              parameters: { type: "object", properties: {} } as never,
+              execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+            });
+            pi.on("model_select", (_ev, ctx) => {
+              observed.push({
+                id: ctx.sessionManager.getSessionId(),
+                active: pi.getActiveTools(),
+                all: pi.getAllTools().map((t) => t.name),
+                ctxCwd: ctx.cwd,
+                smCwd: ctx.sessionManager.getCwd(),
+              });
+            });
+          },
+        },
+      ],
+    });
+
+    const providerOnlyBridge = await createPiExtensionBridge({
+      agentDir: path.join(root, "agent-provider-only"),
+      defaultCwd: dirA,
+      models: createModels(),
+      builtInTools: new Map(),
+      discoverFromSettings: false,
+      piExtensionFactories: [
+        {
+          name: "provider-only",
+          providerOnly: true,
+          factory: () => {},
+        },
+      ],
+    });
+
+    try {
+      providerOnlyBridge.setConversationTools("prov-1" as ConversationId, {
+        modelTools: ["fabric_exec"],
+        callableTools: ["read"],
+        fullCodeMode: true,
+      });
+
+      const conv1 = "conv-1" as ConversationId;
+      bridge.setConversationTools(conv1, {
+        modelTools: ["fabric_exec"],
+        callableTools: ["read"],
+        fullCodeMode: true,
+      });
+      await bridge.emitModelSelect(
+        conv1,
+        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirA, fullCodeMode: true },
+        undefined,
+        undefined,
+        "set",
+      );
+
+      await new Promise((r) => setTimeout(r, 15));
+      for (let i = 2; i <= 9; i++) {
+        await bridge.emitModelSelect(
+          (`conv-${i}` as ConversationId),
+          { externalId: `ext-${i}`, kind: "session", name: `sess-${i}`, cwd: dirA, fullCodeMode: true },
+          undefined,
+          undefined,
+          "set",
+        );
+      }
+
+      observed.length = 0;
+      await bridge.emitModelSelect(
+        conv1,
+        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirB, fullCodeMode: true },
+        undefined,
+        undefined,
+        "set",
+      );
+      expect(observed).toHaveLength(1);
+      expect(observed[0]?.active).toEqual(["fabric_exec"]);
+      expect(observed[0]?.all).not.toContain("context_compact");
+      expect(observed[0]?.ctxCwd).toBe(dirB);
+      expect(observed[0]?.smCwd).toBe(dirB);
+
+      await bridge.evictConversation(conv1);
+      observed.length = 0;
+      await bridge.emitModelSelect(
+        conv1,
+        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirA, fullCodeMode: true },
+        undefined,
+        undefined,
+        "set",
+      );
+      expect(observed[0]?.all).toContain("context_compact");
+    } finally {
+      await bridge.close();
+      await providerOnlyBridge.close();
+    }
+  });
 });
