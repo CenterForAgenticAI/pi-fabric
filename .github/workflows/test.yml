@@ -11,8 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+        os: [instabox-large, windows-latest]
+    # Forks and pull requests from them use GitHub's runner, never the owner's
+    # Instabox workspace.
+    runs-on: ${{ matrix.os == 'instabox-large' && (github.repository != 'fabric-runtime/pi-fabric' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || matrix.os }}
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
@@ -47,6 +49,11 @@ jobs:
       - name: Prove kernels, refuse broken variants, and reproduce executable kernels
         if: runner.os == 'Linux'
         run: bun run proof:check
+      - name: Prove native exec limits and reproduce Rust guards
+        if: runner.os == 'Linux'
+        run: cargo run --locked --manifest-path native-proof/Cargo.toml
+      - name: Test native crate
+        run: cargo test --locked --manifest-path native/Cargo.toml
       - name: Type check
         run: bun run typecheck
       # Some integration tests execute the published worker entrypoints in dist.

@@ -1,8 +1,9 @@
 name: Publish
 
-# Releases of pi-fabric go out from here, and only from here.
+# Releases of pi-fabric and pi-recall go out from here, and only from here.
 #
-#   1. Bump "version" in package.json (the `chore(release): X.Y.Z` commit).
+#   1. Bump "version" in package.json (the `chore(release): X.Y.Z` commit), or
+#      in packages/pi-recall/package.json.
 #   2. Push it to main. This workflow publishes every version that npm does
 #      not have yet; any other push is a no-op.
 #
@@ -12,14 +13,18 @@ name: Publish
 # Auth is npm Trusted Publishing (OIDC): npm trusts this file, so no npm token
 # is stored anywhere. Registered once with
 #   npm trust github pi-fabric --repo fabric-runtime/pi-fabric --file publish.yml --allow-publish
+#   npm trust github @monotykamary/pi-recall --repo fabric-runtime/pi-fabric --file publish.yml --allow-publish
 #
 # Bun installs and packs exactly as `bun publish` does; npm uploads the
 # tarballs because only the npm CLI speaks trusted publishing.
+#
+# The build job cross-compiles and packs on Instabox. The publish job stays on a
+# GitHub-hosted runner, which npm requires for OIDC, and alone may mint the token.
 
 on:
   push:
     branches: [main]
-    paths: [package.json]
+    paths: [package.json, packages/pi-recall/package.json]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -29,16 +34,18 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: publish
   cancel-in-progress: false
 
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    if: github.repository == 'fabric-runtime/pi-fabric'
+    runs-on: instabox-large
     timeout-minutes: 45
+    outputs:
+      mode: ${{ steps.release.outputs.mode }}
     steps:
       - uses: actions/checkout@v5
 
@@ -48,17 +55,13 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
 
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-
       - name: Find versions npm does not have
         id: release
         env:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           specs=$(
-          node -p "const p = require('./package.json'); p.name + '@' + p.version"
+          node -p "['./package.json', './packages/pi-recall/package.json'].map((f) => { const p = require(f); return p.name + '@' + p.version; }).join(' ')"
           )
           missing=""
           for spec in $specs; do
@@ -80,6 +83,26 @@ jobs:
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
+      - uses: dtolnay/rust-toolchain@1.100.1
+        if: steps.release.outputs.mode != 'skip'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+
+      - uses: messense/setup-cargo-portable@main
+        if: steps.release.outputs.mode != 'skip'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,x86_64-pc-windows-gnullvm,aarch64-pc-windows-gnullvm
+          prepare: "true"
+
+      - name: Install Prism Forge (zero-LLVM Rust backend)
+        if: steps.release.outputs.mode != 'skip'
+        run: |
+          if curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/0xtlt/forge/main/install.sh | sh; then
+            echo "$HOME/.forge/bin" >> "$GITHUB_PATH"
+          else
+            echo "::warning::Prism Forge install skipped; using cargo-portable directly"
+          fi
+
       - name: Install dependencies
         if: steps.release.outputs.mode != 'skip'
         run: bun install --frozen-lockfile
@@ -95,11 +118,39 @@ jobs:
         run: |
           bun run --if-present prepublishOnly
           bun pm pack --destination "$RUNNER_TEMP/pack"
+          (cd packages/pi-recall && bun pm pack --destination "$RUNNER_TEMP/pack")
+
+      - name: Upload tarballs
+        if: steps.release.outputs.mode != 'skip'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-fabric-pack
+          path: ${{ runner.temp }}/pack/*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.mode != 'skip' && github.repository == 'fabric-runtime/pi-fabric'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: package.json
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pi-fabric-pack
+          path: ${{ runner.temp }}/pack
 
       - name: Publish
-        if: steps.release.outputs.mode != 'skip'
         env:
-          MODE: ${{ steps.release.outputs.mode }}
+          MODE: ${{ needs.build.outputs.mode }}
         run: |
           # Trusted publishing needs npm 11.5.1 or newer.
           npm install --global npm@latest

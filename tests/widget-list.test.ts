@@ -56,6 +56,7 @@ const setup = (options: {
   current?: FabricDashboardSnapshot;
   terminalRows?: number;
   maxRows?: number;
+  showWidgetSpacer?: () => boolean;
   open?: boolean;
   interaction?: Partial<FabricWidgetInteraction>;
 } = {}) => {
@@ -72,7 +73,7 @@ const setup = (options: {
     requestRender: () => {},
     ...(options.open === false ? {} : { open: (row: FabricWidgetRow) => { opened.push(row); } }),
     ...options.interaction,
-  });
+  }, undefined, options.showWidgetSpacer);
   return { widget, opened, forwarded, released: () => released };
 };
 
@@ -674,6 +675,27 @@ describe("Fabric agent list", () => {
     expect(widget.render(120)[1]).toMatch(/^● Fabric/);
   });
 
+  it("shows the header first and keeps agent rows when the user hides the widget spacer", () => {
+    const { widget } = setup({ current: manyAgents(2), maxRows: 3, showWidgetSpacer: () => false });
+    const lines = widget.render(100);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^● Fabric/);
+    expect(lines[1]).toContain("agent-0");
+    expect(lines[2]).toContain("agent-1");
+  });
+
+  it("updates a mounted two-row widget and opens the newly visible agent", () => {
+    let spacer = true;
+    const { widget, opened } = setup({ current: manyAgents(1), maxRows: 2, showWidgetSpacer: () => spacer });
+    expect(widget.render(100)[0]).toBe("");
+    spacer = false;
+    expect(widget.render(100)[1]).toContain("agent-0");
+    widget.focused = true;
+    widget.selectFirst();
+    widget.handleInput("\r");
+    expect(opened).toMatchObject([{ id: "agent-0" }]);
+  });
+
   it("keeps a one-row budget to one row: the header, without the spacer", () => {
     const { widget, opened } = setup({ maxRows: 1 });
     const lines = widget.render(100);
@@ -702,5 +724,25 @@ describe("Fabric agent list", () => {
     const widget = new FabricWidget(theme, () => current, 6);
     expect(widget.render(100).join("\n")).not.toContain("↓ to manage");
     expect(widget.handleMouse({ type: "click", button: "left", x: 0, y: 2, screenX: 0, screenY: 2, width: 100, height: 3, shift: false, alt: false, ctrl: false })).toBeUndefined();
+  });
+
+  it("renders and handles interaction when wrapped in a Proxy (#463)", () => {
+    const { widget, opened } = setup();
+    const proxy = new Proxy(widget, {});
+    const lines = proxy.render(120);
+    expect(lines.length).toBeGreaterThan(1);
+    expect(proxy.hasChanged()).toBe(false);
+    expect(proxy.hasRows()).toBe(true);
+    proxy.focused = true;
+    proxy.selectFirst();
+    proxy.handleInput("\x1b[B");
+    proxy.handleInput("\r");
+    expect(opened.length).toBe(1);
+    expect(proxy.handleMouse({
+      type: "move", button: "none", x: 4, y: 2, screenX: 4, screenY: 2,
+      width: 120, height: lines.length, shift: false, alt: false, ctrl: false,
+    })).toMatchObject({ handled: true });
+    proxy.invalidate();
+    expect(proxy.render(120).length).toBe(lines.length);
   });
 });

@@ -1,0 +1,9 @@
+[package]
+name = "pi-fabric-native-proof"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+gdp-wired = { git = "https://github.com/monotykamary/gdp-wired", rev = "bd565a5ea7525c4d7e6fc5d839ebeae3c933f799" }
+serde = { version = "1", features = ["derive"] }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -95,7 +96,7 @@ describe("ParticipantDirectory writes", () => {
     now += 1;
     directory.scheduleRefresh();
     await settle();
-    expect([...keys()]).toEqual(expect.arrayContaining(["sessions/*", "topology/hosts/*", "topology/participants/*"]));
+    expect(keys()).toEqual(new Set(["sessions/*", "topology/hosts/*"]));
     expect((only("topology/hosts/").value as { expiresAt: number }).expiresAt).toBe(before + 1_000);
   });
 
@@ -107,6 +108,68 @@ describe("ParticipantDirectory writes", () => {
     await Promise.resolve();
     await directory.refresh();
     expect(keys().has("topology/hosts/*")).toBe(true);
+  });
+
+  // A participant write that loses the mesh lock must not also skip the lease:
+  // peers would then read this live session as stale and fail to route to it.
+  it("renews the lease when a participant write fails", async () => {
+    const { mesh, state, directory, puts, only } = setup(60_000);
+    await directory.refresh();
+    const before = only("topology/hosts/").version;
+    const put = MeshStore.prototype.put.bind(mesh);
+    puts.mockImplementation(async (input) => {
+      if (input.key.startsWith("topology/participants/")) {
+        throw new Error("Timed out waiting for the Fabric mesh lock");
+      }
+      return put(input);
+    });
+    state.status = "running";
+    await expect(directory.refresh()).rejects.toThrow("Timed out waiting for the Fabric mesh lock");
+    expect(only("topology/hosts/").version).toBeGreaterThan(before);
+  });
+
+  it("reaps a departed host when a participant write fails", async () => {
+    const { mesh, directory, puts } = setup(60_000);
+    vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    const departed: MeshIdentity = { id: "session:departed", name: "departed", kind: "main" };
+    const key = `topology/hosts/${createHash("sha256").update(departed.id).digest("hex")}`;
+    await mesh.put({ key, identity: departed, value: {
+      format: 1, id: departed.id, rootId: departed.id, identity: departed,
+      startedAt: 1, updatedAt: 1, expiresAt: 2,
+    } });
+    expect(mesh.get(key)?.value).toMatchObject({ id: departed.id, expiresAt: 2 });
+    const put = MeshStore.prototype.put.bind(mesh);
+    puts.mockImplementation(async (input) => {
+      if (input.key.startsWith("topology/participants/")) {
+        throw new Error("Timed out waiting for the Fabric mesh lock");
+      }
+      return put(input);
+    });
+
+    await expect(directory.refresh()).rejects.toThrow("Timed out waiting for the Fabric mesh lock");
+    await vi.waitFor(() => expect(mesh.get(key)).toBeUndefined());
+  });
+
+  it("renews the lease when a legacy session write fails and refreshes root updatedAt from host lease", async () => {
+    const { mesh, directory, puts, only } = setup(1_000);
+    let now = 1_800_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    await directory.refresh();
+    const initialUpdatedAt = directory.list({ scope: "project", kinds: ["root"] })[0]!.updatedAt;
+    const before = only("topology/hosts/").version;
+    const put = MeshStore.prototype.put.bind(mesh);
+    puts.mockImplementation(async (input) => {
+      if (input.key.startsWith("sessions/")) {
+        throw new Error("Timed out waiting for the Fabric mesh lock");
+      }
+      return put(input);
+    });
+    now += 2_000;
+    await expect(directory.refresh()).rejects.toThrow("Timed out waiting for the Fabric mesh lock");
+    expect(only("topology/hosts/").version).toBeGreaterThan(before);
+    // Live root updatedAt stays fresh via host lease even when unchanged participant record was skipped.
+    expect(directory.list({ scope: "project", kinds: ["root"] })[0]!.updatedAt).toBe(now);
+    expect(directory.list({ scope: "project", kinds: ["root"] })[0]!.updatedAt).toBeGreaterThan(initialUpdatedAt);
   });
 
   it("lists legacy actor states only under live legacy roots", async () => {

@@ -17,6 +17,7 @@ import { ActorDirectory } from "./actors/directory.js";
 import { resolvePiBinary } from "./agents/pi-binary.js";
 import { isPiShellRef } from "./core/pi-tools.js";
 import { DEFAULT_SHELL_HANG_MS, FabricShellJobStore, hasWakeObserver } from "./core/shell-jobs.js";
+import { registerSessionBusyProbe } from "./core/session-busy.js";
 import { GlobalActorRegistry } from "./actors/global-registry.js";
 import { buildActorContext } from "./actors/context.js";
 import { actorDeliveryNotice } from "./actors/delivery-policy.js";
@@ -295,6 +296,8 @@ export class FabricRuntimeState {
   readonly activity: FabricActivityStore;
   #observations: AttachedMonitors | undefined;
   #shellJobs = new FabricShellJobStore();
+  #stopBusyProbe: (() => void) | undefined;
+  #busySessionId: (() => string | undefined) | undefined;
   get shellJobs(): FabricShellJobStore { return this.#shellJobs; }
   readonly prewalk: PrewalkController;
   readonly prewalkDrift: PrewalkDriftTracker;
@@ -540,6 +543,15 @@ export class FabricRuntimeState {
       const sessionId = this.#managedHost ? undefined : context.sessionManager?.getSessionId?.();
       if (sessionId && this.pi.events) {
         this.#shellTiming = new FabricShellTimingBridge(this.pi.events, sessionId, this.#shellJobs);
+      }
+      // A host draining to a new build keeps this session in place while its work runs.
+      if (sessionId) {
+        // Read the id on each probe so /new, /resume and /fork in the same cwd stay covered.
+        this.#busySessionId = () => context.sessionManager?.getSessionId?.();
+        this.#stopBusyProbe = registerSessionBusyProbe(
+          () => this.#busySessionId?.(),
+          () => this.#shellJobs.live().length > 0 || (this.#agents?.activity().length ?? 0) > 0,
+        );
       }
     } finally {
       this.#suppressResidentGuidanceSync = false;
@@ -943,6 +955,7 @@ export class FabricRuntimeState {
       resolveChildTraceContext: (launch) =>
         requestChildTraceContext((event, value) => this.pi.events?.emit(event, value), launch),
     });
+    await this.#agents.ensureRunnerModules?.().catch(() => undefined);
     const canManageActor = (actorId: string): boolean | undefined => {
       const participant = this.#participants?.get(actorId);
       return participant ? participant.ownerHostId === hostId : undefined;
@@ -1336,6 +1349,7 @@ export class FabricRuntimeState {
 
   async ensure(context: ExtensionContext): Promise<void> {
     if (!this.initialized || this.#cwd !== context.cwd) await this.initialize(context);
+    else if (this.#busySessionId) this.#busySessionId = () => context.sessionManager?.getSessionId?.();
   }
 
   // Accepts the config FabricState just loaded so a /fabric settings save
@@ -1371,6 +1385,12 @@ export class FabricRuntimeState {
     // launchWrapper guard must see the wrapper a reload adds or removes.
     const residencyAgents = this.#residency?.options.config.agents;
     if (residencyAgents) {
+      residencyAgents.runner = this.#config.agents.runner;
+      if (this.#config.agents.runnerModules) {
+        residencyAgents.runnerModules = [...this.#config.agents.runnerModules];
+      } else {
+        delete residencyAgents.runnerModules;
+      }
       if (this.#config.agents.launchWrapper) residencyAgents.launchWrapper = [...this.#config.agents.launchWrapper];
       else delete residencyAgents.launchWrapper;
     }
@@ -1748,6 +1768,16 @@ export class FabricRuntimeState {
   }
 
   async shutdown(): Promise<void> {
+    const stop = this.#stopBusyProbe;
+    try {
+      await this.#shutdownRuntime();
+    } finally {
+      stop?.();
+      if (this.#stopBusyProbe === stop) this.#stopBusyProbe = undefined;
+    }
+  }
+
+  async #shutdownRuntime(): Promise<void> {
     this.#execution?.dispose();
     disposeSharedNativeExecPool();
     this.#labelUseStop?.();
@@ -1885,6 +1915,8 @@ export class FabricRuntimeState {
   }
 
   async #closeInternal(): Promise<void> {
+    this.#stopBusyProbe?.();
+    this.#stopBusyProbe = undefined;
     this.#completionInbox?.close();
     this.#completionInbox = undefined;
     this.#peerPresence?.close();

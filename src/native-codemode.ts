@@ -101,12 +101,13 @@ export class NativeCodemodeProvider implements FabricProvider {
           const currentBranch = manager.getBranch();
           const originalIndex = tx.leaf === null ? -1 : currentBranch.findIndex(entry => entry.id === tx.leaf);
           const later = currentBranch.slice(originalIndex + 1);
-          // Receipts may advance the leaf during execution, but neither writer's
-          // state entries nor conversation/navigation changes are safe to cross.
+          // Receipts and usage entries may advance the leaf during execution,
+          // but neither writer's state entries nor conversation/navigation changes are safe to cross.
           branchUnchanged = (tx.leaf === null || originalIndex >= 0)
             && later.length > 0 && later.at(-1)?.id === currentLeaf
-            && later.every(entry => entry.type === "custom"
-              && entry.customType !== CODEMODE_STORE_ENTRY && entry.customType !== "codemode-store");
+            && later.every(entry => entry.type === "usage"
+              || (entry.type === "custom"
+                && entry.customType !== CODEMODE_STORE_ENTRY && entry.customType !== "codemode-store"));
         }
         if (context.signal?.aborted || generation !== this.#generation || manager.getSessionId() !== tx.session || !branchUnchanged) throw new Error("Script store transaction is stale: session or branch changed");
         if (!this.#append) throw new Error("Script store persistence is unavailable");
@@ -128,7 +129,10 @@ export class NativeCodemodeProvider implements FabricProvider {
   async describe(name: string, context: FabricInvocationContext): Promise<FabricActionDescriptor | undefined> { return this.#allowed(name, context) ? descriptors.find(value => value.name === name) : undefined; }
   async invoke(name: string, args: Record<string, unknown>, context: FabricInvocationContext): Promise<unknown> {
     if (!this.#allowed(name, context)) throw new Error(`Native codemode scope denied: ${name}`);
-    const tx = this.transactions.get(context.parentToolCallId);
+    // A background classifier has no script store or script usage receipt.
+    const tx: Transaction | undefined = name === "classify" && context.jevClassifier
+      ? { context: context.extensionContext, session: "", leaf: null, values: {}, active: 0, waiters: [], usage: [] }
+      : this.transactions.get(context.parentToolCallId);
     if (!tx) throw new Error("Native codemode requires an active script invocation");
     context.signal?.throwIfAborted();
     if (name === "load") return structuredClone(tx.values);

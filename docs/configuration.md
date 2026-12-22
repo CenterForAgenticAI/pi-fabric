@@ -26,7 +26,9 @@ Set Python globally in `~/.pi/agent/fabric.json` or for one trusted project in `
 
 The same controls are under `/fabric settings` → **Executor** → **Kernel** / **Python runtime** / **CPython binary**. Python programs are async function bodies with `await` and `return`; host calls use the same namespaces and authoritative schema validation, without the static TypeScript check. See [execution kernels](kernels.md) for Python syntax, native dictionary results, payloads, parallel calls, and current guest-helper limitations. All `ts` code blocks and JavaScript-style call examples below are **TypeScript-only**.
 
-`executor.runtime` affects **TypeScript only** (the **Runtime (TS)** setting); Python ignores it. It selects `"quickjs"` (the default isolated WASM runtime), `"node-process"` (a disposable native V8 process), or `"bun-process"` (a disposable native Bun/JavaScriptCore process). QuickJS memory limits stop at `4294967295` bytes, because its WASM32 `size_t` cannot represent 4 GiB. Fabric rejects larger values. It never wraps them. Node process limits can reach the detected physical memory, and Fabric passes them to V8 as `--max-old-space-size`. Bun process limits reach the same ceiling, but Bun ignores V8 heap flags, so the value is advisory, never an enforced cap.
+`executor.runtime` affects **TypeScript only** (the **Runtime (TS)** setting); Python ignores it. It selects `"quickjs"` (the default isolated WASM runtime), `"node-process"` (a disposable native V8 process), or `"bun-process"` (a disposable native Bun/JavaScriptCore process). QuickJS accepts a maximum `executor.memoryLimitBytes` value of `4294967295` bytes, because its WASM32 `size_t` cannot represent 4 GiB. Fabric rejects larger values. It never wraps them. Node process limits can reach the detected physical memory, and Fabric passes them to V8 as `--max-old-space-size`. Bun process limits reach the same ceiling, but Bun ignores V8 heap flags, so the value is advisory, never an enforced cap.
+
+**QuickJS memory limit.** `executor.memoryLimitBytes` limits all the memory a QuickJS guest holds. Each guest runs in its own WASM instance, and the limit applies to the growth of that instance above its initial 16 MiB heap. A guest that goes over the limit stops with `QuickJS memory limit exceeded` and cannot catch the error. A guest can catch the error from one allocation larger than the limit. The heap grows in steps, so a guest can hold a few percent more than the setting before it stops. Fabric copies a large host result into the guest before it checks the limit.
 
 Treat `node-process` and `bun-process` as an explicit escape hatch for trusted code. It offers no security sandbox. The runtime keeps Fabric's IPC host bridge, approvals, audit records, timeout, and cancellation in place. Node's and Bun's `vm` APIs provide no security boundary. Enable it only for workloads and projects whose generated code you accept running with the local user account's authority. Each invocation starts a fresh child process, and Fabric forcibly terminates that process when it settles, times out, or is cancelled. For TypeScript, schema enforce mode forces `quickjs`. Large limits in native runtimes can exhaust system memory or destabilize the machine.
 
@@ -201,6 +203,7 @@ where absent values do not participate, and time spent inside a `humanWaitRefs` 
     "enabled": true,
     "widget": "auto",
     "maxRows": 6,
+    "showWidgetSpacer": true,
     "refreshMs": 500,
     "eventHistory": 80,
     "haltOnEscape": true,
@@ -712,6 +715,7 @@ Other agent settings:
 - `childQuestionTimeoutMs`: default deadline for a routed child dialog (default `600000`, bounded to 1 s..24 h); a dialog's own timeout wins.
 - `childQuestionTools`: exact tool names a Pi child with extensions gets when `childQuestions` is `"route"` (default `["ask"]`; `[]` grants none). Entries with `*`, a leading `+` or `-`, and `fabric_exec` are dropped. The grant never widens an inherited allowlist and is skipped for an empty `tools` list and for `+name`/`-name` tool lists.
 - `launchWrapper` (unset by default, **global-only**): an argv prefix, such as an OS sandbox command, that every Fabric worker process starts under, on every transport. Read only from `~/.pi/agent/fabric.json` (project `.pi/fabric.json` entries are ignored and project-scope saves reject it). The worker runs as `[...launchWrapper, runtime, worker, ...arguments]` in the same cwd, so children keep every built-in runner feature. It takes 1 to 32 non-empty strings, and the first must be an absolute path to the wrapper executable. Any other value in global configuration fails loading and saving, so a broken setting never runs children unwrapped. While it is set, durable residency and in-process hosted runners are refused. See [launch wrapper](agents.md#launch-wrapper) for the environment the wrapper receives.
+- `runnerModules` (unset by default, **global-only**): an array of up to 64 absolute paths or `file:` URLs to ES modules that register custom runners via `registerAgentRunner()` on import. Read only from `~/.pi/agent/fabric.json` (project `.pi/fabric.json` entries are ignored and project-scope saves reject it). Preloaded automatically by Pi sessions, `AgentManager`, `ActorManager`, the resident durable host, and the shared daemon before resolving custom runners. Any invalid entry in global configuration fails loading and saving.
 
 ### Usage tracking with external tools
 
@@ -733,7 +737,7 @@ Fabric attributes each file through a `session_info` marker (`fabricagent-<name>
 
   ccusage's double-count guard rejects a named store that overlaps the default pi store, so the isolated-row form requires the separate directory.
 
-`agents.transport` accepts `process` (default), `auto`, `tmux`, `screen`, `localterm`, `herdr`, and `herdr-core`; per-call `transport` uses the same values. Herdr Core requires the existing parent terminal’s `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` plus a reachable generation-1 service. It never starts a server. `auto` tries Core before legacy Herdr and falls back when unavailable.
+`agents.transport` accepts `process` (default), `auto`, `tmux`, `screen`, `localterm`, `herdr`, `herdr-core`, and `orca`; per-call `transport` uses the same values. Herdr Core requires the existing parent terminal’s `HC_TERMINAL_ID` and `HC_TERMINAL_SOCKET` plus a reachable generation-1 service. It never starts a server. `auto` tries Core before legacy Herdr and falls back when unavailable.
 
 See [agents, actors & mesh](agents.md) for the runner and transport details.
 
@@ -793,7 +797,8 @@ See the [TypeScript MCP reference](../skillsets/typescript/fabric-exec/reference
   - `herdr` is `"off"` (default), `"tab"`, `"pane"`, or `"both"`. When Pi runs interactively inside Herdr, Fabric puts the label in front of that tab or pane name. It reads the live name before each change, so a rename by Herdr, by you, or by Pi's own name sync keeps its new text, and Fabric adds its label back within a few seconds. On shutdown, or when you turn the setting off, Fabric removes only its own label word. A pane with no name of its own goes back to having none.
   - Labels exist only while `mesh.enabled` is `true`. Change these settings under `/fabric settings` → **UI**; a change applies at once.
 - `ui.herdrStatus` defaults to `true`. In an interactive root session inside a Herdr pane (`HERDR_ENV=1` with `HERDR_PANE_ID` and `HERDR_SOCKET_PATH`), Fabric tells Herdr about the agents this session runs. Herdr's Pi integration reports the pane idle when the turn ends, so Fabric replaces the pane's idle, done, and working text with a count such as `⏳ 2 Fabric agents · scout, reviewer` through `pane.report_metadata`. That metadata is display-only and expires after two minutes unless refreshed, so a crashed session does not leave it behind. While a routed child question waits on the user, Fabric emits `herdr:blocked`, which Herdr's Pi integration shows as a blocked pane. Fabric also emits `herdr:busy` while agents run; Herdr does not act on that event yet. Child agents and headless sessions report nothing. The presenter loads at the first agent run, so other sessions pay nothing for it. Turn it off under `/fabric settings` → **UI**.
-- The widget renders at the bottom of the screen, below Pi's footer and a blank row. If Pi's layout is not the one Fabric expects, it renders below the editor instead, last among the widgets other extensions place there. Set `ui.enabled` to `false` to disable both the widget and the dashboard controller.
+- `ui.showWidgetSpacer` defaults to `true`. Set it to `false` to remove the blank row before the activity widget without reducing `ui.maxRows`.
+- The widget renders at the bottom of the screen, below Pi's footer. If Pi's layout is not the one Fabric expects, it renders below the editor instead, last among the widgets other extensions place there. Set `ui.enabled` to `false` to disable both the widget and the dashboard controller.
 
 See the [interface reference](interface.md).
 

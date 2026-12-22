@@ -65,9 +65,12 @@ const primaryEntryPoints = [
 // path lets a session that loaded the previous index resolve delayed modules
 // after the installed package is replaced, while preserving lazy evaluation.
 const lazyEntryPoints = [
+  "src/extension.ts",
   "src/extension-copy.ts",
   // Herdr agent status; loaded at the first agent run inside Herdr.
   "src/agents/herdr-status.ts",
+  // Configured custom runner module preloader; loaded lazily when agents.runnerModules is non-empty.
+  "src/agents/runner-modules.ts",
   "src/durable/worker-host.ts",
   // Durable interactive session factory; loaded after compat-pi installs worker SDK hooks.
   "src/durable/session.ts",
@@ -97,6 +100,8 @@ const lazyEntryPoints = [
   "src/daemon/server.ts",
   "src/daemon/shard.ts",
   "src/daemon/shard-worker.ts",
+  "src/agents/manager.ts",
+  "src/config.ts",
   "src/thinking-control.ts",
   "src/compaction/owner.ts",
   "src/compaction/claim-events.ts",

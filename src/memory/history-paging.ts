@@ -8,18 +8,59 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 const MIN_PAGE_BYTES = 16 * 1024;
 const openArchives = new Set<PayloadArchive>();
 let exitCleanupInstalled = false;
+const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+let maxArchiveBytes = MAX_ARCHIVE_BYTES;
+export interface HistoryPagingArchiveInspector {
+  readonly directory: string;
+  readonly file: string;
+  readonly fd: number | undefined;
+  readonly offset: number;
+  readonly owners: number;
+  readonly writers: number;
+  readonly closed: boolean;
+  write(json: string): { offset: number; bytes: number };
+}
 
-class PayloadArchive {
+/** Test-only controls for bounded rotation and deterministic lease inspection. */
+export const __historyPagingTest = {
+  setMaxArchiveBytes(bytes = MAX_ARCHIVE_BYTES): void { maxArchiveBytes = bytes; },
+  archives: (): readonly HistoryPagingArchiveInspector[] => [...openArchives],
+  closeAllArchives(): void { for (const archive of openArchives) archive.close(); },
+};
+
+class PayloadArchive implements HistoryPagingArchiveInspector {
   readonly directory = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fabric-history-"));
   readonly file = path.join(this.directory, "payloads.jsonl");
   fd: number | undefined;
   offset = 0;
-  owners = 1;
+  owners = 0;
+  writers = 0;
   closed = false;
+  private unlinked = false;
 
   constructor() {
-    try { this.fd = fs.openSync(this.file, "wx+", 0o600); }
-    catch (error) { fs.rmSync(this.directory, { recursive: true, force: true }); throw error; }
+    try {
+      this.fd = fs.openSync(this.file, "wx+", 0o600);
+      if (process.platform !== "win32") {
+        fs.unlinkSync(this.file);
+        try {
+          fs.rmdirSync(this.directory);
+          this.unlinked = true;
+        } catch (rmdirError) {
+          const code = (rmdirError as NodeJS.ErrnoException | undefined)?.code;
+          // NFS silly-rename (.nfsXXXX) keeps the directory non-empty while open;
+          // retain the directory and clean it up once the fd closes.
+          if (code !== "ENOTEMPTY" && code !== "EBUSY") throw rmdirError;
+        }
+      }
+    } catch (error) {
+      if (this.fd !== undefined) {
+        try { fs.closeSync(this.fd); } catch { /* preserve original error */ }
+        this.fd = undefined;
+      }
+      try { fs.rmSync(this.directory, { recursive: true, force: true, maxRetries: 5 }); } catch { /* preserve original error */ }
+      throw error;
+    }
     openArchives.add(this);
     if (!exitCleanupInstalled) {
       exitCleanupInstalled = true;
@@ -28,24 +69,27 @@ class PayloadArchive {
   }
 
   write(json: string): { offset: number; bytes: number } {
-    if (this.closed || this.fd === undefined) throw new Error("Historical payload archive is closed for writing");
-    const data = Buffer.from(json, "utf8");
-    const offset = this.offset;
-    let written = 0;
-    while (written < data.length) {
-      const count = fs.writeSync(this.fd, data, written, data.length - written, offset + written);
-      if (count === 0) throw new Error("Could not write historical payload archive");
-      written += count;
+    try {
+      if (this.closed || this.fd === undefined || this.writers === 0) throw new Error("Historical payload archive is closed for writing");
+      const data = Buffer.from(json, "utf8");
+      const offset = this.offset;
+      let written = 0;
+      while (written < data.length) {
+        const count = fs.writeSync(this.fd, data, written, data.length - written, offset + written);
+        if (count === 0) throw new Error("Could not write historical payload archive");
+        written += count;
+      }
+      this.offset += written;
+      return { offset, bytes: written };
+    } catch (error) {
+      throw new Error(`Historical payload could not be written: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
-    this.offset += written;
-    return { offset, bytes: written };
   }
 
   read(slot: { offset: number; bytes: number }): unknown {
-    if (this.closed) throw new Error("Historical payload archive is closed");
-    const held = this.fd;
-    const fd = held ?? fs.openSync(this.file, "r");
     try {
+      if (this.closed || this.fd === undefined) throw new Error("archive is closed");
+      const fd = this.fd;
       const data = Buffer.allocUnsafe(slot.bytes);
       let read = 0;
       while (read < data.length) {
@@ -54,23 +98,34 @@ class PayloadArchive {
         read += count;
       }
       return JSON.parse(data.toString("utf8")) as unknown;
-    } finally { if (held === undefined) fs.closeSync(fd); }
+    } catch (error) {
+      throw new Error(`Historical payload could not be read: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+  }
+
+  beginWrites(): void {
+    if (this.closed) throw new Error("Historical payload archive is closed for writing");
+    this.writers++;
+    this.owners++;
   }
 
   finishWrites(): void {
-    const fd = this.fd;
-    this.fd = undefined;
-    try { if (fd !== undefined) fs.closeSync(fd); } finally { this.release(); }
+    if (this.writers > 0) {
+      this.writers--;
+      this.release();
+    }
   }
 
-  release(): void { if (--this.owners === 0) this.close(); }
+  release(): void { if (this.owners > 0 && --this.owners === 0) this.close(); }
   close(): void {
     if (this.closed) return;
     this.closed = true;
     openArchives.delete(this);
     try { if (this.fd !== undefined) fs.closeSync(this.fd); } catch { /* finalizer/exit cleanup is best effort */ }
     this.fd = undefined;
-    try { fs.rmSync(this.directory, { recursive: true, force: true }); } catch { /* never throw from a finalizer */ }
+    if (!this.unlinked) {
+      try { fs.rmSync(this.directory, { recursive: true, force: true, maxRetries: 5 }); } catch { /* never throw from a finalizer */ }
+    }
   }
 }
 
@@ -82,6 +137,14 @@ function installPayload(owner: object, key: string, value: string | object, enum
   // Objects retain identity while a reader holds them. Primitive strings need
   // a weak box; metadata readers never touch this accessor in the first place.
   let live = new WeakRef(objectValue ? value : { value });
+  const unregisterToken = {};
+  let released = false;
+  const releaseOnce = (): void => {
+    if (released) return;
+    released = true;
+    releaseArchive.unregister(unregisterToken);
+    archive.release();
+  };
   Object.defineProperty(owner, key, {
     configurable: true,
     enumerable,
@@ -96,10 +159,11 @@ function installPayload(owner: object, key: string, value: string | object, enum
     },
     ...(writable ? { set(replacement: unknown) {
       Object.defineProperty(owner, key, { value: replacement, configurable: true, enumerable, writable });
+      releaseOnce();
     } } : {}),
   });
   archive.owners++;
-  releaseArchive.register(owner, archive);
+  releaseArchive.register(owner, archive, unregisterToken);
 }
 
 export interface HistoryPagingResult { entries: number; bytes: number }
@@ -140,7 +204,13 @@ export async function pageSessionHistory(
             try { json = JSON.stringify(value); } catch { /* keep non-JSON state in memory */ }
             if (json === undefined || Buffer.byteLength(json, "utf8") < MIN_PAGE_BYTES) continue;
             if (typeof value === "object" && json[0] !== "{" && json[0] !== "[") continue;
-            archive ??= new PayloadArchive();
+            if (!archive || archive.closed || archive.offset >= maxArchiveBytes) {
+              archive?.finishWrites();
+              archive = undefined;
+              const newest = [...openArchives].at(-1);
+              archive = newest && !newest.closed && newest.offset < maxArchiveBytes ? newest : new PayloadArchive();
+              archive.beginWrites();
+            }
             const slot = archive.write(json);
             installPayload(message, key, value, field.enumerable === true, field.writable === true, archive, slot);
             paged = true;
