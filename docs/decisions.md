@@ -63,7 +63,7 @@ Python uses the same calls, for example `await decisions.raise(title="Deploy?", 
 | --- | --- | --- |
 | `decisions.raise({kind?, title, body?, options?, input?, holder?, deadline? \| timeoutMs?, onExpire?, defaultOptionId?, escalation?})` | agent | `{ id }` |
 | `decisions.wait({id, timeoutMs?})` | read | the record once it leaves `open`; the still-open record when `timeoutMs` passes |
-| `decisions.list({status?, holder?, limit?})` | read, no effect, speculation-eligible | records, newest first (limit 1..200, default 50); `holder` matches the current holder |
+| `decisions.list({status?, holder?, limit?, includeExternal?})` | read, no effect, speculation-eligible | records, newest first (limit 1..200, default 50); `holder` matches the current holder. `includeExternal: true` adds the session's open [external-record child questions](#external-record-questions) |
 | `decisions.answer({id, optionId?, text?})` | agent | the answered record |
 | `decisions.escalate({id, reason?})` | agent | the record, now held by the next holder in its chain |
 | `decisions.cancel({id})` | agent | the cancelled record |
@@ -129,6 +129,18 @@ The deadline is the dialog's own timeout, or `agents.childQuestionTimeoutMs` (de
 
 Routing also gives a Pi child with extensions the tools listed in `agents.childQuestionTools` (default `["ask"]`), so a caller does not have to name a question tool in `tools`. The grant never widens an allowlist the child inherited, and it is skipped when `tools` is empty, uses `+name`/`-name` modifiers, or `extensions` is `false`. Set `childQuestionTools: []` to route dialogs without granting a tool; a caller then names the question tool in `tools`. A child's system prompt lists only the extension tools its allowlist permits, so a tool left out is not offered and cannot be called.
 
+### External-record questions
+
+A child ask that carries an `externalRecord: { system, id }` (for example `pi-decision`) gets no Fabric decision: the outside system owns the record. So that a supervisor does not have to read the child's `events.jsonl`, the run record names the open ask:
+
+```
+blockedOn: { since, externalQuestion: { requestId, title, externalRecord: { system, id }, hold, options?, openedAt, deadline? } }
+```
+
+- `externalQuestion` is the oldest open external-record ask of the run. The worker writes it, so `agents.status`, `agents.list`, `agents.wait` snapshots, and a durable run's `status.json` (a resident host's runs included) all show it. `title` is one line, at most 200 characters. `hold` is `true` when the run holds the ask with no deadline; otherwise `deadline` is the epoch ms at which the worker withdraws it. `options` appears only when the child's open frame lists them.
+- It clears when the ask settles (the parent answers it, a renderer settles it), when the child withdraws it, and when the run settles or stops. Another open external ask then takes its place.
+- `decisions.list({ status: "open", holder: "root", includeExternal: true })` returns the native decisions plus one record per open external ask of this session's runs, newest first. An external record has the shape of a native question decision, with `id: "ext:<system>:<id>"`, `externalRecord`, `status: "open"`, `holder: "root"`, `onExpire: "cancel"`, and `external: true`. It is never written to the decision store: `decisions.answer`, `escalate`, and `cancel` refuse its id as an invalid decision id, and the answer belongs in the outside system. Without `includeExternal`, `decisions.list` is unchanged. Under a `status` other than `open` or a `holder` other than `root`, no external record matches.
+
 A durable run's decision lives in the project mesh, so it outlives the session that spawned the run. Any root session on the same mesh, `/fabric decisions`, or `pi-fabric decisions answer` can answer it until its deadline.
 
 ### Holding a question for a person
@@ -153,12 +165,24 @@ A parent waiting on the old decision sees it settle `cancelled`, with `via: "abo
 
 Another extension in the same session can hand a question to a person through two host-local, versioned events on `pi.events`. A question tool uses them when it has no screen to ask on.
 
-- `pi-fabric:decisions:capability:v1` claims and resolves with `{ ok: true, available: true, inputs, maxOptions, maxTitleChars, maxBodyChars, maxTextChars, minTimeoutMs, maxTimeoutMs }`, or `{ ok: true, available: false, reason }` when the mesh is disabled or the host is managed. An unclaimed request means no compatible Fabric runtime is loaded.
-- `pi-fabric:decisions:request:v1` takes `question: { title, body?, input?, options?, timeoutMs? }`, an optional `source`, an optional `AbortSignal`, and an optional `onRaised(id)` callback. It raises a `kind: "question"` decision and resolves once it settles: `{ ok: true, id, status: "answered", answer }`, `{ ok: true, id, status: "cancelled" | "expired" }`, or `{ ok: false, error, id? }`.
+- `pi-fabric:decisions:capability:v1` claims and resolves with `{ ok: true, available: true, inputs, maxOptions, maxTitleChars, maxBodyChars, maxTextChars, minTimeoutMs, maxTimeoutMs, supervisor }`, or `{ ok: true, available: false, reason }` when the mesh is disabled or the host is managed. An unclaimed request means no compatible Fabric runtime is loaded.
+- `pi-fabric:decisions:request:v1` takes `question: { title, body?, input?, options?, timeoutMs? }`, an optional `source`, an optional [`supervisor`](#naming-a-supervisor-opt-in), an optional `AbortSignal`, and an optional `onRaised(id)` callback. It raises a `kind: "question"` decision and resolves once it settles: `{ ok: true, id, status: "answered", answer }`, `{ ok: true, id, status: "cancelled" | "expired" }`, or `{ ok: false, error, id? }`.
 
-Fabric copies only those question fields. The decision is always held by `"user"` with `onExpire: "cancel"`, so a caller cannot route it to a program, add an escalation chain, or set a default that settles without a person. Only `answered` carries an answer. Omit `timeoutMs` to wait until a person answers or cancels; aborting the signal cancels the stored decision. At session shutdown Fabric aborts every request still waiting: it resolves `{ ok: false, id, error: "Decision request aborted: the session shut down" }` and its stored decision is cancelled.
+Fabric copies only those question fields. The decision is held by `"user"` with `onExpire: "cancel"` unless the host has opted a trusted source into [naming a supervisor](#naming-a-supervisor-opt-in), so a caller cannot route it to a program, add an escalation chain, or set a default that settles without a person. Only `answered` carries an answer. Omit `timeoutMs` to wait until a person answers or cancels; aborting the signal cancels the stored decision. At session shutdown Fabric aborts every request still waiting: it resolves `{ ok: false, id, error: "Decision request aborted: the session shut down" }` and its stored decision is cancelled.
 
 `source` names the asking extension, for example its package name. The record stores it as `raisedBy.participantId: "extension:<source>"` next to the session id, so a person can see who asked. It must match `[A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}`; any other value is refused before a decision is raised. Without `source`, the session is the raiser.
+
+### Naming a supervisor (opt-in)
+
+A host can let a trusted extension route its question to another Fabric participant first, for example the overseer session of a worker. It is off by default. List the asking sources in `decisions.supervisorSources` (trusted global or project settings; the asker cannot set it). A request that carries `supervisor` and whose `source` is listed is raised as:
+
+- `holder: "supervisor:<supervisor>"`, `onExpire: "escalate"`, and `escalation: { chain: ["supervisor:<supervisor>", "user"], hopTimeoutMs: 7 days, onFinal: "cancel" }`.
+- The chain never contains `root`. The asking session is a main session and would pass a `root` hold, so only the named participant can answer until the hold ends.
+- `timeoutMs` is how long the supervisor holds the question. When it passes, the decision moves to `user`, where only a person can answer, for up to 7 days. If nobody answers by then, the request resolves `cancelled` or `expired`, never with an answer.
+
+`supervisor` is a participant id such as `session:<piSessionId>`. Fabric refuses the request with `{ ok: false, error }` and raises nothing when an allow-listed source names `user`, `root`, an `extension:` id, the raising session's own id, or a value that is not a valid participant id. A request from a source that is not listed is raised as usual with the `user` holder, whatever `supervisor` says. The capability reply carries `supervisor: true` when the request's `source` is listed, so a caller can tell before it asks; send the same `source` in the capability request.
+
+Authority is the same as for any `supervisor:<id>` holder (see [who may answer](#who-may-answer)): the mesh is a shared directory, so any process that runs as the same OS user can still answer through the CLI.
 
 ## Following and answering decisions from an extension
 
@@ -215,6 +239,42 @@ Fabric asks renderers one at a time in registration order. For Fabric-stored dec
 
 With an active renderer and a decision store, a routed child question that would use the parent's UI is recorded first as a root-held `kind: "question"` decision with the question's own deadline, so the renderer and Fabric's fallback dialog show the same record. `/fabric decisions` and `pi-fabric decisions answer` can answer it too; the first answer wins and the child gets what the record says. A `select` with more than 12 options keeps Fabric's direct dialog and is not recorded. A [held question](#holding-a-question-for-a-person) is also offered to registered renderers when its decision is lossless; dismissing or declining leaves the decision open and notifies the UI without opening a blocking dialog. When a child routes an ask that already has an outside record (`externalRecord: { system, id }`), Fabric creates no duplicate decision: it offers the ask to registered renderers with synthetic `decision.id` `ext:<system>:<id>` and `decision.externalRecord`, and clears the parent's blocked state once the renderer settles it or the child withdraws it. Only the main session consults renderers; a child session forwards both RPC dialogs and external-record asks upstream to its parent.
 
+### Automatic questions
+
+With `ui.questionRenderers` enabled and a renderer registered, Fabric offers new user-held questions from `decisions.raise` and extension requests without waiting for `/fabric decisions`. A supervisor chain prompts only on its `user` hop. Routed child dialogs held for a person use the same queue. This does not grant the decisions provider to a guest that lacks it.
+
+Plain Pi uses the session's renderer. The daemon chooses the asking conversation's interactive client first, then the nearest interactive invoking ancestor in the same mesh. It uses exact conversation and managed run identities, not the current project or the most recent terminal. An open question with no identifiable owner stays in the manual inbox. A change notification wakes the router; attachment checks for outstanding questions without polling the project inbox.
+
+Only one prompt is shown at a time per session. Detaching withdraws an in-flight offer; returning gets a new attempt, and old replies cannot answer it. Dismissing an automatic offer leaves the decision open for `/fabric decisions [id]` or the CLI. An answer, cancellation or expiry elsewhere withdraws the prompt. Outside records remain in their own store.
+
+### Presenting on a daemon client
+
+In a shared-daemon conversation the renderer runs inside the daemon, for a routed child question and for `/fabric decisions [id]` typed in the attached thin TUI alike, where `ui` has no terminal (`ctx.mode` is `"rpc"`, and `ui.custom()` shows nothing). There the input also carries `present(presentation, { signal })`. It shows a `FabricQuestionPresentationV1` (questions with options by index, multi-select, free text, notes, a one-line `text` field) on the terminal of the interactive client attached to that conversation, and resolves with what the person did. The renderer keeps lookup, authorization and settlement: map the answer back to the decision and return it as above. `present` never rejects and never settles a record. It resolves:
+
+| Result | Meaning |
+|---|---|
+| `{ status: "answered", answers, comment? }` | One answer per question, in the order given, with option indices. |
+| `{ status: "dismissed" }` | The person closed it without deciding. |
+| `{ status: "cancelled" }` | The person cancelled, or `signal` aborted; the client's view is withdrawn. |
+| `{ status: "declined" }` | The client has no presenter configured: fall back. |
+| `{ status: "unavailable", reason? }` | No attached client handles presentations, the client disconnected or left the conversation, or its presenter failed or answered malformed data. |
+
+Only the client the attempt was sent to may answer it, once; answers from another client, for a finished attempt, or with a malformed result are refused. A client handles presentations only if it says so when it attaches, so an older client never receives one.
+
+The client decides what draws the question: a trusted local presenter module, named by absolute path in the person's own client settings and never by the daemon. Set it in `~/.pi/agent/settings.json` (or the `--agent-dir` in use), or for one run with `PI_FABRIC_QUESTION_PRESENTER`, which wins:
+
+```json
+{
+  "fabricQuestionPresenter": "/Users/me/presenters/question-presenter.mjs"
+}
+```
+
+```sh
+PI_FABRIC_QUESTION_PRESENTER=/Users/me/presenters/question-presenter.mjs pi-fabric attach <conversation-id>
+```
+
+The value must be an absolute path to an existing `.js`, `.mjs`, `.cjs`, `.ts` or `.mts` file; URLs and relative paths are refused, and the thin TUI says so in its notice line. The module exports `createFabricQuestionPresenter(host)` (`FABRIC_LOCAL_QUESTION_PRESENTER_EXPORT`) returning `{ present(request, { signal }), dispose? }`. The thin TUI (`pi-fabric attach`, `--thin-tui`) imports it on the first question, not at startup, and hands it Pi's primitives on the client terminal: `ui.custom` (overlay; `blocked` reports OSC 7501 status until `done()`), `ui.input` (honours `signal`, `timeout` and `blockedKind`), `ui.notify`, and `on("ui_prompt_start" | "ui_prompt_end")` for the client's own blocking dialogs. `ui.custom` receives the client's own keybindings manager and a Pi `Theme` built from the configured Pi theme file. Returning `undefined` from `present` declines. Without a configured presenter the client answers `declined`, and Fabric's own dialogs still work.
+
 ### Routing external-record child asks
 
 Inside a routed Pi RPC worker (`PI_FABRIC_CHILD_QUESTIONS=route`), a child extension whose question already has an authoritative record in an outside system (for example `pi-decision`) can surface it to the parent without opening a blocking RPC dialog by emitting `FABRIC_CHILD_QUESTION_ROUTE_EVENT` (`pi-fabric:child-question:route:v1`) on `pi.events`:
@@ -238,6 +298,7 @@ Inside a routed Pi RPC worker (`PI_FABRIC_CHILD_QUESTIONS=route`), a child exten
 | `approvals.headlessTimeoutMs` | `300000` | headless approval deadline (1 s to 24 h) |
 | `approvals.policyHooks` | off | consult [extension action policy hooks](configuration.md#extension-action-policy-hooks); a `hold` uses the headless path above |
 | `agents.childQuestions` | `"cancel"` | `"route"` forwards child dialogs to the parent |
+| `decisions.supervisorSources` | `[]` | sources whose [extension questions](#extension-questions) may name a [supervisor](#naming-a-supervisor-opt-in) holder |
 | `ui.questionRenderers` | off | offer decisions shown at this terminal to [question renderers](#question-renderers) |
 | `agents.childQuestionTimeoutMs` | `600000` | default routed dialog deadline (1 s to 24 h) |
 | `agents.childQuestionTools` | `["ask"]` | tools a routed Pi child gets for asking; `[]` grants none |

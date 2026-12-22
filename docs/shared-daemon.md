@@ -156,7 +156,9 @@ environment too.
   `WINDOWID`, `WT_SESSION`, `TMUX`, `TMUX_PANE`, `STY`, `WINDOW`, `ZELLIJ`,
   `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID`, `WEZTERM_PANE`,
   `WEZTERM_UNIX_SOCKET`, `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`,
-  `SSH_CONNECTION`, `SSH_CLIENT`, and `SSH_TTY`. Add names with
+  `SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`, `HERDR_ENV`, `HERDR_PANE_ID`,
+  `HERDR_TAB_ID`, `HERDR_WORKSPACE_ID`, `HERDR_SOCKET_PATH`,
+  `HERDR_CLIENT_SOCKET_PATH`, `HC_TERMINAL_ID`, and `HC_TERMINAL_SOCKET`. Add names with
   `PI_FABRIC_WINDOW_ENV`, separated by commas or spaces; `PREFIX*` forwards
   every variable that starts with `PREFIX` (for example
   `PI_FABRIC_WINDOW_ENV="MY_MUX_*,SSH_AUTH_SOCK"`). Set it in the shell that
@@ -206,7 +208,12 @@ kernel's executable basename remains `pi-fabric-tty-darwin-*`).
 - **Slash commands**: `/new`, `/resume`, `/agents` (jump to any of 2,000 live
   daemon agents/actors), `/fork`, `/tree`, `/compact`, `/model`, `/thinking`,
   `/name`, `/more` (load older history), `/daemon` (live shard & RSS stats),
-  `/clear`, `/help`, `/quit`.
+  `/clear`, `/help`, `/quit`. The daemon also serves `/fabric decisions [id]`
+  (other `/fabric` subcommands are Pi-only).
+- **Question presentations**: question renderers in the daemon can show their
+  questions on this terminal through a presenter module you configure locally
+  (`fabricQuestionPresenter` in settings, or `PI_FABRIC_QUESTION_PRESENTER`).
+  See [presenting on a daemon client](decisions.md#presenting-on-a-daemon-client).
 
 ## Isolation & durability
 
