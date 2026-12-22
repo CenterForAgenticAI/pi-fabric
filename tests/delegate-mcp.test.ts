@@ -3,12 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import { parseFabricCliArgs } from "../src/cli/args.js";
-import { stripHerdrEnvironment, createDelegateMcpHandler } from "../src/cli/delegate-mcp.js";
+import { stripHerdrEnvironment, createDelegateMcpHandler, createDelegateRouter } from "../src/cli/delegate-mcp.js";
 import { FabricDaemonClient } from "../src/daemon/client.js";
+import { computeDaemonBuildHash } from "../src/daemon/protocol.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -41,6 +42,7 @@ async function startTestDaemon(responses: Array<ReturnType<typeof fauxAssistantM
   const workDir = makeTempDir("fabric-mcp-wd-");
 
   const models = createModels();
+  const registrations = { live: 0, peak: 0 };
   const provider = fauxProvider({
     provider: "offline",
     models: [{ id: "mcp-test", reasoning: true }],
@@ -57,6 +59,12 @@ async function startTestDaemon(responses: Array<ReturnType<typeof fauxAssistantM
     idleExitMs: 0,
     inProcessShards: true,
     models,
+    piExtensionFactories: [{ name: "registration", factory(pi) {
+      pi.on("session_start", () => {
+        registrations.peak = Math.max(registrations.peak, ++registrations.live);
+      });
+      pi.on("session_shutdown", () => { registrations.live--; });
+    } }],
     listModels: () => [
       {
         provider: "offline",
@@ -73,10 +81,171 @@ async function startTestDaemon(responses: Array<ReturnType<typeof fauxAssistantM
   });
   cleanups.push(() => server.close());
 
-  return { runtimeDir, stateDir, agentDir, workDir, server };
+  return { runtimeDir, stateDir, agentDir, workDir, server, registrations };
 }
 
 describe("pi-fabric delegate-mcp", () => {
+  it("follows an install symlink while idle, drains old shards and keeps prior run IDs routable", async () => {
+    const agentDir = makeTempDir("pf-switch-");
+    const launcher = path.join(agentDir, "bin");
+    async function install(version: string) {
+      const root = path.join(agentDir, version);
+      const entry = path.join(root, "dist/cli/pi-fabric");
+      fs.mkdirSync(path.dirname(entry), { recursive: true });
+      fs.mkdirSync(path.join(root, "dist/daemon"));
+      fs.writeFileSync(entry, "");
+      fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "pi-fabric", version }));
+      fs.writeFileSync(path.join(root, "dist/daemon/server.js"), version);
+      fs.writeFileSync(path.join(root, "dist/daemon/bootstrap.js"), "");
+      const buildHash = computeDaemonBuildHash(pathToFileURL(entry).href);
+      const models = createModels();
+      const provider = fauxProvider({ provider: "offline", models: [{ id: "test", reasoning: false }] });
+      models.setProvider(provider.provider);
+      provider.setResponses([fauxAssistantMessage(version), fauxAssistantMessage(version)]);
+      const server = await FabricDaemonServer.start({ agentDir, buildHash, models, inProcessShards: true,
+        defaultModel: () => ({ provider: "offline", modelId: "test" }), maxShards: 2, idleExitMs: 0 });
+      cleanups.push(() => server.close());
+      fs.rmSync(launcher, { force: true });
+      fs.symlinkSync(entry, launcher);
+      return server;
+    }
+    const old = await install("1");
+    const router = createDelegateRouter({ agentDir }, launcher);
+    cleanups.push(() => router.close());
+    const handler = createDelegateMcpHandler({ ...router, defaultCwd: agentDir });
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const reply = await handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+      return JSON.parse((reply!.result as { content: Array<{ text: string }> }).content[0]!.text);
+    };
+    const first = await call("start", { task: "old" });
+    expect((await call("wait", { runId: first.runId })).summary).toBe("1");
+    const held = (await FabricDaemonClient.connectExisting(old.paths))!;
+    cleanups.push(() => held.close());
+    const second = await held.createConversation({ cwd: agentDir, shardId: 1, delegated: true });
+    await held.submit({ conversationId: second.id, content: "live" });
+    const next = await install("2");
+    await router.refresh();
+    expect((await held.wait(second.id, 5000)).text).toBe("1");
+    expect((await held.status()).shards).toHaveLength(2);
+    const fresh = await call("start", { task: "new" });
+    expect((await call("wait", { runId: fresh.runId })).summary).toBe("2");
+    expect((await call("wait", { runId: first.runId })).summary).toBe("1");
+    held.close();
+    await expect.poll(async () => { await router.refresh(); return fs.existsSync(old.paths.ownerPath); }).toBe(false);
+    expect(fs.existsSync(old.paths.socketPath)).toBe(false);
+    expect(fs.existsSync(next.paths.socketPath)).toBe(true);
+    expect((await call("status", { runId: fresh.runId })).runId).toBe(fresh.runId);
+  });
+
+  it.skipIf(process.platform === "win32" || !fs.existsSync(distCliEntry))(
+    "drains real shard PIDs while the compiled launcher is idle and serves the next request", async () => {
+      const agentDir = makeTempDir("pf-upgrade-");
+      const launcher = path.join(agentDir, "current");
+      const entry = path.join(repoRoot, "dist/cli/pi-fabric");
+      fs.symlinkSync(entry, launcher);
+      const old = await FabricDaemonClient.ensureConnected({ agentDir, maxShards: 3,
+        bootstrapEntry: path.join(repoRoot, "dist/daemon/bootstrap.js"), idleExitMs: 60000 });
+      cleanups.push(async () => {
+        old.close();
+        const remaining = await FabricDaemonClient.connectExisting(old.paths);
+        await remaining?.shutdown();
+        remaining?.close();
+      });
+      for (const shardId of [0, 1, 2]) {
+        await old.createConversation({ cwd: agentDir, shardId, delegated: true, model: "openai/gpt-4o" });
+      }
+      const { pid, shards } = await old.status();
+      expect(shards).toHaveLength(3);
+      const pids = [pid, ...shards.map((s) => s.pid)];
+      expect(new Set(pids).size).toBe(3);
+      const child = spawn(launcher, ["delegate-mcp", "--agent-dir", agentDir], { stdio: "pipe" });
+      cleanups.push(() => { child.kill(); });
+      const lines = readline.createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      async function status() {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "tools/call", id: 1, params: { name: "status", arguments: {} } }) + "\n");
+        const line = await lines.next();
+        if (line.done) throw new Error("delegate-mcp exited before replying");
+        const response = JSON.parse(line.value);
+        return JSON.parse(response.result.content[0].text).runs;
+      }
+      expect(await status()).toHaveLength(3);
+      const next = path.join(agentDir, "next");
+      fs.mkdirSync(path.join(next, "dist/cli"), { recursive: true });
+      fs.writeFileSync(path.join(next, "package.json"), JSON.stringify({ name: "pi-fabric", version: "next" }));
+      fs.symlinkSync(path.join(repoRoot, "dist/daemon"), path.join(next, "dist/daemon"));
+      const nextEntry = path.join(next, "dist/cli/pi-fabric");
+      fs.copyFileSync(entry, nextEntry);
+      const buildHash = computeDaemonBuildHash(pathToFileURL(nextEntry).href);
+      cleanups.push(async () => {
+        const client = await FabricDaemonClient.connectExisting({ agentDir, buildHash });
+        await client?.shutdown();
+        client?.close();
+      });
+      old.close();
+      fs.unlinkSync(launcher);
+      fs.symlinkSync(nextEntry, launcher);
+      await expect.poll(() => pids.filter((id) => {
+        try { process.kill(id, 0); return true; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; return false; }
+      }), { timeout: 15000 }).toEqual([]);
+      expect(fs.existsSync(old.paths.socketPath)).toBe(false);
+      expect(fs.existsSync(old.paths.ownerPath)).toBe(false);
+      expect(await status()).toEqual([]);
+      const fresh = await FabricDaemonClient.connectExisting({ agentDir, buildHash });
+      expect(fresh).toBeDefined();
+      fresh?.close();
+    }, 45000,
+  );
+
+  it("drain refuses other clients and stale runs, then preserves settlements across restart", async () => {
+    const env = await startTestDaemon([fauxAssistantMessage("retained")]);
+    const { agentDir, stateDir, runtimeDir, workDir, server } = env;
+    const opts = { agentDir, stateDir, runtimeDir };
+    const client = (await FabricDaemonClient.connectExisting(opts))!;
+    const other = (await FabricDaemonClient.connectExisting(opts))!;
+    cleanups.push(() => { client.close(); other.close(); });
+    const { id } = await client.createConversation({ cwd: workDir, delegated: true });
+    await client.submit({ conversationId: id, content: "answer" });
+    expect((await client.wait(id, 5000)).text).toBe("retained");
+    expect(await client.call("drain")).toMatchObject({ draining: false, clients: 1 });
+    expect(await other.ping()).toMatchObject({ ok: true });
+    other.close();
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(client.paths.indexDbPath);
+    try {
+      db.prepare("UPDATE conversations SET status = 'running' WHERE id = ?").run(id);
+      expect(await client.call("drain")).toMatchObject({ draining: false, blockers: [{ id, status: "running" }] });
+      db.prepare("UPDATE conversations SET status = 'idle' WHERE id = ?").run(id);
+    } finally { db.close(); }
+    expect(await client.call("drain")).toMatchObject({ draining: true });
+    await server.close();
+    expect(fs.existsSync(client.paths.ownerPath)).toBe(false);
+    const restarted = await FabricDaemonServer.start({ ...opts, inProcessShards: true });
+    cleanups.push(() => restarted.close());
+    expect(await restarted.waitForSettlement(id, 500)).toMatchObject({ status: "done", text: "retained" });
+  });
+  it("releases delegated extension registrations across 130 sequential jobs and resumes watched work", async () => {
+    const env = await startTestDaemon(Array.from({ length: 131 }, () => fauxAssistantMessage("ok")));
+    const client = (await FabricDaemonClient.connectExisting(env))!;
+    cleanups.push(() => client.close());
+    const handler = createDelegateMcpHandler({ getClient: async () => client, defaultCwd: env.workDir });
+    let runId = "";
+    for (let id = 1; id <= 130; id++) {
+      const reply = await handler({ jsonrpc: "2.0", id, method: "tools/call",
+        params: { name: "start", arguments: { task: "hello", cwd: env.workDir } } });
+      runId = JSON.parse((reply!.result as { content: Array<{ text: string }> }).content[0]!.text).runId;
+      expect((await client.wait(runId, 5000)).text).toBe("ok");
+      expect(env.registrations.live).toBe(0);
+    }
+    expect(env.registrations.peak).toBe(1);
+    const watch = await client.watch({ conversationId: runId }, {});
+    await client.submit({ conversationId: runId, content: "again" });
+    expect((await client.wait(runId, 5000)).text).toBe("ok");
+    expect(env.registrations.live).toBe(1);
+    await watch.stop();
+    expect(env.registrations.live).toBe(0);
+    expect((await client.getConversation(runId)).turns).toBe(2);
+  }, 60_000);
   it("recognizes delegate-mcp as a CLI subcommand", () => {
     const parsed = parseFabricCliArgs(["delegate-mcp", "--runtime-dir", "/tmp/rt"]);
     expect(parsed.subcommand).toBe("delegate-mcp");
