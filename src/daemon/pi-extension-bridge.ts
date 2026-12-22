@@ -473,7 +473,6 @@ interface ScopedExtensionInstance {
 
 interface ConversationBridgeState {
   conversationId: ConversationId;
-  externalId?: string;
   cwd: string;
   projectRoot?: string;
   meshRoot?: string;
@@ -1940,7 +1939,6 @@ export async function createPiExtensionBridge(
     const existing = convStates.get(conversationId);
     if (existing) {
       existing.lastAccessedAt = Date.now();
-      if (meta?.externalId) existing.externalId = meta.externalId;
       if (meta?.cwd) existing.cwd = meta.cwd;
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
       const pendingPolicy = pendingToolPolicies.get(conversationId);
@@ -1968,7 +1966,6 @@ export async function createPiExtensionBridge(
     const initialExternalId = meta?.externalId;
     const state: ConversationBridgeState = {
       conversationId,
-      ...(initialExternalId ? { externalId: initialExternalId } : {}),
       cwd: initialCwd,
       ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
       ...(meta ? { externalId: meta.externalId } : {}),
