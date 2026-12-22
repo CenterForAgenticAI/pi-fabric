@@ -1645,7 +1645,8 @@ describe("End-to-end Pi ExtensionAPI -> pi-durable bridge inside FabricDaemonSer
     expect(settled.status).toBe("done");
 
     expect(agyStubExecuted).toBe(false);
-    expect(activeToolsSeen).toContain("visible_tool");
+    // Full code mode exposes only the dispatcher to the model. The callable tool runs below.
+    expect(activeToolsSeen).toEqual(["fabric_exec"]);
     expect(activeToolsSeen).not.toContain("agy_shell");
     expect(activeToolsSeen).not.toContain("agy_edit");
     expect(activeToolsSeen).not.toContain("agy_thin_stub");
