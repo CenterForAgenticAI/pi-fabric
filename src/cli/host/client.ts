@@ -395,7 +395,7 @@ export class InteractiveHostClient {
       if (!owner) return shardIndex;
       const cap = owner.maxWindows ?? defaultMaxWindows;
       const load = owner.activeWindows ?? 0;
-      if (load < cap || shardIndex === maxShards - 1) return shardIndex;
+      if ((owner.accepting !== false && load < cap) || shardIndex === maxShards - 1) return shardIndex;
     }
     return 0;
   }
