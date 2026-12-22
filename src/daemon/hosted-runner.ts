@@ -9,6 +9,7 @@ import type {
 } from "../agents/runner-registry.js";
 import type { AgentUsage } from "../agents/types.js";
 import { FabricDaemonClient, type DaemonClientOptions, type DaemonSettlementEvent } from "./client.js";
+import { runtimeLoaderDiagnostic } from "../agents/transports/process-utils.js";
 import type { DaemonConversationSummary, DaemonPendingApproval } from "./protocol.js";
 
 export interface SharedDaemonLocator {
@@ -135,9 +136,25 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       .map((c) => c.text)
       .join("");
 
+    const durableCounters = view.docs?.["fabric.daemon.counters"] as
+      | { turns?: number; toolCalls?: number }
+      | undefined;
+    const turns = Math.max(
+      typeof durableCounters?.turns === "number" && Number.isFinite(durableCounters.turns)
+        ? Math.floor(durableCounters.turns)
+        : 0,
+      typeof live?.run?.turns === "number" ? live.run.turns : 0,
+    );
+    const toolCalls = Math.max(
+      typeof durableCounters?.toolCalls === "number" && Number.isFinite(durableCounters.toolCalls)
+        ? Math.floor(durableCounters.toolCalls)
+        : 0,
+      seenTools.size,
+    );
+
     reporter.progress({
-      ...(typeof live?.run?.turns === "number" ? { turns: live.run.turns } : {}),
-      toolCalls: seenTools.size,
+      ...(turns > 0 ? { turns } : typeof live?.run?.turns === "number" ? { turns: live.run.turns } : {}),
+      toolCalls,
       currentTool: runningTool?.name ?? null,
       ...(partialText ? { text: partialText } : {}),
     });
@@ -328,7 +345,9 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       if (!isLocator(locator)) throw new Error("Invalid shared daemon locator");
       const client = await getClient();
       const seedMessages = !context.actorId ? readPiSeedMessages(context.sessionFile) : undefined;
-      await client.createConversation({
+      // The run's own limit (request maxTurns) wins over the runner-wide default.
+      const maxTurns = context.maxTurns ?? options.maxTurnsPerChild;
+      const conversation = await client.createConversation({
         id: locator.conversationId,
         kind: context.actorId ? "actor" : "agent",
         name: context.actorName ?? context.name,
@@ -345,13 +364,27 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         recursive: context.recursive === true,
         ...(options.piExtensionsEnabled !== undefined ? { piExtensionsEnabled: options.piExtensionsEnabled } : {}),
         ...(context.systemPrompt ? { systemPrompt: context.systemPrompt } : {}),
-        ...(options.maxTurnsPerChild && options.maxTurnsPerChild > 0 ? { maxTurns: options.maxTurnsPerChild } : {}),
+        ...(maxTurns && maxTurns > 0 ? { maxTurns } : {}),
         ...(context.writePolicy ? { writePolicy: context.writePolicy } : {}),
         ...(context.scope ? { scope: context.scope } : {}),
         lineage: context.lineage,
         ...(context.schema ? { schema: context.schema } : {}),
         ...(seedMessages ? { seedMessages } : {}),
+      }).catch((error: unknown) => {
+        // Older daemons send only the pre-ready exit message over RPC.
+        const message = error instanceof Error ? error.message : String(error);
+        const loader = runtimeLoaderDiagnostic(/^Shard \d+ exited before ready \([^)]+\): ([\s\S]*)$/.exec(message)?.[1]);
+        if (!loader) {
+          throw error;
+        }
+        reporter.fail({
+          retryable: false,
+          error: "Shard runtime loader failed. Verify Node works. Restart only the affected worker daemon when idle; stopping all daemons also closes interactive windows. " +
+            `Diagnostic: ${loader}`,
+        });
+        return undefined;
       });
+      if (!conversation) return;
 
       const active = await attachWatch(client, locator, reporter);
       const content = context.images?.length
@@ -371,6 +404,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       const client = await getClient();
       const summary: DaemonConversationSummary = await client.getConversation(locator.conversationId);
       if (summary.status === "completed" || summary.status === "failed" || summary.status === "stopped") {
+        reporter.progress({ turns: summary.turns, toolCalls: summary.toolCalls });
         reporter.usage(summary.usage);
         const settled = await client.wait(locator.conversationId, 1_000).catch(() => undefined);
         reporter.finish({

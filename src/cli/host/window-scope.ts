@@ -47,6 +47,14 @@ export const WINDOW_ENV_NAMES: readonly string[] = Object.freeze([
   "SSH_CONNECTION",
   "SSH_CLIENT",
   "SSH_TTY",
+  "HERDR_ENV",
+  "HERDR_PANE_ID",
+  "HERDR_TAB_ID",
+  "HERDR_WORKSPACE_ID",
+  "HERDR_SOCKET_PATH",
+  "HERDR_CLIENT_SOCKET_PATH",
+  "HC_TERMINAL_ID",
+  "HC_TERMINAL_SOCKET",
 ]);
 
 /**

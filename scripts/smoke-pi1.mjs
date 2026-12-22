@@ -108,7 +108,7 @@ try {
             }
             assert.ok(ai.getCurrentSystemPrompt(context.messages).includes("fabric_exec"));
             const code = nextCode; nextCode = undefined;
-            const message = { role: "assistant", content: code ? [{ type: "toolCall", id: `outer-${requests.length}`, name: "fabric_exec", arguments: { code, display: { name: "Verify compatibility", description: "Preserve Fabric invocation contracts" } } }] : [{ type: "text", text: "done" }], api: model.api, provider: model.provider, model: model.id, usage, stopReason: "pending", timestamp: Date.now() };
+            const message = { role: "assistant", content: code ? [{ type: "toolCall", id: `outer-${requests.length}`, ...(typeof code === "string" ? { name: "fabric_exec", arguments: { code, display: { name: "Verify compatibility", description: "Preserve Fabric invocation contracts" } } } : code) }] : [{ type: "text", text: "done" }], api: model.api, provider: model.provider, model: model.id, usage, stopReason: "pending", timestamp: Date.now() };
             const stream = ai.createAssistantMessageEventStream();
             stream.push({ type: "start", partial: message });
             message.stopReason = code ? "toolUse" : "stop";
@@ -137,15 +137,28 @@ try {
       api.registerTool(fixtureTool("fixture_late"));
       api.setActiveTools(["read", "fixture_echo", "fixture_late", "codemode", "tool_search", "mcp__fixture__echo", ...(!fullCodeMode && schemaMode !== "enforce" ? ["fabric_exec"] : [])]);
       await session.prompt("Verify explicit replacement without fabric_exec is repaired.");
+      // Model-only tools must run directly in Pi, never as captured extensions.
+      for (const [name, args] of [["tool_search", { query: "fixture_deferred" }], ["codemode", { code: "return 42;" }]]) {
+        assert.equal(session.getToolDefinition(name).exposure, "model-only");
+        if (!fullCodeMode && schemaMode === "enforce") continue;
+        nextCode = fullCodeMode ? `return await extensions.${name}(${JSON.stringify(args)});` : { name, arguments: args };
+        await session.prompt(`Verify ${name} dispatch.`);
+        const reply = session.messages.findLast(m => m.role === "toolResult");
+        assert.equal(reply?.toolName, fullCodeMode ? "fabric_exec" : name);
+        assert.equal(reply.isError, fullCodeMode, JSON.stringify(reply));
+        if (fullCodeMode) assert.ok(JSON.stringify(reply.content).includes(`Unknown Fabric action: extensions.${name}`));
+        else if (name === "tool_search") assert.ok(api.getActiveTools().includes("fixture_deferred"), "native tool_search activated the deferred tool");
+        else assert.match(JSON.stringify(reply.content), /42/);
+      }
       if (fullCodeMode) {
-        nextCode = 'const a = await extensions.fixture_echo({value:"rewrite"}); const b = await extensions.fixture_deferred({value:"deferred"}); const c = await extensions.mcp__fixture__echo({value:"native"}); const d = await extensions.tool_search({query:"fixture_deferred"}); const e = await extensions.codemode({code:"return 42;"}); return {a,b,c,d,e};';
+        nextCode = 'const a = await extensions.fixture_echo({value:"rewrite"}); const b = await extensions.fixture_deferred({value:"deferred"}); const c = await extensions.mcp__fixture__echo({value:"native"}); return {a,b,c};';
         await session.prompt("Exercise captured tools through fabric_exec.");
         const result = session.messages.findLast((m) => m.role === "toolResult" && m.toolName === "fabric_exec");
         assert.equal(result?.isError, false, JSON.stringify(result));
         assert.match(JSON.stringify(result.content), /redacted/);
         assert.match(JSON.stringify(result.content), /mcp:native/);
         assert.equal(calls, 2);
-        assert.ok(api.getActiveTools().includes("fixture_deferred"), "native tool_search activated the deferred tool");
+
         assert.equal(typeof toolContext.executeTool, "function");
         assert.ok(toolContext.tools.some((t) => t.name === "fixture_echo"));
         assert.ok(events.some((e) => e.toolName === "fixture_echo" && e.parentToolCallId?.startsWith("outer-")));

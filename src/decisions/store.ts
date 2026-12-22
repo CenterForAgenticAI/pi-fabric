@@ -150,6 +150,10 @@ const RESOLVED_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const OPTION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
 const DECISION_ID = /^dec_[A-Za-z0-9_-]{8,64}$/;
 export const PARTICIPANT_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$/;
+/** True for a string the store accepts as a participant id (holder suffix, identity). */
+export const isParticipantId = (value: unknown): value is string =>
+  typeof value === "string" && PARTICIPANT_ID.test(value);
+
 const KINDS = new Set(["approval", "question", "escalation"]);
 const INPUTS = new Set(["text", "confirm", "select", "editor"]);
 const STATUSES = new Set(["open", "answered", "expired", "cancelled"]);
@@ -525,14 +529,14 @@ export class DecisionStore {
    * Resolve when the decision leaves `open` (answer, expiry, cancel) or the
    * wait times out; a timed-out wait returns the still-open record.
    */
-  async wait(id: string, options: { timeoutMs?: number; signal?: AbortSignal; pollMs?: number } = {}): Promise<DecisionRecord> {
+  async wait(id: string, options: { timeoutMs?: number; signal?: AbortSignal; pollMs?: number; holder?: string } = {}): Promise<DecisionRecord> {
     const started = this.now();
     let pollMs = Math.max(10, options.pollMs ?? 200);
     while (true) {
       options.signal?.throwIfAborted();
       const record = await this.get(id);
       if (!record) throw new Error(`Unknown decision: ${id}`);
-      if (record.status !== "open") return record;
+      if (record.status !== "open" || (options.holder && record.holder !== options.holder)) return record;
       const now = this.now();
       if (options.timeoutMs !== undefined && now - started >= options.timeoutMs) return record;
       const remaining = [

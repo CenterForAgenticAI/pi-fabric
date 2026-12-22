@@ -12,6 +12,7 @@ import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { DECISION_PREFIX, DECISIONS_TOPIC, DecisionStore, type DecisionRecord } from "../src/decisions/store.js";
 import { DecisionChangeFeed, type DecisionFeedMesh } from "../src/decisions/changes.js";
 import { DecisionsProvider } from "../src/providers/decisions-provider.js";
+import { FabricQuestionRenderers } from "../src/core/question-renderers.js";
 import {
   FABRIC_DECISION_ANSWER_EVENT,
   FABRIC_DECISIONS_CHANGED_EVENT,
@@ -600,7 +601,7 @@ describe("end to end: a program's decision answered by an extension", () => {
 });
 
 describe("Fabric runtime", () => {
-  it("emits changed:v1 on pi.events for the session store and stops at shutdown", async () => {
+  const setupRuntime = async (interactive: boolean) => {
     const cwd = meshRoot();
     fs.mkdirSync(path.join(cwd, ".pi"), { recursive: true });
     vi.stubEnv("PI_CODING_AGENT_DIR", path.join(cwd, "agent"));
@@ -617,7 +618,7 @@ describe("Fabric runtime", () => {
     } as unknown as ExtensionAPI;
     const runtimeContext = {
       cwd,
-      hasUI: false,
+      hasUI: interactive,
       isProjectTrusted: () => true,
       isIdle: () => true,
       hasPendingMessages: () => false,
@@ -633,18 +634,53 @@ describe("Fabric runtime", () => {
     const config = normalizeFabricConfig({
       mcp: { enabled: false, cache: { enabled: false } },
       mesh: { enabled: true },
+      ui: { questionRenderers: true },
       agents: { enabled: false },
       residency: { enabled: false },
       prewalk: { enabled: false, alwaysRearm: false },
     });
     const fixture = path.join(cwd, "unused.mjs");
     fs.writeFileSync(fixture, "export default {};");
+    const questionRenderers = new FabricQuestionRenderers();
     const runtime = new FabricRuntimeState(pi, new CapturedToolCatalog(), {
+      questionRenderers,
       paths: { extension: fixture, worker: fixture, residentHost: fixture, skills: cwd },
     });
+    await runtime.initialize(runtimeContext, config);
+    return { runtime, runtimeContext, changed, questionRenderers, store: runtime.decisionStore()! };
+  };
+
+  it("presents authorized provider raises in plain Pi only after the human hop, without self-answer authority", async () => {
+    const { runtime, runtimeContext, store, questionRenderers } = await setupRuntime(true);
     try {
-      await runtime.initialize(runtimeContext, config);
-      const store = runtime.decisionStore();
+      const seen: string[] = [];
+      questionRenderers.register("local", ({ decision, present }) => {
+        expect(present).toBeUndefined();
+        seen.push(decision.title);
+        return { status: "answered", decisionId: decision.id, answer: { optionId: "ship" } };
+      });
+      const invocation = { cwd: runtimeContext.cwd, signal: undefined, parentToolCallId: "call",
+        nestedToolCallId: "nested", extensionContext: runtimeContext, update() {} };
+      const provider = new DecisionsProvider(store, store.identity);
+      const { id } = await provider.invoke("raise", { title: "Escalate?", options: SHIP, holder: "supervisor:lead",
+        timeoutMs: 60_000, onExpire: "escalate", escalation: { hopTimeoutMs: 60_000 } }, invocation) as { id: string };
+      await expect(provider.invoke("answer", { id, optionId: "hold" }, invocation)).rejects.toThrow();
+      await store.escalate(id, {}, { escalatedBy: "lead" });
+      await store.raise({ title: "Not mine", options: SHIP }, { sessionId: "elsewhere", participantId: "session:elsewhere" });
+      await provider.invoke("raise", { title: "Mine", options: SHIP }, invocation);
+      await vi.waitFor(() => expect(seen).toEqual(["Mine"]));
+      await store.escalate(id, {}, { escalatedBy: "root" });
+      await vi.waitFor(async () => expect(await store.get(id)).toMatchObject({ status: "answered", answer: { optionId: "ship" } }));
+      expect(seen).toEqual(["Mine", "Escalate?"]);
+    } finally {
+      await runtime.shutdown();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("emits changed:v1 on pi.events for the session store and stops at shutdown", async () => {
+    const { runtime, store, changed } = await setupRuntime(false);
+    try {
       expect(store).toBeDefined();
       const raised = await store!.raise({ title: "Wired", options: SHIP });
       expect(changed).toEqual([{ version: 1, change: "raised", decision: raised }]);

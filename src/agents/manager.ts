@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { runtimeLoaderDiagnostic } from "./transports/process-utils.js";
 import {
   childThinkingBounds,
   clampThinkingToBounds,
@@ -112,6 +113,7 @@ import { worktreeRollbackError } from "./clone-first-worktree.js";
 import { writeForkSession, writeHandoffSession } from "./handoff.js";
 import {
   checkWritePolicyRequest,
+  normalizeReadOnlyTools,
   readAgentLineage,
   readWritePolicy,
   requestsWritePolicy,
@@ -120,7 +122,18 @@ import {
   type FabricWritePolicy,
 } from "./child-env.js";
 import { launchScope, normalizeScope } from "../scope.js";
+import { effectiveChildMaxTurns } from "./child-limits.js";
+import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
 import type { FabricCompactionBudget } from "../compaction/hook.js";
+
+const asDurableRefusal = <T>(fn: () => T): T => {
+  try {
+    return fn();
+  } catch (error) {
+    if (isFabricDurableRefusal(error)) throw error;
+    throw new FabricDurableRefusal(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+};
 import {
   activeBudgetState,
   appendBudgetLedger,
@@ -250,7 +263,7 @@ export const resolveAgentCwd = (parentCwd: string, requestedCwd?: string): strin
   if (requestedCwd === undefined) return parentCwd;
   const requested = requestedCwd;
   if (typeof requested !== "string" || requested.trim().length === 0) {
-    throw new Error(`Invalid Fabric agent cwd ${JSON.stringify(requested)}: path must not be empty`);
+    throw new FabricDurableRefusal(`Invalid Fabric agent cwd ${JSON.stringify(requested)}: path must not be empty`);
   }
   const candidate = path.isAbsolute(requested)
     ? requested
@@ -264,7 +277,7 @@ export const resolveAgentCwd = (parentCwd: string, requestedCwd?: string): strin
     return canonical;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid Fabric agent cwd ${JSON.stringify(requested)}: ${reason}`);
+    throw new FabricDurableRefusal(`Invalid Fabric agent cwd ${JSON.stringify(requested)}: ${reason}`);
   }
 };
 interface ManagedAgent extends AgentLifecycleState<AgentRunResult> {
@@ -759,8 +772,9 @@ export class AgentManager {
     | ((launch: FabricChildTraceContextLaunch) => FabricTraceContextV1 | undefined)
     | undefined;
   readonly #executorRuntime: (() => string | undefined) | undefined;
-  /** This process's own confinement; children may only narrow it. */
-  readonly #parentWritePolicy: FabricWritePolicy | undefined = readWritePolicy();
+  readonly #readOnlyTools: (() => readonly string[]) | undefined;
+  /** This process's own confinement (or an explicit parent policy); children may only narrow it. */
+  readonly #parentWritePolicy: FabricWritePolicy | undefined;
   readonly #parentLineage: FabricAgentLineage | undefined = readAgentLineage();
   #childIndex = 0;
   readonly #piModelPreparations = new Map<string, Promise<string | undefined>>();
@@ -826,6 +840,10 @@ export class AgentManager {
       resolveChildTraceContext?: (launch: FabricChildTraceContextLaunch) => FabricTraceContextV1 | undefined;
       /** Caller TypeScript executor runtime; native runtimes escape write confinement. */
       executorRuntime?: () => string | undefined;
+      /** Operator-declared read-only extension tools (e.g. `capture.risks[name] === "read"`). */
+      readOnlyTools?: () => readonly string[];
+      /** Explicit parent write policy for callers (such as the shared daemon) that cannot pass confinement through process.env. */
+      parentWritePolicy?: FabricWritePolicy;
       /** Optional shared pi-durable daemon client override (paths/client for CLI & tests). */
       sharedDaemon?: import("../daemon/client.js").DaemonClientOptions & { client?: import("../daemon/client.js").FabricDaemonClient };
       /** Test seam for overriding the Docker bind-mount safety probe before worktree removal. */
@@ -875,6 +893,8 @@ export class AgentManager {
     this.#sessionId = options.sessionId;
     this.#resolveChildTraceContext = options.resolveChildTraceContext;
     this.#executorRuntime = options.executorRuntime;
+    this.#readOnlyTools = options.readOnlyTools;
+    this.#parentWritePolicy = options.parentWritePolicy ?? readWritePolicy();
     this.#currentDepth = Math.max(0, Number(process.env.PI_FABRIC_DEPTH ?? "0") || 0);
     this.#fullCodeMode = options.fullCodeMode ?? true;
     this.#kernel = options.kernel ?? (() => "typescript");
@@ -979,12 +999,12 @@ export class AgentManager {
   ): FabricKernel | undefined {
     const choice = request.kernel;
     if (choice !== undefined && choice !== "inherit" && choice !== "typescript" && choice !== "python") {
-      throw new Error(`Invalid Fabric agent kernel: ${String(choice)}`);
+      throw new FabricDurableRefusal(`Invalid Fabric agent kernel: ${String(choice)}`);
     }
-    const runner = requireAgentRunner(request.runner ?? this.config.runner);
+    const runner = asDurableRefusal(() => requireAgentRunner(request.runner ?? this.config.runner));
     if (!runner.capabilities.kernels || !(request.extensions ?? this.config.extensions)) {
       if (choice === "typescript" || choice === "python") {
-        throw new Error(
+        throw new FabricDurableRefusal(
           BUILT_IN_RUNNER_IDS.has(runner.id)
             ? "Explicit agent kernel requires the Pi runner with Fabric extensions enabled"
             : `Explicit agent kernel requires a runner with the kernels capability; ${runner.label} does not declare it`,
@@ -994,7 +1014,7 @@ export class AgentManager {
     }
     const kernel = choice === undefined || choice === "inherit" ? this.#kernel() : choice;
     if (kernel !== "typescript" && kernel !== "python") {
-      throw new Error(`Invalid inherited Fabric agent kernel: ${String(kernel)}`);
+      throw new FabricDurableRefusal(`Invalid inherited Fabric agent kernel: ${String(kernel)}`);
     }
     return kernel;
   }
@@ -1003,7 +1023,7 @@ export class AgentManager {
   resolvePythonRuntime(inherited?: FabricPythonRuntime): FabricPythonRuntime {
     const runtime = inherited === undefined ? this.#pythonRuntime() : inherited;
     if (runtime !== "cpython" && runtime !== "monty") {
-      throw new Error(`Invalid inherited Fabric Python runtime: ${String(runtime)}`);
+      throw new FabricDurableRefusal(`Invalid inherited Fabric Python runtime: ${String(runtime)}`);
     }
     return runtime;
   }
@@ -1026,7 +1046,7 @@ export class AgentManager {
   }
 
   spawn(request: AgentRunRequest, signal?: AbortSignal): Promise<AgentHandleInfo> {
-    if (this.#closing) return Promise.reject(new Error("Fabric agent manager is closing"));
+    if (this.#closing) return Promise.reject(new FabricDurableRefusal("Fabric agent manager is closing"));
     if (request.queue === true) return this.#spawnQueued(request);
     const pending = this.#spawn(request, signal);
     this.#spawns.add(pending);
@@ -1035,7 +1055,7 @@ export class AgentManager {
   }
 
   async #launchTransport(adapter: AgentTransportAdapter, request: AgentTransportLaunch): Promise<AgentTransportHandle> {
-    if (this.#closing) throw new Error("Fabric agent manager is closing");
+    if (this.#closing) throw new FabricDurableRefusal("Fabric agent manager is closing");
     const pending = adapter.launch(request);
     this.#launches.add(pending);
     try {
@@ -1155,16 +1175,16 @@ export class AgentManager {
     signal?: AbortSignal,
     queued?: { id: string; signal: AbortSignal; onQueued(snapshot: QueuedSnapshot): void },
   ): Promise<AgentHandleInfo> {
-    if (!this.config.enabled) throw new Error("Agents are disabled in Fabric configuration");
+    if (!this.config.enabled) throw new FabricDurableRefusal("Agents are disabled in Fabric configuration");
     if (this.#currentDepth >= this.config.maxDepth) {
-      throw new Error(`Fabric agent depth limit reached (${this.config.maxDepth})`);
+      throw new FabricDurableRefusal(`Fabric agent depth limit reached (${this.config.maxDepth})`);
     }
     if (this.config.runnerModules?.length) {
       await this.ensureRunnerModules(request.runner ?? this.config.runner);
       if (this.#closing) throw new Error("Fabric agent manager is closing");
     }
     request = this.applyRecursiveDefault(request);
-    assertAgentTask(request);
+    asDurableRefusal(() => assertAgentTask(request));
     const kernel = this.resolveKernel({
       ...request,
       ...(request.recursive === true ? { extensions: true } : {}),
@@ -1175,43 +1195,43 @@ export class AgentManager {
     const selectedCwd = this.resolveCwd(request.cwd);
     const residency = request.residency ?? "session";
     if (residency !== "session" && residency !== "durable") {
-      throw new Error(`Invalid Fabric agent residency: ${String(request.residency)}`);
+      throw new FabricDurableRefusal(`Invalid Fabric agent residency: ${String(request.residency)}`);
     }
     // A durable worker's recovery relaunch does not carry the wrapper, so a
     // durable launch here would run outside it after a restart.
     if (residency === "durable" && this.config.launchWrapper) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         'Durable residency (residency: "durable" agents and actors) is unavailable while agents.launchWrapper is set: the resident host would run outside the launch wrapper',
       );
     }
     const runner = request.runner ?? this.config.runner;
-    assertExactModelRequest({ modelMatch: request.modelMatch, runner, model: request.model });
-    const runnerAdapter = requireAgentRunner(runner);
+    asDurableRefusal(() => assertExactModelRequest({ modelMatch: request.modelMatch, runner, model: request.model }));
+    const runnerAdapter = asDurableRefusal(() => requireAgentRunner(runner));
     const capabilities = runnerAdapter.capabilities;
     const hostedAdapter = runnerAdapter.kind === "hosted" ? runnerAdapter : undefined;
     if (hostedAdapter && this.config.launchWrapper) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         `${runnerAdapter.label} is a hosted runner and cannot run while agents.launchWrapper is set: it would run in-process outside the launch wrapper`,
       );
     }
     if (request.persona && runner !== "veda") {
-      throw new Error(`The persona option is only supported by the Veda runner, not ${runner}`);
+      throw new FabricDurableRefusal(`The persona option is only supported by the Veda runner, not ${runner}`);
     }
     if (request.childSkills && runner !== "pi" && runner !== "pi-durable") {
-      throw new Error(`The skills option is supported only by the Pi runners, not ${runner}`);
+      throw new FabricDurableRefusal(`The skills option is supported only by the Pi runners, not ${runner}`);
     }
     if (request.persistSession === true) {
       if (BUILT_IN_RUNNER_IDS.has(runner)) {
-        if (runner !== "claude") throw new Error("persistSession is only supported by the Claude runner");
+        if (runner !== "claude") throw new FabricDurableRefusal("persistSession is only supported by the Claude runner");
       } else if (!capabilities.persistentSessions) {
-        throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
+        throw new FabricDurableRefusal(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
       }
     }
     if (request.runnerSessionId !== undefined && !capabilities.persistentSessions) {
-      throw new Error(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
+      throw new FabricDurableRefusal(`${runnerAdapter.label} runner does not declare the persistentSessions capability`);
     }
     if (request.recursive && !capabilities.recursiveFabric) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         runner === "claude"
           ? "Claude runner does not support recursive Fabric. Use a Pi runner for recursive: true, or omit recursive for Claude Code tools."
           : runner === "veda"
@@ -1220,30 +1240,30 @@ export class AgentManager {
       );
     }
     if (request.images?.length && !capabilities.imageInput) {
-      throw new Error(`${runnerAdapter.label} runner does not declare the imageInput capability`);
+      throw new FabricDurableRefusal(`${runnerAdapter.label} runner does not declare the imageInput capability`);
     }
     if (request.sessionSeed && !capabilities.handoff) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         BUILT_IN_RUNNER_IDS.has(runner)
           ? "Trajectory handoff sessions are only supported by the Pi runner"
           : `${runnerAdapter.label} runner does not declare the handoff capability`,
       );
     }
     if (request.sessionSeed && request.sessionFile) {
-      throw new Error("A agent request cannot combine sessionSeed with sessionFile");
+      throw new FabricDurableRefusal("A agent request cannot combine sessionSeed with sessionFile");
     }
     if (request.forkSeed && (!capabilities.handoff || request.sessionSeed || request.sessionFile)) {
-      throw new Error('seed: "branch" requires the Pi runner and no other session seed');
+      throw new FabricDurableRefusal('seed: "branch" requires the Pi runner and no other session seed');
     }
     if (hostedAdapter && request.actorId) {
-      throw new Error(`${runnerAdapter.label} is a hosted runner; persistent actors need a worker runner`);
+      throw new FabricDurableRefusal(`${runnerAdapter.label} is a hosted runner; persistent actors need a worker runner`);
     }
     // Write confinement is enforced by the child (the Pi tool_call guard, or
     // a runner that declares writePolicy and receives the policy at launch).
-    if (requestsWritePolicy(request)) checkWritePolicyRequest(request);
+    if (requestsWritePolicy(request)) asDurableRefusal(() => checkWritePolicyRequest(request));
     const confined = requestsWritePolicy(request) || this.#parentWritePolicy !== undefined;
     if (confined && !capabilities.writePolicy) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         BUILT_IN_RUNNER_IDS.has(runner)
           ? `Write confinement (readOnly, writableRoots, shell) is enforced only by the Pi runner, not ${runner}`
           : `Write confinement (readOnly, writableRoots, shell) needs the writePolicy capability; ${runnerAdapter.label} does not declare it`,
@@ -1255,28 +1275,30 @@ export class AgentManager {
       ((kernel === "python" && pythonRuntime === "cpython") ||
         (kernel === "typescript" && /^(node|bun)-process$/.test(this.#executorRuntime?.() ?? "")))
     ) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         'A confined agent cannot use a native Fabric executor (CPython, node-process, bun-process); use QuickJS/Monty or shell: "unconfined"',
       );
     }
     const worktreeSetup = request.worktree ? request.worktreeSetup ?? this.config.worktree?.setup : undefined;
     if (worktreeSetup !== undefined && (typeof worktreeSetup !== "string" || worktreeSetup.length > 8_192)) {
-      throw new Error("worktreeSetup must be a shell command of at most 8192 characters");
+      throw new FabricDurableRefusal("worktreeSetup must be a shell command of at most 8192 characters");
     }
     // Fail closed before admission or budget side effects.
     if (request.holdQuestions !== undefined) {
-      if (request.holdQuestions !== true) throw new Error("holdQuestions must be true when given");
+      if (request.holdQuestions !== true) throw new FabricDurableRefusal("holdQuestions must be true when given");
       if (this.config.childQuestions !== "route" || !capabilities.questions) {
-        throw new Error('holdQuestions requires agents.childQuestions "route" and a runner that declares questions');
+        throw new FabricDurableRefusal('holdQuestions requires agents.childQuestions "route" and a runner that declares questions');
       }
     }
-    const scope = launchScope(request.scope, request.inheritedScope);
-    checkedTraceContext(request);
-    const thinkingBounds = this.childThinkingBounds(request.thinkingBounds);
+    const scope = asDurableRefusal(() => launchScope(request.scope, request.inheritedScope));
+    asDurableRefusal(() => checkedTraceContext(request));
+    const thinkingBounds = asDurableRefusal(() => this.childThinkingBounds(request.thinkingBounds));
+    // The run's own turn limit (or agents.maxTurnsPerChild); 0 means none. Checked before launch side effects.
+    const maxTurns = asDurableRefusal(() => effectiveChildMaxTurns(request.maxTurns, this.config));
     const requiresFabricKernel = kernel === "python" || request.kernel === "typescript";
-    let tools = this.#childTools(request, runnerAdapter, requiresFabricKernel);
-    if (runner === "claude") mapClaudeTools(tools);
-    if (runner === "veda") mapVedaTools(tools);
+    let tools = asDurableRefusal(() => this.#childTools(request, runnerAdapter, requiresFabricKernel));
+    if (runner === "claude") asDurableRefusal(() => mapClaudeTools(tools));
+    if (runner === "veda") asDurableRefusal(() => mapVedaTools(tools));
     let model =
       request.model ??
       (runner === "claude"
@@ -1286,13 +1308,13 @@ export class AgentManager {
           : (runner === "pi" || runner === "pi-durable")
             ? this.config.model
             : runnerAdapter.defaultModel?.());
-    if (runner === "claude" && model) normalizeClaudeModel(model);
-    if (runner === "veda" && model) normalizeVedaModel(model);
+    if (runner === "claude" && model) asDurableRefusal(() => normalizeClaudeModel(model!));
+    if (runner === "veda" && model) asDurableRefusal(() => normalizeVedaModel(model!));
     if (!BUILT_IN_RUNNER_IDS.has(runner)) {
       if (runnerAdapter.mapTools) {
         const mapped = await runnerAdapter.mapTools(tools);
         if (!Array.isArray(mapped) || mapped.some((tool) => typeof tool !== "string")) {
-          throw new Error(`The ${runnerAdapter.label} runner mapped tools to an invalid list`);
+          throw new FabricDurableRefusal(`The ${runnerAdapter.label} runner mapped tools to an invalid list`);
         }
         tools = [...mapped];
       }
@@ -1302,7 +1324,7 @@ export class AgentManager {
       if (!this.#budget) return;
       const spent = readBudgetLedger(this.#budget.file).cost;
       if (!budgetAdmits(spent, this.#budget.budget)) {
-        throw new Error(
+        throw new FabricDurableRefusal(
           `Fabric recursion budget exceeded: spent $${spent.toFixed(6)} of $${this.#budget.budget.toFixed(6)}. Increase agents.budgetUsd or simplify the task.`,
         );
       }
@@ -1395,7 +1417,9 @@ export class AgentManager {
       if (worktree && worktreeSetup?.trim()) await this.#worktrees.setup(id, worktreeSetup);
       admissionSignal.throwIfAborted();
       const writePolicy = capabilities.writePolicy
-        ? resolveChildWritePolicy(request, this.#parentWritePolicy, agentCwd)
+        ? asDurableRefusal(() =>
+            resolveChildWritePolicy(request, this.#parentWritePolicy, agentCwd, this.#readOnlyTools?.()),
+          )
         : undefined;
       const parentSessionId = this.#sessionId?.();
       const parentRunId = this.#parentLineage?.runId ?? (this.#currentDepth > 0 ? process.env.PI_FABRIC_PARENT_RUN : undefined);
@@ -1479,6 +1503,7 @@ export class AgentManager {
         runDirectory,
         residency,
         deadlineAt: Date.now() + timeoutMs,
+        ...(maxTurns > 0 ? { maxTurns } : {}),
         depth: this.#currentDepth + 1,
         lineage,
         ...(traceContext ? { traceContext } : {}),
@@ -1585,9 +1610,7 @@ export class AgentManager {
         ...(this.config.maxTokensPerChild > 0
           ? ["--max-tokens", String(this.config.maxTokensPerChild)]
           : []),
-        ...(this.config.maxTurnsPerChild > 0
-          ? ["--max-turns", String(this.config.maxTurnsPerChild)]
-          : []),
+        ...(maxTurns > 0 ? ["--max-turns", String(maxTurns)] : []),
         "--transport",
         adapter.kind,
         ...(recursive || inheritedFullCodeMode || requiresFabricKernel
@@ -2038,6 +2061,7 @@ export class AgentManager {
       project: this.#projectRoot, mesh: this.#meshRoot, host: this.#hostId, identity: this.#identityId,
       depth: this.#currentDepth, fullCodeMode: this.#fullCodeMode,
       writePolicy: this.#parentWritePolicy, lineage: this.#parentLineage,
+      readOnlyTools: this.#parentWritePolicy ? undefined : normalizeReadOnlyTools(this.#readOnlyTools?.()),
       thinkingBounds: this.#thinkingBounds?.(),
       kernel: this.#kernel(), pythonRuntime: this.#pythonRuntime(), executor: this.#executorRuntime?.(),
       inheritedTools: this.#inheritedToolAllowlist?.entries,
@@ -2608,6 +2632,17 @@ export class AgentManager {
     return value;
   }
 
+  /** Resolve a child id against runs this manager actually launched, including nested workers. */
+  ownsRun(id: string): boolean {
+    if (this.#runs.has(id)) return true;
+    const contains = (runs: AgentRunRecord[]): boolean => runs.some((run) =>
+      run.id === id || (!!run.nestedAgents && contains(run.nestedAgents)));
+    for (const run of this.#runs.values()) {
+      if (run.recursive && contains(this.#nestedAgents(run, true))) return true;
+    }
+    return false;
+  }
+
   runDirectory(id: string): string | undefined {
     return this.#runs.get(id)?.runDirectory;
   }
@@ -2658,9 +2693,7 @@ export class AgentManager {
       this.#settle(managed, result);
       return result;
     }
-    await this.#stopWorkerRunner(managed);
-    await managed.transport.stop();
-    await this.#waitForTransportExit(managed);
+    await this.#stopTransportBounded(managed);
     const terminal = readRecord(managed.statusFile);
     const record =
       terminal && terminalStatuses.has(terminal.status)
@@ -2675,14 +2708,14 @@ export class AgentManager {
   async cleanup(id: string, deleteBranch = false): Promise<{ cleaned: boolean }> {
     const queued = this.#runs.has(id) ? undefined : this.#queued.get(id);
     if (queued) {
-      if (!queued.result) throw new Error("Cannot clean up a queued agent; stop it first");
+      if (!queued.result) throw new FabricDurableRefusal("Cannot clean up a queued agent; stop it first");
       this.#onResultConsumed?.(id);
       this.#queued.delete(id);
       this.#invalidateUiList();
       return { cleaned: true };
     }
     const managed = this.#requireRun(id);
-    if (!managed.settled) throw new Error("Cannot clean up a running agent");
+    if (!managed.settled) throw new FabricDurableRefusal("Cannot clean up a running agent");
     this.markForeground(id);
     const cleaned = await this.#worktrees.cleanup(id, deleteBranch);
     if (!this.config.retainRuns) {
@@ -2726,7 +2759,7 @@ export class AgentManager {
   #deliverMessage(id: string, kind: "steer" | "followUp", message: string, data?: unknown): AgentSteerResult {
     const managed = this.#requireRun(id);
     if (!managed.runnerAdapter.capabilities[kind]) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         managed.runner === "veda"
           ? "The Veda runner does not support steering or follow-ups: Veda executes one headless prompt per invocation. Start a new run instead."
           : `The ${managed.runnerAdapter.label} runner does not support ${kind === "steer" ? "steering" : "follow-ups"}`,
@@ -2736,7 +2769,7 @@ export class AgentManager {
       return this.#appendSteer(id, { type: kind === "steer" ? "steer" : "follow_up", message, data });
     }
     if (managed.settled || managed.hosted.terminal) {
-      throw new Error(`Fabric agent ${id} already finished; steering has no target`);
+      throw new FabricDurableRefusal(`Fabric agent ${id} already finished; steering has no target`);
     }
     return { queued: true, messageId: managed.hosted.deliver(kind, message, data) };
   }
@@ -2754,7 +2787,7 @@ export class AgentManager {
   #requireSteerFile(id: string): void {
     const managed = this.#requireRun(id);
     if (managed.hosted) {
-      throw new Error(`The ${managed.runnerAdapter.label} runner is hosted; it has no queue modes`);
+      throw new FabricDurableRefusal(`The ${managed.runnerAdapter.label} runner is hosted; it has no queue modes`);
     }
   }
 
@@ -2767,7 +2800,7 @@ export class AgentManager {
   compact(id: string, instructions?: string): AgentSteerResult {
     const managed = this.#requireRun(id);
     if (!managed.runnerAdapter.capabilities.compaction) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         BUILT_IN_RUNNER_IDS.has(managed.runner)
           ? "Fabric agent compaction is only supported for Pi-runner children; Claude Code and Veda sessions cannot be compacted through Fabric."
           : `The ${managed.runnerAdapter.label} runner does not declare the compaction capability`,
@@ -2783,7 +2816,7 @@ export class AgentManager {
     const managed = this.#requireRun(id);
     const record = readRecord(managed.statusFile);
     if (record && terminalStatuses.has(record.status)) {
-      throw new Error(
+      throw new FabricDurableRefusal(
         `Fabric agent ${id} already finished (${record.status}); steering has no target`,
       );
     }
@@ -2918,6 +2951,37 @@ export class AgentManager {
       this.#pruneRetainedUiRecords();
       this.#invalidateUiList();
     }
+  }
+
+  /** Bound worker-runner stop, transport.stop, and exit wait so agents.stop never hangs (#797). */
+  async #stopTransportBounded(
+    managed: ManagedAgent,
+    maxWaitMs = TRANSPORT_EXIT_GRACE_MS * 7,
+  ): Promise<void> {
+    const withinBudget = async (budgetMs: number, operation: () => Promise<unknown>): Promise<void> => {
+      if (budgetMs <= 0) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.resolve().then(operation).catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, budgetMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+    const runnerBudget = Math.min(2_000, Math.floor(maxWaitMs / 3));
+    const transportBudget = Math.min(3_000, Math.floor(maxWaitMs / 2));
+    const started = Date.now();
+    await withinBudget(runnerBudget, () => this.#stopWorkerRunner(managed));
+    // Always run transport.stop with its own budget even if #stopWorkerRunner hung,
+    // so the underlying OS process is still killed.
+    await withinBudget(transportBudget, () => managed.transport.stop());
+    const remaining = Math.max(0, maxWaitMs - (Date.now() - started));
+    if (remaining > 0) await this.#waitForTransportExit(managed, remaining);
   }
 
   /** A custom worker runner's own stop hook, before the transport kills the process. */
@@ -3197,7 +3261,8 @@ export class AgentManager {
           previous.status !== record.status ||
           previous.currentTool !== record.currentTool ||
           previous.blockedOn?.since !== record.blockedOn?.since ||
-          previous.blockedOn?.decisionId !== record.blockedOn?.decisionId
+          previous.blockedOn?.decisionId !== record.blockedOn?.decisionId ||
+          previous.blockedOn?.externalQuestion?.requestId !== record.blockedOn?.externalQuestion?.requestId
         ) {
           managed.latestUiRecord = compactUiRecord(record);
           this.#invalidateUiList();
@@ -3282,8 +3347,13 @@ export class AgentManager {
                 ? `Agent transport exited without a result; ${diagnostic}`
                 : "Agent transport exited without a result",
             );
-            if (await this.#resumeStopped(managed, failed, deadline)) continue;
-            if (await this.#retryStartup(managed, failed, deadline)) {
+            const loader = runtimeLoaderDiagnostic(stderr);
+            if (loader) {
+              failed.retryable = false;
+              failed.error = `Worker runtime loader failed. Verify Node works and restart the launching Pi process. Diagnostic: ${loader}`;
+            }
+            if (!loader && await this.#resumeStopped(managed, failed, deadline)) continue;
+            if (!loader && await this.#retryStartup(managed, failed, deadline)) {
               managed.lastRetriedTransportFailure = failed;
               continue;
             }
@@ -3824,7 +3894,7 @@ export class AgentManager {
     if (requested !== "auto") {
       const adapter = this.#transports.get(requested);
       if (!adapter || !(await adapter.available())) {
-        throw new Error(`Fabric agent transport is unavailable: ${requested}`);
+        throw new FabricDurableRefusal(`Fabric agent transport is unavailable: ${requested}`);
       }
       return adapter;
     }
@@ -3832,7 +3902,7 @@ export class AgentManager {
       const adapter = this.#transports.get(kind);
       if (adapter && (await adapter.available())) return adapter;
     }
-    throw new Error("No Fabric agent transport is available");
+    throw new FabricDurableRefusal("No Fabric agent transport is available");
   }
 
   #pruneRetainedUiRecords(): void {
@@ -3864,9 +3934,9 @@ export class AgentManager {
   #requireRun(id: string): ManagedAgent {
     const managed = this.#runs.get(id);
     if (!managed && this.#queued.has(id)) {
-      throw new Error(`Fabric agent ${id} is queued and has not started`);
+      throw new FabricDurableRefusal(`Fabric agent ${id} is queued and has not started`);
     }
-    if (!managed) throw new Error(`Unknown Fabric agent: ${id}`);
+    if (!managed) throw new FabricDurableRefusal(`Unknown Fabric agent: ${id}`);
     return managed;
   }
 

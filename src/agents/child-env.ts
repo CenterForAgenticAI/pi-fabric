@@ -1,8 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import { isInside, readWritePolicy, type FabricWritePolicy } from "./write-guard.js";
+import {
+  isInside,
+  normalizeReadOnlyTools,
+  readOnlyToolsFromCaptureRisks,
+  readWritePolicy,
+  type FabricWritePolicy,
+} from "./write-guard.js";
 
-export { readWritePolicy, type FabricWritePolicy };
+export { normalizeReadOnlyTools, readOnlyToolsFromCaptureRisks, readWritePolicy, type FabricWritePolicy };
 
 const MAX_WRITABLE_ROOTS = 32;
 const MAX_ROOT_CHARS = 4_096;
@@ -83,6 +89,7 @@ export const resolveChildWritePolicy = (
   request: AgentWritePolicyRequest,
   parent: FabricWritePolicy | undefined,
   cwd: string,
+  extraReadOnlyTools?: readonly string[],
 ): FabricWritePolicy | undefined => {
   if (!requestsWritePolicy(request)) return parent;
   const readOnly = request.readOnly ?? parent?.readOnly ?? false;
@@ -93,7 +100,14 @@ export const resolveChildWritePolicy = (
   if (parent?.shell === "deny" && shell === "unconfined") {
     throw new Error('A shell-confined agent cannot launch a child with shell: "unconfined"');
   }
-  if (readOnly) return { readOnly, writableRoots: [], shell };
+  // A confined parent never widens readOnlyTools from child config; only an
+  // unconfined root parent attaches operator-declared read-only tools.
+  const readOnlyTools = parent
+    ? normalizeReadOnlyTools(parent.readOnlyTools)
+    : normalizeReadOnlyTools(extraReadOnlyTools);
+  if (readOnly) {
+    return { readOnly, writableRoots: [], shell, ...(readOnlyTools ? { readOnlyTools } : {}) };
+  }
   const realCwd = fs.realpathSync(cwd);
   const within = (target: string): boolean => !parent || parent.writableRoots.some((root) => isInside(root, target));
   const roots = request.writableRoots ?? (parent ? parent.writableRoots : [cwd]);
@@ -113,5 +127,5 @@ export const resolveChildWritePolicy = (
     if (!within(real)) throw new Error(`Writable root is outside the caller's writable roots: ${root}`);
     resolved.add(real);
   }
-  return { readOnly, writableRoots: [...resolved].sort(), shell };
+  return { readOnly, writableRoots: [...resolved].sort(), shell, ...(readOnlyTools ? { readOnlyTools } : {}) };
 };
