@@ -7,7 +7,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { FabricDaemonClient } from "../src/daemon/client.js";
 import { createPiExtensionBridge } from "../src/daemon/pi-extension-bridge.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
-import type { ConversationId } from "../src/daemon/types.js";
+type BridgeConversationId = Parameters<Awaited<ReturnType<typeof createPiExtensionBridge>>["setConversationTools"]>[0];
+type BridgeContext = Parameters<Awaited<ReturnType<typeof createPiExtensionBridge>>["emitModelSelect"]>[5];
 import {
   FABRIC_TOOL_PLACEMENT_EVENT,
   type FabricToolPlacementResultV1,
@@ -36,7 +37,7 @@ interface ObservedHook {
   eventEnvSection: string | undefined;
   sameSessionManagerAsStart: boolean;
   sameSessionManagerAtTurnEnd: boolean;
-  contextWithSystemPrompt?: string;
+  contextWithSystemPrompt?: string | undefined;
 }
 
 describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
@@ -409,13 +410,13 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
     });
 
     try {
-      providerOnlyBridge.setConversationTools("prov-1" as ConversationId, {
+      providerOnlyBridge.setConversationTools("prov-1" as BridgeConversationId, {
         modelTools: ["fabric_exec"],
         callableTools: ["read"],
         fullCodeMode: true,
       });
 
-      const conv1 = "conv-1" as ConversationId;
+      const conv1 = "conv-1" as BridgeConversationId;
       bridge.setConversationTools(conv1, {
         modelTools: ["fabric_exec"],
         callableTools: ["read"],
@@ -427,16 +428,18 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
         undefined,
         undefined,
         "set",
+        undefined as unknown as BridgeContext,
       );
 
       await new Promise((r) => setTimeout(r, 15));
       for (let i = 2; i <= 9; i++) {
         await bridge.emitModelSelect(
-          (`conv-${i}` as ConversationId),
+          (`conv-${i}` as BridgeConversationId),
           { externalId: `ext-${i}`, kind: "session", name: `sess-${i}`, cwd: dirA, fullCodeMode: true },
           undefined,
           undefined,
           "set",
+          undefined as unknown as BridgeContext,
         );
       }
 
@@ -447,6 +450,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
         undefined,
         undefined,
         "set",
+        undefined as unknown as BridgeContext,
       );
       expect(observed).toHaveLength(1);
       expect(observed[0]?.active).toEqual(["fabric_exec"]);
@@ -462,6 +466,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
         undefined,
         undefined,
         "set",
+        undefined as unknown as BridgeContext,
       );
       expect(observed[0]?.all).toContain("context_compact");
     } finally {
