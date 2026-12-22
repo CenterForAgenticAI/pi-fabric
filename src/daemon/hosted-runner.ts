@@ -135,9 +135,25 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       .map((c) => c.text)
       .join("");
 
+    const durableCounters = view.docs?.["fabric.daemon.counters"] as
+      | { turns?: number; toolCalls?: number }
+      | undefined;
+    const turns = Math.max(
+      typeof durableCounters?.turns === "number" && Number.isFinite(durableCounters.turns)
+        ? Math.floor(durableCounters.turns)
+        : 0,
+      typeof live?.run?.turns === "number" ? live.run.turns : 0,
+    );
+    const toolCalls = Math.max(
+      typeof durableCounters?.toolCalls === "number" && Number.isFinite(durableCounters.toolCalls)
+        ? Math.floor(durableCounters.toolCalls)
+        : 0,
+      seenTools.size,
+    );
+
     reporter.progress({
-      ...(typeof live?.run?.turns === "number" ? { turns: live.run.turns } : {}),
-      toolCalls: seenTools.size,
+      ...(turns > 0 ? { turns } : typeof live?.run?.turns === "number" ? { turns: live.run.turns } : {}),
+      toolCalls,
       currentTool: runningTool?.name ?? null,
       ...(partialText ? { text: partialText } : {}),
     });
@@ -328,6 +344,8 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       if (!isLocator(locator)) throw new Error("Invalid shared daemon locator");
       const client = await getClient();
       const seedMessages = !context.actorId ? readPiSeedMessages(context.sessionFile) : undefined;
+      // The run's own limit (request maxTurns) wins over the runner-wide default.
+      const maxTurns = context.maxTurns ?? options.maxTurnsPerChild;
       await client.createConversation({
         id: locator.conversationId,
         kind: context.actorId ? "actor" : "agent",
@@ -345,7 +363,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         recursive: context.recursive === true,
         ...(options.piExtensionsEnabled !== undefined ? { piExtensionsEnabled: options.piExtensionsEnabled } : {}),
         ...(context.systemPrompt ? { systemPrompt: context.systemPrompt } : {}),
-        ...(options.maxTurnsPerChild && options.maxTurnsPerChild > 0 ? { maxTurns: options.maxTurnsPerChild } : {}),
+        ...(maxTurns && maxTurns > 0 ? { maxTurns } : {}),
         ...(context.writePolicy ? { writePolicy: context.writePolicy } : {}),
         ...(context.scope ? { scope: context.scope } : {}),
         lineage: context.lineage,
@@ -371,6 +389,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       const client = await getClient();
       const summary: DaemonConversationSummary = await client.getConversation(locator.conversationId);
       if (summary.status === "completed" || summary.status === "failed" || summary.status === "stopped") {
+        reporter.progress({ turns: summary.turns, toolCalls: summary.toolCalls });
         reporter.usage(summary.usage);
         const settled = await client.wait(locator.conversationId, 1_000).catch(() => undefined);
         reporter.finish({

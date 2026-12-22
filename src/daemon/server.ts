@@ -19,12 +19,21 @@ import type {
   AgentRunResult,
   AgentUsage,
 } from "../agents/types.js";
+import {
+  checkWritePolicyRequest,
+  readOnlyToolsFromCaptureRisks,
+  requestsWritePolicy,
+  resolveChildWritePolicy,
+  type AgentWritePolicyRequest,
+  type FabricWritePolicy,
+} from "../agents/child-env.js";
 import { routeChildQuestion } from "../decisions/host.js";
 import { DecisionStore } from "../decisions/store.js";
 import { MeshStore } from "../mesh/store.js";
 import type { AgentManager } from "../agents/manager.js";
 import type { FabricAgentRunner, FabricConfig } from "../config.js";
 import type { FabricThinking } from "../thinking.js";
+import { FabricDurableRefusal, isFabricDurableRefusal } from "../core/durable-refusal.js";
 import type { FabricDurableProvider } from "../durable-extension.js";
 import {
   decideDaemonAuth,
@@ -250,8 +259,15 @@ function resolveDaemonWorkerPaths(fromUrl: string): { workerPath?: string; fabri
   return {};
 }
 
+function extractWritePolicyRequest(request: Record<string, unknown>): AgentWritePolicyRequest {
+  return {
+    ...(request.readOnly !== undefined ? { readOnly: request.readOnly as boolean } : {}),
+    ...(request.writableRoots !== undefined ? { writableRoots: request.writableRoots as string[] } : {}),
+    ...(request.shell !== undefined ? { shell: request.shell as "deny" | "unconfined" } : {}),
+  };
+}
+
 function buildExternalAgentRequest(
-  parentMeta: DaemonConversationMeta,
   targetCwd: string,
   request: Record<string, unknown>,
   task: string,
@@ -289,7 +305,7 @@ function buildExternalAgentRequest(
     ...(typeof request.runnerSessionId === "string" && request.runnerSessionId.trim()
       ? { runnerSessionId: request.runnerSessionId }
       : {}),
-    ...(parentMeta.writePolicy ? { writePolicy: parentMeta.writePolicy } : {}),
+    ...extractWritePolicyRequest(request),
   };
 }
 
@@ -410,7 +426,10 @@ async function spawnRemoteShard(options: {
       if (!pending) return;
       pendingRpc.delete(Number(msg.id));
       if (msg.ok) pending.resolve(msg.result);
-      else pending.reject(new Error(String(msg.error ?? "Shard RPC failed")));
+      else {
+        const text = String(msg.error ?? "Shard RPC failed");
+        pending.reject(msg.refusal === true ? new FabricDurableRefusal(text) : new Error(text));
+      }
       return;
     }
     if (msg.type === "bridge_req") {
@@ -449,7 +468,15 @@ async function spawnRemoteShard(options: {
       };
       void handleBridge().then(
         (result) => child.connected && child.send({ type: "bridge_res", id, ok: true, result }),
-        (error) => child.connected && child.send({ type: "bridge_res", id, ok: false, error: error instanceof Error ? error.message : String(error) }),
+        (error) =>
+          child.connected &&
+          child.send({
+            type: "bridge_res",
+            id,
+            ok: false,
+            error: error instanceof Error ? error.message : String(error),
+            ...(isFabricDurableRefusal(error) ? { refusal: true } : {}),
+          }),
       );
       return;
     }
@@ -778,7 +805,12 @@ export class FabricDaemonServer {
     targetCwd: string,
     fabricConfig: FabricConfig,
   ): Promise<AgentManager> {
-    const key = `${parentMeta.externalId}:${targetCwd}`;
+    const readOnlyTools = readOnlyToolsFromCaptureRisks(fabricConfig.capture.risks);
+    const policyKey = JSON.stringify({
+      parentWritePolicy: parentMeta.writePolicy ?? null,
+      readOnlyTools: readOnlyTools ?? null,
+    });
+    const key = `${parentMeta.externalId}:${targetCwd}:${policyKey}`;
     const { AgentManager: AgentManagerCtor } = await import("../agents/manager.js");
     // Concurrent spawns must share the same admission limits.
     const existing = this.#externalManagers.get(key);
@@ -789,6 +821,8 @@ export class FabricDaemonServer {
       fullCodeMode: parentMeta.fullCodeMode,
       ...(parentMeta.meshRoot ? { meshRoot: parentMeta.meshRoot } : {}),
       ...(parentMeta.projectRoot ? { projectRoot: parentMeta.projectRoot } : {}),
+      ...(parentMeta.writePolicy ? { parentWritePolicy: parentMeta.writePolicy } : {}),
+      readOnlyTools: () => readOnlyTools ?? [],
       mainAgentId: parentMeta.rootId ?? parentMeta.externalId,
       retention: fabricConfig.retention,
       onChildQuestion: (request) => this.#routeExternalChildQuestion(parentMeta, fabricConfig, request),
@@ -867,7 +901,7 @@ export class FabricDaemonServer {
     requestedRunner?: string,
   ): Promise<DaemonConversationSummary> {
     const manager = await this.#getExternalAgentManager(parentMeta, targetCwd, fabricConfig);
-    const runRequest = buildExternalAgentRequest(parentMeta, targetCwd, request, task, requestedRunner);
+    const runRequest = buildExternalAgentRequest(targetCwd, request, task, requestedRunner);
     this.#stepIdle({ type: "RunStart" });
     try {
       const handle = await manager.spawn(runRequest);
@@ -919,7 +953,7 @@ export class FabricDaemonServer {
     return {
       spawnAgent: async (parentMeta, request) => {
         const task = typeof request.task === "string" ? request.task : "";
-        if (!task.trim()) throw new Error("agents.spawn requires a non-empty task");
+        if (!task.trim()) throw new FabricDurableRefusal("agents.spawn requires a non-empty task");
         const targetCwd = typeof request.cwd === "string" ? path.resolve(parentMeta.cwd, request.cwd) : parentMeta.cwd;
         const requestedRunner =
           typeof request.runner === "string" && request.runner.trim() ? request.runner.trim() : undefined;
@@ -936,6 +970,21 @@ export class FabricDaemonServer {
         if (routeThroughAgentManager) {
           return this.#spawnExternalAgent(parentMeta, targetCwd, fabricConfig, request, task, requestedRunner);
         }
+        const policyRequest = extractWritePolicyRequest(request);
+        let childWritePolicy: FabricWritePolicy | undefined = parentMeta.writePolicy;
+        if (requestsWritePolicy(policyRequest)) {
+          try {
+            checkWritePolicyRequest(policyRequest);
+            childWritePolicy = resolveChildWritePolicy(
+              policyRequest,
+              parentMeta.writePolicy,
+              targetCwd,
+              readOnlyToolsFromCaptureRisks(fabricConfig.capture.risks),
+            );
+          } catch (error) {
+            throw new FabricDurableRefusal(error instanceof Error ? error.message : String(error), { cause: error });
+          }
+        }
         const created = await this.createConversation({
           kind: "agent",
           name: typeof request.name === "string" ? request.name : "agent",
@@ -951,7 +1000,7 @@ export class FabricDaemonServer {
           recursive: request.recursive === true,
           ...(typeof request.systemPrompt === "string" ? { systemPrompt: request.systemPrompt } : {}),
           ...(typeof request.maxTurns === "number" ? { maxTurns: request.maxTurns } : {}),
-          ...(parentMeta.writePolicy ? { writePolicy: parentMeta.writePolicy } : {}),
+          ...(childWritePolicy ? { writePolicy: childWritePolicy } : {}),
         });
         await this.submit({ conversationId: created.id, content: task, requestId: created.id });
         return created;
@@ -1154,7 +1203,7 @@ export class FabricDaemonServer {
 
   async #shardForConversation(idOrPrefix: string): Promise<{ shard: ShardHandle; summary: DaemonConversationSummary }> {
     const summary = this.#indexDb.resolve(idOrPrefix);
-    if (!summary) throw new Error(`Unknown daemon conversation: ${idOrPrefix}`);
+    if (!summary) throw new FabricDurableRefusal(`Unknown daemon conversation: ${idOrPrefix}`);
     const shard = await this.#ensureShard(summary.shardId);
     return { shard, summary };
   }
