@@ -410,13 +410,13 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
     });
 
     try {
-      providerOnlyBridge.setConversationTools("prov-1" as BridgeConversationId, {
+      providerOnlyBridge.setConversationTools(100 as BridgeConversationId, {
         modelTools: ["fabric_exec"],
         callableTools: ["read"],
         fullCodeMode: true,
       });
 
-      const conv1 = "conv-1" as BridgeConversationId;
+      const conv1 = 1 as BridgeConversationId;
       bridge.setConversationTools(conv1, {
         modelTools: ["fabric_exec"],
         callableTools: ["read"],
@@ -424,7 +424,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
       });
       await bridge.emitModelSelect(
         conv1,
-        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirA, fullCodeMode: true },
+        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirA, fullCodeMode: true, recursive: false, approvalMode: "allow", createdAt: 0 },
         undefined,
         undefined,
         "set",
@@ -434,8 +434,8 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
       await new Promise((r) => setTimeout(r, 15));
       for (let i = 2; i <= 9; i++) {
         await bridge.emitModelSelect(
-          (`conv-${i}` as BridgeConversationId),
-          { externalId: `ext-${i}`, kind: "session", name: `sess-${i}`, cwd: dirA, fullCodeMode: true },
+          i as BridgeConversationId,
+          { externalId: `ext-${i}`, kind: "session", name: `sess-${i}`, cwd: dirA, fullCodeMode: true, recursive: false, approvalMode: "allow", createdAt: 0 },
           undefined,
           undefined,
           "set",
@@ -446,7 +446,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
       observed.length = 0;
       await bridge.emitModelSelect(
         conv1,
-        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirB, fullCodeMode: true },
+        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirB, fullCodeMode: true, recursive: false, approvalMode: "allow", createdAt: 0 },
         undefined,
         undefined,
         "set",
@@ -462,7 +462,7 @@ describe("daemon Pi extension bridge per-conversation tool allowlist", () => {
       observed.length = 0;
       await bridge.emitModelSelect(
         conv1,
-        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirA, fullCodeMode: true },
+        { externalId: "ext-1", kind: "agent", name: "worker-1", cwd: dirA, fullCodeMode: true, recursive: false, approvalMode: "allow", createdAt: 0 },
         undefined,
         undefined,
         "set",
