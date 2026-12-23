@@ -483,11 +483,18 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     let tail = "";
     let stderrText = "";
     let sentQuit = false;
+    let identity: string | undefined;
     child.stdout.on("data", (buf: Buffer) => {
       stdoutBytes += buf.length;
       tail = (tail + buf.toString("utf8")).slice(-2048);
       if (!sentQuit && tail.includes("EDITOR_DONE")) {
         sentQuit = true;
+        if (process.platform === "darwin" || process.platform === "linux") {
+          const nameField = process.platform === "darwin" ? "ucomm" : "comm";
+          identity = spawnSync("ps", ["-ww", "-p", String(child.pid), "-o", `${nameField}=`, "-o", "args="], {
+            encoding: "utf8",
+          }).stdout.trim();
+        }
         child.stdin.write("quit");
       }
     });
@@ -503,6 +510,9 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
       });
     });
 
+    if (process.platform === "darwin" || process.platform === "linux") {
+      expect(identity).toMatch(/^pi\s+pi --offline$/);
+    }
     expect(stderrText).toBe("");
     expect(exitCode).toBe(0);
     expect(stdoutBytes).toBeGreaterThanOrEqual(512 * 1024);
