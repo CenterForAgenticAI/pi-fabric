@@ -742,6 +742,11 @@ export class DaemonShard {
           if (!extId) return Promise.resolve({ status: "unavailable", reason: "no interactive client" });
           return options.bridge.presentQuestion(extId, surface, presentation, signal);
         },
+        getToolAgent: async (conversationId) => {
+          const conversation = await harnessRef?.conversation(conversationId, BACKGROUND_CONTEXT);
+          if (!conversation) throw new Error("Cannot resolve conversation tool policy");
+          return conversation.agent(BACKGROUND_CONTEXT);
+        },
         getContextUsage: async (conversationId) => {
           if (!harnessRef) return undefined;
           const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
@@ -1042,11 +1047,6 @@ export class DaemonShard {
     this.#durableToExternal.set(conversation.id, externalId);
 
     if (this.#piBridge && piExtensionsEnabled) {
-      this.#piBridge.setConversationTools(conversation.id, {
-        callableTools: tools.map((t) => t.name),
-        modelTools: (modelTools ?? tools).map((t) => t.name),
-        fullCodeMode,
-      });
       const resolvedModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
       await this.#piBridge.emitModelSelect(
         conversation.id,
