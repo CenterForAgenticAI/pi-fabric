@@ -892,6 +892,25 @@ pub fn run() -> i32 {
         return exec_node_fallback(&dist_dir, &args);
     }
 
+    // Only the interactive client gets the Pi process name. Keep the PID and
+    // terminal group, and continue normally on older, single-binary installs.
+    #[cfg(unix)]
+    if let Ok(exe) = std::env::current_exe() {
+        use std::os::unix::process::CommandExt;
+        if let Some(target) = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("pi-fabric-native-"))
+        {
+            let pi = exe.with_file_name(target).join("pi");
+            let _ = Command::new(pi)
+                .arg0("pi")
+                .args(&args[1..])
+                .env("PI_FABRIC_DIST_DIR", &dist_dir)
+                .exec();
+        }
+    }
+
     let build_hash = match fs::read_to_string(dist_dir.join("cli").join("host").join("build-hash.txt")) {
         Ok(s) => {
             let trimmed = s.trim().to_string();
