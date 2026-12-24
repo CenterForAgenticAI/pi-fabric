@@ -53,6 +53,7 @@ export interface DaemonConversationMeta {
   approvalMode: "allow" | "ask";
   /** Whether bridged third-party Pi ExtensionAPI extensions are enabled for this conversation (default true). */
   piExtensionsEnabled?: boolean;
+  delegated?: boolean;
   scope?: Readonly<FabricScope>;
   lineage?: FabricAgentLineage;
   systemPrompt?: string;

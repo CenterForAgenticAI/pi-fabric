@@ -164,6 +164,7 @@ export interface DaemonCreateConversationParams {
   approvalMode?: "allow" | "ask";
   /** Whether bridged third-party Pi ExtensionAPI extensions (tools/hooks/sections) are enabled for this conversation (default true). */
   piExtensionsEnabled?: boolean;
+  delegated?: boolean;
   schema?: Record<string, unknown>;
   /** Optional seed messages (e.g. from fork/handoff) to write into the initial transcript. */
   seedMessages?: Array<{ role: "user" | "assistant"; content: unknown; timestamp?: number }>;
