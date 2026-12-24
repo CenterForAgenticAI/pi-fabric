@@ -1335,10 +1335,18 @@ export class DaemonShard {
     }
 
     if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      // Hooks must see the committed metadata, not the pre-configure snapshot.
+      const hookMeta: DaemonConversationMeta = {
+        ...meta,
+        ...(params.name !== undefined ? { name: params.name } : {}),
+        ...(params.cwd !== undefined ? { cwd: path.resolve(params.cwd) } : {}),
+        ...(params.fullCodeMode !== undefined ? { fullCodeMode: params.fullCodeMode } : {}),
+      };
       if (toolChange.tools !== undefined) {
+        const nextAgent = await conversation.agent(BACKGROUND_CONTEXT);
         this.#piBridge.setConversationTools(conversation.id, {
-          callableTools: toolChange.tools.map((t) => t.name),
-          modelTools: (toolChange.modelTools ?? toolChange.tools).map((t) => t.name),
+          callableTools: nextAgent.callable.map((t) => t.name),
+          modelTools: nextAgent.tools.map((t) => t.name),
           fullCodeMode: nextFullCode,
         });
       }
@@ -1346,7 +1354,7 @@ export class DaemonShard {
         const nextModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
         await this.#piBridge.emitModelSelect(
           conversation.id,
-          meta,
+          hookMeta,
           nextModelObj,
           prevModelObj,
           "set",
@@ -1356,7 +1364,7 @@ export class DaemonShard {
       if (params.thinking !== undefined) {
         await this.#piBridge.emitThinkingSelect(
           conversation.id,
-          meta,
+          hookMeta,
           params.thinking ?? "off",
           prevThinking,
           BACKGROUND_CONTEXT,
@@ -1365,7 +1373,7 @@ export class DaemonShard {
       if (params.name !== undefined) {
         await this.#piBridge.emitSessionInfoChanged(
           conversation.id,
-          meta,
+          hookMeta,
           params.name,
           BACKGROUND_CONTEXT,
         );
