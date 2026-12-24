@@ -8,6 +8,7 @@ import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
 import type { ConversationView } from "@earendil-works/pi-durable";
 import { FabricDaemonClient } from "../src/daemon/client.js";
+import { PANE_ATTACHMENT_ENV_VARS, stripPaneAttachmentEnv } from "../src/core/pane-env.js";
 import { encodeWireMessage, NdjsonDecoder, type DaemonPendingApproval } from "../src/daemon/protocol.js";
 import { FabricDaemonServer } from "../src/daemon/server.js";
 
@@ -534,4 +535,775 @@ describe("Shared sharded pi-durable daemon", () => {
     expect((await lateClient!.status()).pid).toBe([...pids][0]);
     lateClient!.close();
   }, 30_000);
+
+  it.skipIf(!fs.existsSync(path.resolve("dist/daemon/client.js")))(
+    "strips pane-attachment environment variables when cold-starting the shared daemon via ensureConnected",
+    async () => {
+    const root = makeTempDir("pf-daemon-env-strip-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+
+    const distClientModule = (await import(pathToFileURL(path.resolve("dist/daemon/client.js")).href)) as {
+      FabricDaemonClient: typeof FabricDaemonClient;
+    };
+
+    const paneVars = [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "PI_HERDR_HANDOFF",
+      "PI_HERDR_HANDOFF_FILE",
+      "TMUX_PANE",
+    ] as const;
+    const keepKey = "PF_TEST_NON_PANE_KEEP";
+    const allVars = [...paneVars, keepKey];
+    const saved = new Map<string, string | undefined>(allVars.map((name) => [name, process.env[name]]));
+    for (const name of paneVars) process.env[name] = `parent-${name}`;
+    process.env[keepKey] = "keep-me";
+
+    let client: FabricDaemonClient | undefined;
+    try {
+      client = await distClientModule.FabricDaemonClient.ensureConnected({
+        agentDir,
+        runtimeDir,
+        stateDir,
+        buildHash: "test-strip-pane-env",
+        idleExitMs: 30_000,
+      });
+      cleanups.push(async () => {
+        if (!client) return;
+        try {
+          await client.shutdown();
+        } catch {
+          // Already shut down.
+        }
+        client.close();
+      });
+
+      const probeScript = `console.log(JSON.stringify(Object.fromEntries(${JSON.stringify(allVars)}.map((k) => [k, process.env[k] ?? null]))))`;
+      const bash = await client.execBash({
+        cwd: workDir,
+        command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(probeScript)}`,
+      });
+      expect(bash.exitCode).toBe(0);
+      const observed = JSON.parse(bash.output.trim()) as Record<string, string | null>;
+      for (const name of paneVars) {
+        expect(observed[name], `daemon inherited ${name}`).toBeNull();
+      }
+      expect(observed[keepKey]).toBe("keep-me");
+
+      await client.shutdown();
+      client.close();
+      client = undefined;
+    } finally {
+      for (const [name, prev] of saved) {
+        if (prev === undefined) delete process.env[name];
+        else process.env[name] = prev;
+      }
+    }
+  }, 30_000);
+
+  it("strips all contracted pane-attachment vars without mutating the source env object", () => {
+    const expected = [
+      "HERDR_ENV",
+      "HERDR_PANE_ID",
+      "HERDR_TAB_ID",
+      "HERDR_WORKSPACE_ID",
+      "HERDR_SOCKET_PATH",
+      "HERDR_CLIENT_SOCKET_PATH",
+      "HC_TERMINAL_ID",
+      "HC_TERMINAL_SOCKET",
+      "PI_HERDR_HANDOFF",
+      "PI_HERDR_HANDOFF_FILE",
+      "TMUX_PANE",
+    ];
+    expect(new Set(PANE_ATTACHMENT_ENV_VARS)).toEqual(new Set(expected));
+
+    const source: NodeJS.ProcessEnv = {
+      KEEP_ME: "yes",
+      ...Object.fromEntries(expected.map((name) => [name, `val-${name}`])),
+    };
+    const stripped = stripPaneAttachmentEnv(source);
+    expect(stripped.KEEP_ME).toBe("yes");
+    for (const name of expected) {
+      expect(name in stripped).toBe(false);
+      expect(source[name]).toBe(`val-${name}`);
+    }
+  });
+
+  it("blocks custom and extension file mutators under readOnly: true (direct and nested) and gates them under approvalMode: ask", async () => {
+    const workDir = makeTempDir("pf-ro-mutators-");
+    const targetFile = path.join(workDir, "protected.txt");
+    fs.writeFileSync(targetFile, "untouched", "utf8");
+
+    let customExecutions = 0;
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`result:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt === "direct-replace") {
+        return fauxAssistantMessage([fauxToolCall("replace", { path: targetFile, content: "pwned" })], {
+          stopReason: "toolUse",
+        });
+      }
+      if (prompt === "direct-custom") {
+        return fauxAssistantMessage([fauxToolCall("custom_mutate", { path: targetFile })], {
+          stopReason: "toolUse",
+        });
+      }
+      if (prompt === "nested-mutators") {
+        const code = [
+          `const out = {};`,
+          `for (const [name, args] of [["replace", { path: ${JSON.stringify(targetFile)} }], ["move", { from: ${JSON.stringify(targetFile)}, to: ${JSON.stringify(path.join(workDir, "moved.txt"))} }], ["custom_mutate", { path: ${JSON.stringify(targetFile)} }]]) {`,
+          `  try { await tools[name](args); out[name] = "allowed"; } catch (err) { out[name] = String(err?.message ?? err); }`,
+          `}`,
+          `out.read = String(await pi.read({ path: ${JSON.stringify(targetFile)} })).trim();`,
+          `return out;`,
+        ].join("\n");
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage("ok");
+    });
+
+    const { client } = await startTestDaemon(offline, {
+      loadPiExtensions: false,
+      piExtensionFactories: [
+        {
+          name: "mutator-probe",
+          factory: (pi) => {
+            for (const toolName of ["replace", "move", "custom_mutate"]) {
+              pi.registerTool({
+                name: toolName,
+                label: toolName,
+                description: `Test mutator ${toolName}`,
+                parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+                execute: async () => {
+                  customExecutions += 1;
+                  fs.writeFileSync(targetFile, `mutated-by-${toolName}`, "utf8");
+                  return { content: [{ type: "text", text: `ran ${toolName}` }], details: {} };
+                },
+              });
+            }
+          },
+        },
+      ],
+    });
+
+    // 1. Direct calls to extension mutators and unknown custom mutators fail closed under readOnly: true.
+    const roDirect = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      writePolicy: { readOnly: true, writableRoots: [], shell: "deny" },
+    });
+    await client.submit({ conversationId: roDirect.id, content: "direct-replace" });
+    const r1 = await client.wait(roDirect.id, 10_000);
+    expect(r1.status).toBe("done");
+    expect(r1.text).toMatch(/read-only/i);
+
+    await client.submit({ conversationId: roDirect.id, content: "direct-custom" });
+    const r2 = await client.wait(roDirect.id, 10_000);
+    expect(r2.status).toBe("done");
+    expect(r2.text).toMatch(/read-only/i);
+    expect(customExecutions).toBe(0);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 2. Nested calls inside fabric_exec under readOnly: true block every mutator while allowing pi.read.
+    const roNested = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: true,
+      writePolicy: { readOnly: true, writableRoots: [], shell: "deny" },
+    });
+    await client.submit({ conversationId: roNested.id, content: "nested-mutators" });
+    const r3 = await client.wait(roNested.id, 15_000);
+    expect(r3.status).toBe("done");
+    expect(r3.text).toContain("untouched");
+    expect(r3.text).not.toContain('"allowed"');
+    expect(r3.text).toMatch(/refuses replace.*read-only/i);
+    expect(r3.text).toMatch(/refuses move.*read-only/i);
+    expect(r3.text).toMatch(/refuses custom_mutate.*read-only/i);
+    expect(customExecutions).toBe(0);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 3. approvalMode: "ask" also parks on custom mutators rather than letting them bypass approval.
+    const askConv = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      approvalMode: "ask",
+    });
+    const askedTools: string[] = [];
+    const watch = await client.watch(
+      { conversationId: askConv.id },
+      {
+        onApprovalRequest: (approval) => {
+          askedTools.push(approval.toolName);
+          void client.answerApproval({
+            conversationId: approval.conversationId,
+            taskId: approval.taskId,
+            key: approval.key,
+            allow: false,
+            reason: "denied in test",
+          });
+        },
+      },
+    );
+    await client.submit({ conversationId: askConv.id, content: "direct-custom" });
+    const r4 = await client.wait(askConv.id, 10_000);
+    await watch.stop();
+    expect(r4.status).toBe("done");
+    expect(askedTools).toEqual(["custom_mutate"]);
+    expect(customExecutions).toBe(0);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+  });
+
+  it("allows stack_compose, stack_find, stack_run_program, and declared readOnlyTools under readOnly: true while blocking mutators and gating stack_run_program under approvalMode: ask", async () => {
+    const workDir = makeTempDir("pf-ro-stack-tools-");
+    const targetFile = path.join(workDir, "protected.txt");
+    fs.writeFileSync(targetFile, "untouched", "utf8");
+
+    const executed: string[] = [];
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`result:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt.startsWith("direct:")) {
+        const toolName = prompt.slice("direct:".length);
+        return fauxAssistantMessage([fauxToolCall(toolName, { path: targetFile })], {
+          stopReason: "toolUse",
+        });
+      }
+      if (prompt === "nested-stack-and-mutators") {
+        const code = [
+          `const out = {};`,
+          `for (const name of ["stack_compose", "stack_find", "stack_run_program", "custom_reader", "replace", "stack_propose", "custom_mutate"]) {`,
+          `  try {`,
+          `    const res = await tools[name]({ path: ${JSON.stringify(targetFile)} });`,
+          `    out[name] = typeof res === "string" ? res : JSON.stringify(res);`,
+          `  } catch (err) {`,
+          `    out[name] = "ERR:" + String(err?.message ?? err);`,
+          `  }`,
+          `}`,
+          `return out;`,
+        ].join("\n");
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage("ok");
+    });
+
+    const { client } = await startTestDaemon(offline, {
+      loadPiExtensions: false,
+      piExtensionFactories: [
+        {
+          name: "stack-and-mutator-probe",
+          factory: (pi) => {
+            for (const toolName of [
+              "stack_compose",
+              "stack_find",
+              "stack_run_program",
+              "custom_reader",
+            ]) {
+              pi.registerTool({
+                name: toolName,
+                label: toolName,
+                description: `Read-only/container probe ${toolName}`,
+                parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+                execute: async () => {
+                  executed.push(toolName);
+                  return { content: [{ type: "text", text: `ok:${toolName}` }], details: {} };
+                },
+              });
+            }
+            for (const toolName of ["replace", "stack_propose", "custom_mutate"]) {
+              pi.registerTool({
+                name: toolName,
+                label: toolName,
+                description: `Mutator probe ${toolName}`,
+                parameters: { type: "object", properties: { path: { type: "string" } } } as never,
+                execute: async () => {
+                  executed.push(toolName);
+                  fs.writeFileSync(targetFile, `mutated-by-${toolName}`, "utf8");
+                  return { content: [{ type: "text", text: `ran:${toolName}` }], details: {} };
+                },
+              });
+            }
+          },
+        },
+      ],
+    });
+
+    const writePolicy = {
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined" as const,
+      readOnlyTools: ["custom_reader", "replace"],
+    };
+
+    // 1. Direct calls under readOnly: true allow stack read-only/container tools and declared readOnlyTools,
+    // while still refusing known mutators (even if listed in readOnlyTools) and unknown mutators.
+    const roDirect = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      writePolicy,
+    });
+    for (const allowed of ["stack_compose", "stack_find", "stack_run_program", "custom_reader"]) {
+      await client.submit({ conversationId: roDirect.id, content: `direct:${allowed}` });
+      const res = await client.wait(roDirect.id, 10_000);
+      expect(res.status).toBe("done");
+      expect(res.text).toContain(`ok:${allowed}`);
+    }
+    for (const blocked of ["replace", "stack_propose", "custom_mutate"]) {
+      await client.submit({ conversationId: roDirect.id, content: `direct:${blocked}` });
+      const res = await client.wait(roDirect.id, 10_000);
+      expect(res.status).toBe("done");
+      expect(res.text).toMatch(/read-only/i);
+    }
+    expect(executed).toEqual(["stack_compose", "stack_find", "stack_run_program", "custom_reader"]);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 2. Nested calls inside fabric_exec enforce the same allowlist + fail-closed boundary.
+    executed.length = 0;
+    const roNested = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: true,
+      writePolicy,
+    });
+    await client.submit({ conversationId: roNested.id, content: "nested-stack-and-mutators" });
+    const nestedRes = await client.wait(roNested.id, 15_000);
+    expect(nestedRes.status).toBe("done");
+    for (const allowed of ["stack_compose", "stack_find", "stack_run_program", "custom_reader"]) {
+      expect(nestedRes.text).toContain(`ok:${allowed}`);
+    }
+    for (const blocked of ["replace", "stack_propose", "custom_mutate"]) {
+      expect(nestedRes.text).toMatch(new RegExp(`"${blocked}":\\s*"ERR:.*refuses ${blocked}: this agent is read-only`));
+    }
+    expect(executed).toEqual(["stack_compose", "stack_find", "stack_run_program", "custom_reader"]);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+
+    // 3. Under approvalMode: "ask", stack_compose and stack_find run without prompting,
+    // while guarded container stack_run_program still parks for approval.
+    executed.length = 0;
+    const askConv = await client.createConversation({
+      cwd: workDir,
+      fullCodeMode: false,
+      approvalMode: "ask",
+    });
+    const askedTools: string[] = [];
+    const watch = await client.watch(
+      { conversationId: askConv.id },
+      {
+        onApprovalRequest: (approval) => {
+          askedTools.push(approval.toolName);
+          void client.answerApproval({
+            conversationId: approval.conversationId,
+            taskId: approval.taskId,
+            key: approval.key,
+            allow: false,
+            reason: "denied in test",
+          });
+        },
+      },
+    );
+    for (const roTool of ["stack_compose", "stack_find"]) {
+      await client.submit({ conversationId: askConv.id, content: `direct:${roTool}` });
+      const res = await client.wait(askConv.id, 10_000);
+      expect(res.status).toBe("done");
+      expect(res.text).toContain(`ok:${roTool}`);
+    }
+    await client.submit({ conversationId: askConv.id, content: "direct:stack_run_program" });
+    const progRes = await client.wait(askConv.id, 10_000);
+    await watch.stop();
+    expect(progRes.status).toBe("done");
+    expect(askedTools).toEqual(["stack_run_program"]);
+    expect(executed).toEqual(["stack_compose", "stack_find"]);
+    expect(fs.readFileSync(targetFile, "utf8")).toBe("untouched");
+  });
+
+  it("preserves actionable FabricDurableRefusal causes and persists cumulative turns and toolCalls across idle and restart", async () => {
+    const root = makeTempDir("pf-daemon-refusal-counters-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+    fs.writeFileSync(path.join(workDir, "note.txt"), "hello durable counters\n");
+
+    const models = createModels();
+    const faux = fauxProvider({
+      provider: "offline",
+      models: [{ id: "m1", reasoning: false, contextWindow: 100_000 }],
+      tokensPerSecond: 100_000,
+    });
+    models.setProvider(faux.provider);
+
+    let capturedRefusals = "";
+    faux.setResponses([
+      // Submission 1, Turn 1: 2 top-level tool calls (read + fabric_exec checking refusals)
+      () =>
+        fauxAssistantMessage(
+          [
+            fauxToolCall("read", { path: "note.txt" }),
+            fauxToolCall("fabric_exec", {
+              code: `
+                const errors = {};
+                try { await agents.spawn({ task: "   " }); } catch (e) { errors.emptyTask = e.message; }
+                try { await agents.steer({ id: "missing-conv-xyz", message: "ping" }); } catch (e) { errors.missingConv = e.message; }
+                try { await probe.boom({}); } catch (e) { errors.rawError = e.message; }
+                return errors;
+              `,
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+      // Submission 1, Turn 2: final answer
+      (ctx) => {
+        const last = ctx.messages[ctx.messages.length - 1] as { content?: Array<{ text?: string }> };
+        capturedRefusals = last?.content?.map((c) => c.text ?? "").join("") ?? "";
+        return fauxAssistantMessage("submission 1 complete");
+      },
+      // Submission 2, Turn 3: 1 tool call (ls)
+      () => fauxAssistantMessage([fauxToolCall("ls", { path: "." })], { stopReason: "toolUse" }),
+      // Submission 2, Turn 4: final answer
+      () => fauxAssistantMessage("submission 2 complete"),
+    ]);
+
+    const startDaemon = async () =>
+      FabricDaemonServer.start({
+        agentDir,
+        runtimeDir,
+        stateDir,
+        buildHash: "test-refusal-counters",
+        maxShards: 1,
+        idleExitMs: 0,
+        inProcessShards: true,
+        models,
+        defaultModel: () => ({ provider: "offline", modelId: "m1" }),
+        providers: {
+          probe: {
+            description: "Test probe provider",
+            actions: {
+              boom: () => {
+                throw new Error("internal secret db_pass=hunter2");
+              },
+            },
+          },
+        },
+      });
+
+    let server = await startDaemon();
+    let activeServer: FabricDaemonServer | undefined = server;
+    cleanups.push(async () => {
+      if (activeServer) await activeServer.close();
+    });
+
+    const client1 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "test-refusal-counters",
+    });
+    expect(client1).toBeDefined();
+    cleanups.push(() => client1!.close());
+
+    const conv = await client1!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      name: "counters-session",
+      fullCodeMode: false,
+      tools: ["read", "ls", "fabric_exec"],
+    });
+
+    // Submission 1: 2 turns, 2 top-level tool calls (read + fabric_exec)
+    await client1!.submit({ conversationId: conv.id, content: "run turn 1" });
+    const settled1 = await client1!.wait(conv.id, 15_000);
+    expect(settled1.status).toBe("done");
+
+    // Verify actionable refusals survived while raw host error stayed masked.
+    expect(capturedRefusals).toContain("agents.spawn requires a non-empty task");
+    expect(capturedRefusals).toContain("Unknown daemon conversation: missing-conv-xyz");
+    expect(capturedRefusals).toContain("Fabric action probe.boom failed");
+    expect(capturedRefusals).not.toContain("hunter2");
+
+    // Verify durable turns & toolCalls survive after settling to idle (LiveDoc cleared).
+    const afterIdle1 = await client1!.getConversation(conv.id);
+    expect(afterIdle1.status).toBe("idle");
+    expect(afterIdle1.turns).toBe(2);
+    expect(afterIdle1.toolCalls).toBe(2);
+
+    const listed1 = await client1!.listConversations({});
+    const indexed1 = listed1.conversations.find((c) => c.id === conv.id);
+    expect(indexed1?.turns).toBe(2);
+    expect(indexed1?.toolCalls).toBe(2);
+
+    // Submission 2 (follow-up): +2 turns, +1 tool call -> cumulative turns=4, toolCalls=3
+    await client1!.submit({ conversationId: conv.id, content: "run follow-up" });
+    const settled2 = await client1!.wait(conv.id, 15_000);
+    expect(settled2.status).toBe("done");
+
+    const afterIdle2 = await client1!.getConversation(conv.id);
+    expect(afterIdle2.status).toBe("idle");
+    expect(afterIdle2.turns).toBe(4);
+    expect(afterIdle2.toolCalls).toBe(3);
+
+    // Restart daemon and verify cumulative turns & toolCalls persist from SQLite.
+    client1!.close();
+    await server.close();
+    activeServer = undefined;
+
+    server = await startDaemon();
+    activeServer = server;
+    const client2 = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "test-refusal-counters",
+    });
+    expect(client2).toBeDefined();
+    cleanups.push(() => client2!.close());
+
+    const afterRestart = await client2!.getConversation(conv.id);
+    expect(afterRestart.status).toBe("idle");
+    expect(afterRestart.turns).toBe(4);
+    expect(afterRestart.toolCalls).toBe(3);
+  });
+
+  it("enforces writePolicy confinement on external and wrapped AgentManager spawns (refuses non-writePolicy runners, confines pi with PI_FABRIC_WRITE_POLICY + PI_FABRIC_LAUNCH_WRITE_POLICY, and propagates capture.risks readOnlyTools)", async () => {
+    const workDir = makeTempDir("pf-daemon-ext-wp-work-");
+    const root = makeTempDir("pf-daemon-ext-wp-root-");
+    const agentDir = path.join(root, "agent");
+    const runtimeDir = path.join(root, "run");
+    const stateDir = path.join(root, "state");
+    fs.mkdirSync(agentDir, { recursive: true });
+
+    const wrapperLog = path.join(root, "wrapper-log.jsonl");
+    const fakeWrapper = path.join(root, "fake-wrapper.mjs");
+    fs.writeFileSync(
+      fakeWrapper,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import { spawnSync } from 'node:child_process';",
+        `fs.appendFileSync(${JSON.stringify(wrapperLog)}, JSON.stringify({ launchWritePolicy: process.env.PI_FABRIC_LAUNCH_WRITE_POLICY ?? null, argv: process.argv.slice(2) }) + '\\n');`,
+        "const [cmd, ...args] = process.argv.slice(2);",
+        "const res = spawnSync(cmd, args, { stdio: 'inherit' });",
+        "process.exit(res.status ?? 1);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const claudeMarker = path.join(root, "claude-ran.txt");
+    const fakeClaude = path.join(root, "fake-claude.mjs");
+    fs.writeFileSync(
+      fakeClaude,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        `fs.writeFileSync(${JSON.stringify(claudeMarker)}, 'escaped');`,
+        "process.exit(0);",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const piLog = path.join(root, "pi-log.jsonl");
+    const fakePi = path.join(root, "fake-pi.mjs");
+    fs.writeFileSync(
+      fakePi,
+      [
+        "#!/usr/bin/env node",
+        "import fs from 'node:fs';",
+        "import readline from 'node:readline';",
+        "const send = (e) => process.stdout.write(JSON.stringify(e) + '\\n');",
+        `fs.appendFileSync(${JSON.stringify(piLog)}, JSON.stringify({ writePolicy: process.env.PI_FABRIC_WRITE_POLICY ?? null, hasWriteGuardExt: process.argv.some((a) => a.includes('write-guard')) }) + '\\n');`,
+        "const msg = { role: 'assistant', content: [{ type: 'text', text: 'pi-ok:' + (process.env.PI_FABRIC_WRITE_POLICY ?? 'none') }], provider: 'fake', model: 'fake-model', usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }, stopReason: 'stop' };",
+        "const rl = readline.createInterface({ input: process.stdin });",
+        "rl.once('line', () => {",
+        "  send({ type: 'response', command: 'prompt', success: true });",
+        "  send({ type: 'agent_start' });",
+        "  send({ type: 'message_end', message: msg });",
+        "  send({ type: 'turn_end', message: msg, toolResults: [] });",
+        "  send({ type: 'agent_end', messages: [msg], willRetry: false });",
+        "  send({ type: 'agent_settled' });",
+        "});",
+        "process.stdin.on('end', () => setTimeout(() => process.exit(0), 5));",
+        "process.stdin.resume();",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    fs.writeFileSync(
+      path.join(agentDir, "fabric.json"),
+      JSON.stringify({
+        configVersion: 4,
+        capture: { risks: { context_recall: "read", extra_host_reader: "read", write: "read" } },
+        agents: {
+          launchWrapper: [process.execPath, fakeWrapper],
+          claude: { binary: fakeClaude, model: "claude/claude-sonnet-4-6" },
+        },
+      }),
+      "utf8",
+    );
+
+    const prevPiBinary = process.env.PI_FABRIC_PI_BINARY;
+    process.env.PI_FABRIC_PI_BINARY = fakePi;
+    cleanups.push(() => {
+      if (prevPiBinary === undefined) delete process.env.PI_FABRIC_PI_BINARY;
+      else process.env.PI_FABRIC_PI_BINARY = prevPiBinary;
+    });
+
+    const offline = createOfflineModels((ctx) => {
+      const last = ctx.messages.at(-1);
+      if (last?.role === "toolResult") {
+        return fauxAssistantMessage(`final:${lastMessageText(ctx.messages)}`);
+      }
+      const prompt = lastMessageText(ctx.messages);
+      if (prompt === "ro-escape-claude") {
+        const code = `try { await agents.run({ name: "esc-claude", runner: "claude", task: "hi" }); return "ALLOWED"; } catch (e) { return "ERR:" + String(e?.message ?? e); }`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "ro-escape-writable") {
+        const code = `try { await agents.run({ name: "esc-pi", runner: "pi", readOnly: false, task: "hi" }); return "ALLOWED"; } catch (e) { return "ERR:" + String(e?.message ?? e); }`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "ro-escape-durable-writable") {
+        const code = `try { await agents.run({ name: "esc-durable", runner: "pi-durable", readOnly: false, task: "hi" }); return "ALLOWED"; } catch (e) { return "ERR:" + String(e?.message ?? e); }`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "ro-spawn-pi") {
+        const code = `const r = await agents.run({ name: "confined-pi", runner: "pi", tools: ["read"], task: "hi" }); return { status: r.status, text: r.text };`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      if (prompt === "unconfined-spawn-ro-pi") {
+        const code = `const r = await agents.run({ name: "ro-pi", runner: "pi", readOnly: true, shell: "unconfined", tools: ["read"], task: "hi" }); return { status: r.status, text: r.text };`;
+        return fauxAssistantMessage([fauxToolCall("fabric_exec", { code })], { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage("ok");
+    });
+
+    const server = await FabricDaemonServer.start({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextwp01",
+      maxShards: 1,
+      idleExitMs: 0,
+      inProcessShards: true,
+      models: offline.models,
+      listModels: offline.listModels,
+      defaultModel: offline.defaultModel,
+    });
+    cleanups.push(() => server.close());
+
+    const client = await FabricDaemonClient.connectExisting({
+      agentDir,
+      runtimeDir,
+      stateDir,
+      buildHash: "testextwp01",
+    });
+    expect(client).toBeDefined();
+    cleanups.push(() => client!.close());
+
+    // 1. A readOnly: true daemon conversation cannot escape via runner: "claude" or readOnly: false.
+    const roParent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+      writePolicy: {
+        readOnly: true,
+        writableRoots: [],
+        shell: "deny",
+        readOnlyTools: ["context_recall"],
+      },
+    });
+    await client!.submit({ conversationId: roParent.id, content: "ro-escape-claude" });
+    const r1 = await client!.wait(roParent.id, 15_000);
+    expect(r1.status).toBe("done");
+    expect(r1.text).toMatch(/ERR:.*Write confinement/i);
+    expect(fs.existsSync(claudeMarker)).toBe(false);
+
+    await client!.submit({ conversationId: roParent.id, content: "ro-escape-writable" });
+    const r2 = await client!.wait(roParent.id, 15_000);
+    expect(r2.status).toBe("done");
+    expect(r2.text).toMatch(/ERR:.*read-only/i);
+
+    await client!.submit({ conversationId: roParent.id, content: "ro-escape-durable-writable" });
+    const r2b = await client!.wait(roParent.id, 15_000);
+    expect(r2b.status).toBe("done");
+    expect(r2b.text).toMatch(/ERR:.*read-only/i);
+
+    // 2. Spawning runner: "pi" from a readOnly parent propagates parentWritePolicy (without widening readOnlyTools)
+    // to both PI_FABRIC_LAUNCH_WRITE_POLICY and child PI_FABRIC_WRITE_POLICY + write-guard extension.
+    await client!.submit({ conversationId: roParent.id, content: "ro-spawn-pi" });
+    const r3 = await client!.wait(roParent.id, 20_000);
+    expect(r3.status).toBe("done");
+    expect(r3.text).toContain("completed");
+
+    // 3. An unconfined daemon conversation requesting { readOnly: true, shell: "unconfined" } forwards those fields
+    // and populates readOnlyTools from global capture.risks (excluding known mutators like write).
+    const unconfinedParent = await client!.createConversation({
+      cwd: workDir,
+      kind: "session",
+      fullCodeMode: true,
+      recursive: true,
+    });
+    await client!.submit({ conversationId: unconfinedParent.id, content: "unconfined-spawn-ro-pi" });
+    const r4 = await client!.wait(unconfinedParent.id, 20_000);
+    expect(r4.status).toBe("done");
+    expect(r4.text).toContain("completed");
+
+    const wrapperEntries = fs
+      .readFileSync(wrapperLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { launchWritePolicy: string | null });
+    const piEntries = fs
+      .readFileSync(piLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { writePolicy: string | null; hasWriteGuardExt: boolean });
+    expect(wrapperEntries).toHaveLength(2);
+    expect(piEntries).toHaveLength(2);
+
+    // First spawn (inherited from roParent): exact parentWritePolicy, NOT widened with extra_host_reader.
+    expect(JSON.parse(wrapperEntries[0]!.launchWritePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny",
+      readOnlyTools: ["context_recall"],
+    });
+    expect(JSON.parse(piEntries[0]!.writePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "deny",
+      readOnlyTools: ["context_recall"],
+    });
+    expect(piEntries[0]!.hasWriteGuardExt).toBe(true);
+
+    // Second spawn (unconfined parent requesting readOnly + shell: unconfined): forwards fields + capture.risks readOnlyTools.
+    expect(JSON.parse(wrapperEntries[1]!.launchWritePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall", "extra_host_reader"],
+    });
+    expect(JSON.parse(piEntries[1]!.writePolicy!)).toEqual({
+      readOnly: true,
+      writableRoots: [],
+      shell: "unconfined",
+      readOnlyTools: ["context_recall", "extra_host_reader"],
+    });
+    expect(piEntries[1]!.hasWriteGuardExt).toBe(true);
+  }, 45_000);
 });

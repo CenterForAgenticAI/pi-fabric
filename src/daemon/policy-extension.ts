@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { Context } from "@earendil-works/chord/context";
 import {
   defineDoc,
   defineExtension,
@@ -12,8 +13,14 @@ import {
   type Extension,
   type JsonObject,
   type SignalToken,
+  type Tx,
 } from "@earendil-works/pi-durable";
-import { writePolicyDenial, type FabricWritePolicy } from "../agents/write-guard.js";
+import {
+  isGuardedContainerTool,
+  isReadOnlyTool,
+  writePolicyDenial,
+  type FabricWritePolicy,
+} from "../agents/write-guard.js";
 import type { FabricAgentLineage } from "../agents/child-env.js";
 import type { FabricScope } from "../protocol.js";
 import { stepDaemonApproval } from "../verified/daemon.js";
@@ -21,8 +28,13 @@ import type { DaemonConversationKind, DaemonPendingApproval } from "./protocol.j
 import type { DaemonWorkspaceCache } from "./repo-index.js";
 
 const APPROVAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
-const MUTATING_TOOLS = new Set(["write", "edit", "bash", "powershell", "fabric_exec"]);
 const CONTEXT_FILE_NAMES = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
+
+/** Fail-closed mutation check: every non-read-only tool (plus guarded containers) requires approval and cache invalidation. */
+const requiresMutationGuard = (
+  toolName: string,
+  extraReadOnlyTools?: readonly string[],
+): boolean => isGuardedContainerTool(toolName) || !isReadOnlyTool(toolName, extraReadOnlyTools);
 
 export interface DaemonConversationMeta {
   externalId: string;
@@ -80,6 +92,35 @@ export function toFabricMetaJson(meta: DaemonConversationMeta): JsonObject {
   return JSON.parse(JSON.stringify(meta)) as JsonObject;
 }
 
+export interface DaemonConversationCounters {
+  turns: number;
+  toolCalls: number;
+}
+
+/** Cumulative per-conversation turn and tool-call counters persisted durably in the Harness. */
+export const FabricCountersDoc = defineDoc<JsonObject>({
+  kind: "fabric.daemon.counters",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "current",
+  initial: () => ({ turns: 0, toolCalls: 0 }),
+  checkpointWhen: () => true,
+});
+
+/** Narrow a raw FabricCountersDoc JsonObject snapshot to non-negative integer counters. */
+export function readFabricCounters(raw: Readonly<JsonObject> | undefined): DaemonConversationCounters {
+  const turns =
+    typeof raw?.turns === "number" && Number.isFinite(raw.turns) && raw.turns >= 0
+      ? Math.floor(raw.turns)
+      : 0;
+  const toolCalls =
+    typeof raw?.toolCalls === "number" && Number.isFinite(raw.toolCalls) && raw.toolCalls >= 0
+      ? Math.floor(raw.toolCalls)
+      : 0;
+  return { turns, toolCalls };
+}
+
 export interface DaemonApprovalValue {
   allow: boolean;
   reason?: string;
@@ -131,6 +172,8 @@ function loadProjectContextFiles(cwd: string, stopAt?: string): Array<{ path: st
 export interface PolicyExtensionCallbacks {
   onApprovalRequested?: (approval: DaemonPendingApproval) => void;
   workspaceCache?: DaemonWorkspaceCache;
+  /** Atomic Harness commit hook for persisting cumulative conversation counters. */
+  commitTx?: (change: (tx: Tx) => Promise<void> | void, context: Context) => Promise<void>;
 }
 
 /**
@@ -185,7 +228,8 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
           const initial = stepDaemonApproval("None", {
             type: "Request",
             writeDenied: denial !== undefined,
-            requiresApproval: meta.approvalMode === "ask" && MUTATING_TOOLS.has(call.name),
+            requiresApproval:
+              meta.approvalMode === "ask" && requiresMutationGuard(call.name, meta.writePolicy?.readOnlyTools),
             isNested: Boolean(call.parent),
           });
           if (initial.action === "Block") {
@@ -230,13 +274,29 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
           return undefined;
         },
         afterTool: async (call, result, api, context) => {
-          if (callbacks.workspaceCache && MUTATING_TOOLS.has(call.name)) {
+          if (callbacks.commitTx && !call.parent) {
+            try {
+              await callbacks.commitTx(async (tx) => {
+                const counters = await tx.doc(FabricCountersDoc, api.conversationId);
+                const prev =
+                  typeof counters.toolCalls === "number" && Number.isFinite(counters.toolCalls)
+                    ? Math.floor(counters.toolCalls)
+                    : 0;
+                counters.toolCalls = prev + 1;
+              }, context);
+            } catch {
+              // Counter persistence must not fail an otherwise completed tool result.
+            }
+          }
+          if (callbacks.workspaceCache && requiresMutationGuard(call.name)) {
             const meta = readFabricMeta(await api.snapshot(FabricMetaDoc, api.conversationId, context));
-            callbacks.workspaceCache.invalidateOnToolMutation(
-              meta?.cwd || process.cwd(),
-              call.name,
-              call.arguments as Record<string, unknown> | undefined,
-            );
+            if (requiresMutationGuard(call.name, meta?.writePolicy?.readOnlyTools)) {
+              callbacks.workspaceCache.invalidateOnToolMutation(
+                meta?.cwd || process.cwd(),
+                call.name,
+                call.arguments as Record<string, unknown> | undefined,
+              );
+            }
           }
           return result;
         },
@@ -251,6 +311,27 @@ export function createDaemonPolicyExtension(callbacks: PolicyExtensionCallbacks 
             }
           }
           return undefined;
+        },
+        afterResponse: async (message, api, context) => {
+          if (
+            callbacks.commitTx &&
+            (message.stopReason === "stop" ||
+              message.stopReason === "length" ||
+              message.stopReason === "toolUse")
+          ) {
+            try {
+              await callbacks.commitTx(async (tx) => {
+                const counters = await tx.doc(FabricCountersDoc, api.conversationId);
+                const prev =
+                  typeof counters.turns === "number" && Number.isFinite(counters.turns)
+                    ? Math.floor(counters.turns)
+                    : 0;
+                counters.turns = prev + 1;
+              }, context);
+            } catch {
+              // Counter persistence must not fail an otherwise completed model response.
+            }
+          }
         },
       }),
     ],
