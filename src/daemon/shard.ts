@@ -307,8 +307,8 @@ export class DaemonShard {
   readonly #durableToExternal: Map<ConversationId, string>;
   readonly #interactiveUiConversations: Set<string>;
   readonly #watches = new Map<string, { conversationId: string; watch: ConversationWatch }>();
-  readonly #activeRuns = new Map<string, number>();
-  readonly #pendingRelease = new Set<string>();
+  readonly #activeRuns = new Map<string, Set<symbol>>();
+  readonly #pendingRelease = new Map<string, ConversationId>();
   readonly #meshStores = new Map<string, MeshStore>();
   readonly #workspaceCache: DaemonWorkspaceCache;
   #closed = false;
@@ -1139,104 +1139,110 @@ export class DaemonShard {
   }
 
   async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string; handled?: boolean }> {
-    return this.#run(params.conversationId, () => this.#submit(params));
-  }
-
-  async #run<T>(id: string, start: () => Promise<T>): Promise<T> {
-    this.#activeRuns.set(id, (this.#activeRuns.get(id) ?? 0) + 1);
+    const { conversation, meta } = await this.#resolveConversation(params.conversationId);
+    const finish = this.#beginRun(params.conversationId, conversation, meta.delegated);
     try {
-      return await start();
+      let submitContent = params.content;
+      if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+        const inputDecision = await this.#piBridge.emitInput(
+          conversation.id,
+          meta,
+          params.content,
+          BACKGROUND_CONTEXT,
+        );
+        if (inputDecision.action === "handled") {
+          finish(meta.kind === "agent");
+          this.#bridge.onSubmissionSettled({
+            conversationId: params.conversationId,
+            submissionId: 0,
+            status: "done",
+            text: "",
+            usage: { ...EMPTY_USAGE },
+          });
+          return { submissionId: 0, conversationId: params.conversationId, handled: true };
+        }
+        if (inputDecision.action === "transform") {
+          submitContent = inputDecision.content;
+        }
+      }
+      // Warm QuickJS WASM + 1-deep standby context while the model thinks.
+      prewarmFabricDurableKernel();
+      const submission = await conversation.submit(
+        {
+          type: "input",
+          content: submitContent as any,
+          ...(params.requestId ? { requestId: params.requestId } : {}),
+          ...(params.whenBusy ? { whenBusy: params.whenBusy } : {}),
+          ...(params.whenIdle ? { whenIdle: params.whenIdle } : {}),
+        },
+        BACKGROUND_CONTEXT,
+      );
+
+      this.#trackSubmission(params.conversationId, conversation, submission, finish, params.schema ?? meta.schema);
+      return { submissionId: Number(submission.id), conversationId: params.conversationId };
     } catch (error) {
-      await this.#finishRun(id);
+      finish(meta.kind === "agent");
       throw error;
     }
   }
 
-  async #finishRun(id: string): Promise<void> {
-    const count = this.#activeRuns.get(id) ?? 0;
-    if (count > 1) {
-      this.#activeRuns.set(id, count - 1);
-      return;
-    }
-    // Submission answers can precede afterRun hooks. Let them finish on the original session.
-    if (this.#pendingRelease.has(id)) {
-      const { conversation } = await this.#resolveConversation(id);
-      await conversation.waitForIdle(BACKGROUND_CONTEXT);
-      if ((this.#activeRuns.get(id) ?? 0) > 1) {
-        this.#activeRuns.set(id, this.#activeRuns.get(id)! - 1);
-        return;
-      }
-    }
-    this.#activeRuns.delete(id);
-    await this.#releaseIfUnwatched(id);
-  }
-
-  async #releaseIfUnwatched(id: string): Promise<void> {
-    if (!this.#pendingRelease.has(id) || this.#activeRuns.has(id) || this.#interactiveUiConversations.has(id)) return;
-    for (const entry of this.#watches.values()) if (entry.conversationId === id) return;
-    this.#pendingRelease.delete(id);
-    const durableId = this.#externalToDurable.get(id);
-    if (durableId !== undefined) await this.#piBridge?.evictConversation(durableId, { preservePolicy: true });
-  }
-
-  async #submit(params: DaemonSubmitParams) {
-    const { conversation, meta } = await this.#resolveConversation(params.conversationId);
-    if (meta.delegated || meta.kind === "agent") this.#pendingRelease.add(params.conversationId);
-    let submitContent = params.content;
-    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
-      const inputDecision = await this.#piBridge.emitInput(
-        conversation.id,
-        meta,
-        params.content,
-        BACKGROUND_CONTEXT,
-      );
-      if (inputDecision.action === "handled") {
-        await this.#finishRun(params.conversationId);
-        this.#bridge.onSubmissionSettled({
-          conversationId: params.conversationId,
-          submissionId: 0,
-          status: "done",
-          text: "",
-          usage: { ...EMPTY_USAGE },
-        });
-        return { submissionId: 0, conversationId: params.conversationId, handled: true };
-      }
-      if (inputDecision.action === "transform") {
-        submitContent = inputDecision.content;
-      }
-    }
-    // Warm QuickJS WASM + 1-deep standby context while the model thinks.
-    prewarmFabricDurableKernel();
-    const submission = await conversation.submit(
-      {
-        type: "input",
-        content: submitContent as any,
-        ...(params.requestId ? { requestId: params.requestId } : {}),
-        ...(params.whenBusy ? { whenBusy: params.whenBusy } : {}),
-        ...(params.whenIdle ? { whenIdle: params.whenIdle } : {}),
-      },
-      BACKGROUND_CONTEXT,
-    );
-
-    this.#trackSubmission(params.conversationId, conversation, submission, params.schema ?? meta.schema);
-    return { submissionId: Number(submission.id), conversationId: params.conversationId };
-  }
-
   async continueConversation(externalId: string): Promise<{ submissionId: number; conversationId: string }> {
-    return this.#run(externalId, async () => {
-      const { conversation, meta } = await this.#resolveConversation(externalId);
-      if (meta.delegated || meta.kind === "agent") this.#pendingRelease.add(externalId);
+    const { conversation, meta } = await this.#resolveConversation(externalId);
+    const finish = this.#beginRun(externalId, conversation, meta.delegated);
+    try {
+      // Warm QuickJS WASM + 1-deep standby context while the model thinks.
       prewarmFabricDurableKernel();
       const submission = await conversation.submit({ type: "continue" }, BACKGROUND_CONTEXT);
-      this.#trackSubmission(externalId, conversation, submission, meta.schema);
+      this.#trackSubmission(externalId, conversation, submission, finish, meta.schema);
       return { submissionId: Number(submission.id), conversationId: externalId };
-    });
+    } catch (error) {
+      finish(meta.kind === "agent");
+      throw error;
+    }
+  }
+
+  #releaseIfUnwatched(id: string): void {
+    const durableId = this.#pendingRelease.get(id);
+    if (durableId === undefined || this.#interactiveUiConversations.has(id)) return;
+    for (const watch of this.#watches.values()) if (watch.conversationId === id) return;
+    this.#pendingRelease.delete(id);
+    void this.#piBridge?.evictConversation(durableId, { preservePolicy: true }).catch(() => undefined);
+  }
+  // Hold the bridge through input hooks and abort notifications too: another
+  // submission can settle while either of those is still using the same state.
+  #beginRun(externalId: string, conversation: Conversation, delegated = false): (terminal: boolean) => void {
+    this.#pendingRelease.delete(externalId);
+    const runs = this.#activeRuns.get(externalId) ?? new Set<symbol>();
+    const token = Symbol();
+    runs.add(token);
+    this.#activeRuns.set(externalId, runs);
+    return (terminal) => {
+      if (!runs.delete(token) || runs.size) return;
+      if ((!terminal && !delegated) || !this.#piBridge) {
+        this.#activeRuns.delete(externalId);
+        return;
+      }
+      // Submission.wait resolves before afterRun. Let the final hooks persist
+      // their entries without making the answer wait for follow-up work.
+      const release = () => {
+        if (this.#activeRuns.get(externalId) !== runs || runs.size) return false;
+        return this.#activeRuns.delete(externalId);
+      };
+      void conversation.waitForIdle(BACKGROUND_CONTEXT)
+        .then(() => {
+          if (!release()) return;
+          this.#pendingRelease.set(externalId, conversation.id);
+          this.#releaseIfUnwatched(externalId);
+        }, release)
+        .catch(() => undefined);
+    };
   }
 
   #trackSubmission(
     externalId: string,
     conversation: Conversation,
     submission: Submission,
+    finish: (terminal: boolean) => void,
     schema?: Record<string, unknown>,
   ): void {
     void this.getConversationSummary(externalId)
@@ -1287,13 +1293,13 @@ export class DaemonShard {
             : summary.kind === "session" || summary.kind === "actor"
               ? "idle"
               : "completed";
+        finish(terminalStatus !== "idle");
         this.#bridge.onConversationUpdated({
           ...summary,
           status: terminalStatus,
           usage,
           ...(error ? { lastError: error } : {}),
         });
-        await this.#finishRun(externalId);
         this.#bridge.onSubmissionSettled({
           conversationId: externalId,
           submissionId: Number(submission.id),
@@ -1306,8 +1312,8 @@ export class DaemonShard {
           usage,
         });
       })
-      .catch(async (caught) => {
-        await this.#finishRun(externalId);
+      .catch((caught) => {
+        finish(true);
         const error = caught instanceof Error ? caught.message : String(caught);
         this.#bridge.onSubmissionSettled({
           conversationId: externalId,
@@ -1321,12 +1327,17 @@ export class DaemonShard {
 
   async abort(externalId: string): Promise<void> {
     const { conversation, meta } = await this.#resolveConversation(externalId);
-    await conversation.abort(BACKGROUND_CONTEXT);
-    if (this.#piBridge && meta.piExtensionsEnabled !== false) {
-      await this.#piBridge.notifyRunAborted(conversation.id, meta, BACKGROUND_CONTEXT).catch(() => undefined);
+    const finish = this.#beginRun(externalId, conversation, meta.delegated);
+    try {
+      await conversation.abort(BACKGROUND_CONTEXT);
+      if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+        await this.#piBridge.notifyRunAborted(conversation.id, meta, BACKGROUND_CONTEXT).catch(() => undefined);
+      }
+      const summary = await this.getConversationSummary(externalId);
+      this.#bridge.onConversationUpdated({ ...summary, status: "stopped" });
+    } finally {
+      finish(true);
     }
-    const summary = await this.getConversationSummary(externalId);
-    this.#bridge.onConversationUpdated({ ...summary, status: "stopped" });
   }
 
   async configure(params: DaemonConfigureParams): Promise<DaemonConversationSummary> {
@@ -1549,7 +1560,7 @@ export class DaemonShard {
       }
     });
     void watch.closed.then((end) => {
-      if (this.#watches.delete(subscriptionId)) void this.#releaseIfUnwatched(params.conversationId);
+      if (this.#watches.delete(subscriptionId)) this.#releaseIfUnwatched(params.conversationId);
       callbacks.onEnd(end.kind, "error" in end ? String(end.error) : undefined);
     });
   }
@@ -1559,7 +1570,7 @@ export class DaemonShard {
     if (!entry) return;
     this.#watches.delete(subscriptionId);
     await entry.watch.stop().catch(() => undefined);
-    await this.#releaseIfUnwatched(entry.conversationId);
+    this.#releaseIfUnwatched(entry.conversationId);
   }
 
   async answerApproval(params: DaemonAnswerApprovalParams): Promise<string> {
@@ -1732,7 +1743,7 @@ export class DaemonShard {
     if (active) this.#interactiveUiConversations.add(externalId);
     else {
       this.#interactiveUiConversations.delete(externalId);
-      void this.#releaseIfUnwatched(externalId);
+      this.#releaseIfUnwatched(externalId);
     }
   }
 
