@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { readOnlyToolsFromCaptureRisks, type FabricWritePolicy } from "../agents/child-env.js";
 import { loadFabricConfig } from "../config.js";
 import { FabricDaemonClient, type DaemonClientOptions } from "../daemon/client.js";
 import {
+  computeDaemonBuildHash,
   resolveDaemonPaths,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
@@ -53,8 +54,91 @@ export interface JsonRpcResponse {
   error?: { code: number; message: string; data?: unknown };
 }
 
+/** Re-resolve the original launcher, not import.meta.url (pinned by Node at startup). */
+export function createDelegateRouter(options: DaemonClientOptions, launcher = process.env.PI_FABRIC_LAUNCHER ?? process.argv[1]) {
+  const pinned = options.runtimeDir || options.stateDir || options.buildHash ||
+    process.env.PI_FABRIC_DAEMON_DIR || process.env.PI_FABRIC_DAEMON_STATE_DIR;
+  const retired = new Map<string, DaemonClientOptions>();
+  const clients = new Set<FabricDaemonClient>();
+  let current = options;
+  let installed: string | undefined;
+  let refreshing: Promise<void> | undefined;
+  let closed = false;
+
+  function resolveInstalled() {
+    if (pinned || !launcher) return;
+    const file = fs.realpathSync(launcher);
+    if (file === installed) return;
+    const bootstrapEntry = path.resolve(path.dirname(file), "../daemon/bootstrap.js");
+    if (!fs.existsSync(bootstrapEntry)) {
+      if (installed) throw new Error("Installed Fabric daemon bootstrap not found");
+      return;
+    }
+    const buildHash = computeDaemonBuildHash(pathToFileURL(file).href);
+    if (current.buildHash && current.buildHash !== buildHash) retired.set(current.buildHash, current);
+    retired.delete(buildHash);
+    current = { ...options, buildHash, bootstrapEntry };
+    installed = file;
+  }
+
+  async function drain() {
+    for (const [hash, target] of retired) {
+      if (closed) return;
+      const client = await FabricDaemonClient.connectExisting(target);
+      if (!client) continue;
+      try {
+        if (target !== retired.get(hash) || closed) continue;
+        const result = await client.call<{ draining: boolean }>("drain");
+        if (!result.draining) process.stderr.write(`delegate-mcp drain ${hash}: ${sanitizeLine(JSON.stringify(result), 1000)}\n`);
+      } finally { client.close(); }
+    }
+  }
+
+  async function refresh() {
+    resolveInstalled();
+    return refreshing ??= drain().finally(() => { refreshing = undefined; });
+  }
+
+  resolveInstalled();
+  return {
+    refresh,
+    async getClient(runId?: string) {
+      resolveInstalled();
+      let target = current;
+      if (runId && retired.size) {
+        const { DatabaseSync } = await import("node:sqlite");
+        for (const generation of retired.values()) {
+          const { indexDbPath } = resolveDaemonPaths(generation);
+          if (!fs.existsSync(indexDbPath)) continue;
+          const db = new DatabaseSync(indexDbPath, { readOnly: true });
+          try {
+            if (db.prepare("SELECT 1 FROM conversations WHERE id = ?").get(runId)) {
+              target = { ...generation, ...(current.bootstrapEntry ? { bootstrapEntry: current.bootstrapEntry } : {}) };
+              break;
+            }
+          } finally { db.close(); }
+        }
+      }
+      // A request owns its connection through create + submit or wait + get. Never replay writes.
+      const client = await FabricDaemonClient.ensureConnected(target);
+      clients.add(client);
+      return client;
+    },
+    releaseClient(client: FabricDaemonClient) {
+      clients.delete(client);
+      client.close();
+    },
+    close() {
+      closed = true;
+      for (const client of clients) client.close();
+      clients.clear();
+    },
+  };
+}
+
 export interface DelegateMcpOptions {
-  getClient: () => Promise<FabricDaemonClient>;
+  getClient: (runId?: string) => Promise<FabricDaemonClient>;
+  releaseClient?: (client: FabricDaemonClient) => void;
   defaultCwd?: string;
   agentDir?: string;
   version?: string;
@@ -383,6 +467,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
     const args = rawArgs === undefined ? {} : rawArgs;
     if (!isRecord(args)) return toolError("arguments must be a JSON object");
 
+    let client: FabricDaemonClient | undefined;
     try {
       switch (name) {
         case "start": {
@@ -390,7 +475,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
           if (!taskRaw || !taskRaw.trim()) throw new Error("task must be a non-empty string");
 
           const existingRunId = parseOptionalSingleLine(args.runId, "runId");
-          const client = await options.getClient();
+          client = await options.getClient(existingRunId);
 
           if (existingRunId) {
             const summary = await client.getConversation(existingRunId);
@@ -452,6 +537,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
 
           const createParams: DaemonCreateConversationParams = {
             kind: "session",
+            delegated: true,
             cwd,
             name: runName,
             fullCodeMode,
@@ -483,7 +569,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
 
         case "status": {
           const runId = parseOptionalSingleLine(args.runId, "runId");
-          const client = await options.getClient();
+          client = await options.getClient(runId);
           if (runId) {
             const summary = await client.getConversation(runId);
             return toolOk(formatConversation(summary));
@@ -507,7 +593,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
           const runId = assertSingleLineToken(args.runId, "runId");
           const timeoutMs =
             parseOptionalInt(args.timeoutMs, "timeoutMs", MIN_WAIT_MS, MAX_WAIT_MS) ?? DEFAULT_WAIT_MS;
-          const client = await options.getClient();
+          client = await options.getClient(runId);
           if (callerSignal.aborted) throw new RequestAbortedError();
 
           try {
@@ -540,7 +626,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
 
         case "cancel": {
           const runId = assertSingleLineToken(args.runId, "runId");
-          const client = await options.getClient();
+          client = await options.getClient(runId);
           const res = await client.abort(runId);
           const summary = await client.getConversation(runId).catch(() => undefined);
           return toolOk({
@@ -553,7 +639,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
         case "inspect": {
           const runId = assertSingleLineToken(args.runId, "runId");
           const limit = parseOptionalInt(args.limit, "limit", 1, MAX_INSPECT_LIMIT) ?? DEFAULT_INSPECT_LIMIT;
-          const client = await options.getClient();
+          client = await options.getClient(runId);
           const summary = await client.getConversation(runId);
           const page = await client.entries({
             conversationId: runId,
@@ -584,6 +670,8 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
     } catch (error) {
       if (error instanceof RequestAbortedError || callerSignal.aborted) throw new RequestAbortedError();
       return toolError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (client) options.releaseClient?.(client);
     }
   }
 
@@ -728,24 +816,11 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
   // Strip Herdr/HC context before connecting or auto-starting the shared daemon.
   stripHerdrEnvironment(process.env);
 
-  let client: FabricDaemonClient | undefined;
-  let connecting: Promise<FabricDaemonClient> | undefined;
-  const getClient = async (): Promise<FabricDaemonClient> => {
-    if (client && !client.closed) return client;
-    if (!connecting) {
-      connecting = FabricDaemonClient.ensureConnected(parsed.daemonOptions)
-        .then((connected: FabricDaemonClient) => {
-          client = connected;
-          connecting = undefined;
-          return connected;
-        })
-        .catch((error: unknown) => {
-          connecting = undefined;
-          throw error;
-        });
-    }
-    return await connecting;
-  };
+  const router = createDelegateRouter(parsed.daemonOptions);
+  const refresh = setInterval(() => void router.refresh().catch((error) => {
+    process.stderr.write(`delegate-mcp upgrade: ${sanitizeLine(String(error), 300)}\n`);
+  }), 5000);
+  refresh.unref();
 
   const shutdown = new AbortController();
   let outputClosed = false;
@@ -758,7 +833,7 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
   process.stdout.on("close", onStdoutBroken);
 
   const handleMessage = createDelegateMcpHandler({
-    getClient,
+    ...router,
     defaultCwd: process.cwd(),
     ...(parsed.daemonOptions.agentDir ? { agentDir: parsed.daemonOptions.agentDir } : {}),
     signal: shutdown.signal,
@@ -845,6 +920,7 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
   process.off("SIGTERM", onSignal);
   process.stdout.off("error", onStdoutBroken);
   process.stdout.off("close", onStdoutBroken);
-  client?.close();
+  clearInterval(refresh);
+  router.close();
   return 0;
 }
