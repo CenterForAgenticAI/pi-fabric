@@ -12,9 +12,9 @@ import { MeshStore, type MeshIdentity } from "../src/mesh/store.js";
 import { DECISION_PREFIX, DECISIONS_TOPIC, DecisionStore, type DecisionRecord } from "../src/decisions/store.js";
 import { DecisionChangeFeed, type DecisionFeedMesh } from "../src/decisions/changes.js";
 import { DecisionsProvider } from "../src/providers/decisions-provider.js";
+import { FabricQuestionRenderers } from "../src/core/question-renderers.js";
 import {
   FABRIC_DECISION_ANSWER_EVENT,
-  FabricQuestionRenderers,
   FABRIC_DECISIONS_CHANGED_EVENT,
   readFabricDecisionAnswerRequestV1,
   type FabricDecisionAnswerResultV1,
