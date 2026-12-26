@@ -211,6 +211,15 @@ function copyWithExecBit(src, dst, isExe) {
   }
 }
 
+function stageNativeBinary(cachedBin, outBin, target) {
+  copyWithExecBit(cachedBin, outBin, Boolean(target.ext));
+  if (target.ext) return;
+  // macOS derives the process name from the executable, not argv[0] or a symlink.
+  const ttyDir = join(binOutDir, target.id);
+  mkdirSync(ttyDir, { recursive: true });
+  copyWithExecBit(cachedBin, join(ttyDir, "pi"), false);
+}
+
 if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
   const compilerTag = `cargo:${rustcVersion || "rustc"}+portable:${cargoPortableVersion}`;
   const cacheKey = createHash("sha256")
@@ -259,7 +268,7 @@ if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
       copyWithExecBit(targetArtifact, cachedBin, Boolean(target.ext));
     }
 
-    copyWithExecBit(cachedBin, outBin, Boolean(target.ext));
+    stageNativeBinary(cachedBin, outBin, target);
     built.push(`${target.id} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`);
   }
 
@@ -301,7 +310,7 @@ if (cargoBin && cargoPortableBin && cargoPortableVersion && !hostOnly) {
       copyWithExecBit(artifact, cachedBin, Boolean(host.ext));
     }
 
-    copyWithExecBit(cachedBin, outBin, Boolean(host.ext));
+    stageNativeBinary(cachedBin, outBin, host);
     console.log(
       `native binary ready (${rustcVersion || "cargo"} host-only, hash ${buildHash}): ${host.id} (${(statSync(outBin).size / 1024).toFixed(1)} KiB)`,
     );
