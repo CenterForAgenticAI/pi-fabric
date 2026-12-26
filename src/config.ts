@@ -354,6 +354,8 @@ export interface FabricAgentConfig {
   maxTokensPerChild: number;
   /** Turns one child may take before it is stopped (0 disables). */
   maxTurnsPerChild: number;
+  /** Highest per-request `maxTurns` a caller may set on one child, even above agents.maxTurnsPerChild. */
+  maxTurnsPerChildCeiling: number;
   /** Write usage-only pi-format session files per agent run for external trackers. */
   sessionExport: boolean;
   /** Export store root override; PI_FABRIC_AGENT_DIR wins. Empty = ~/.pi-fabric/agent. */
@@ -496,6 +498,14 @@ interface FabricRepairsConfig {
   enabled: boolean;
 }
 
+interface FabricDecisionsConfig {
+  /**
+   * Sources (extension names) whose decision requests may name a supervisor
+   * participant to hold the decision before the user. Default none.
+   */
+  supervisorSources: string[];
+}
+
 interface FabricEntropyConfig {
   compile: boolean;
 }
@@ -613,6 +623,7 @@ export interface FabricConfig {
   jev: FabricJevConfig;
   entropy: FabricEntropyConfig;
   repairs: FabricRepairsConfig;
+  decisions: FabricDecisionsConfig;
   trace: FabricTraceConfig;
   schema: FabricSchemaConfig;
   speculation: FabricSpeculationConfig;
@@ -720,6 +731,7 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
     budgetUsd: 0,
     maxTokensPerChild: 0,
     maxTurnsPerChild: 0,
+    maxTurnsPerChildCeiling: 1_000,
     sessionExport: true,
     sessionExportDir: "",
     modelAdmission: "strict",
@@ -816,6 +828,9 @@ export const DEFAULT_FABRIC_CONFIG: FabricConfig = {
   },
   repairs: {
     enabled: true,
+  },
+  decisions: {
+    supervisorSources: [],
   },
   trace: {
     assessment: false,
@@ -970,6 +985,14 @@ const humanWaitRefsValue = (value: unknown): string[] =>
         .filter((ref) => ref.length > 0 && ref.length <= 512))].slice(0, 256)
     : [...DEFAULT_FABRIC_CONFIG.executor.humanWaitRefs];
 
+const supervisorSourcesValue = (value: unknown): string[] =>
+  Array.isArray(value)
+    ? [...new Set(value
+        .filter((source): source is string => typeof source === "string")
+        .map((source) => source.trim())
+        .filter((source) => source.length > 0 && source.length <= 64))].slice(0, 64)
+    : [...DEFAULT_FABRIC_CONFIG.decisions.supervisorSources];
+
 const objectValue = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -1119,6 +1142,7 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
   const memorySources = memorySourcesValue(memory.sources);
   const entropy = objectValue(input.entropy);
   const repairs = objectValue(input.repairs);
+  const decisions = objectValue(input.decisions);
   const trace = objectValue(input.trace);
   const modelsSection = objectValue(input.models);
   const schema = objectValue(input.schema);
@@ -1495,6 +1519,12 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
         0,
         1_000_000,
       ),
+      maxTurnsPerChildCeiling: boundedInteger(
+        agents.maxTurnsPerChildCeiling,
+        DEFAULT_FABRIC_CONFIG.agents.maxTurnsPerChildCeiling,
+        1,
+        1_000_000,
+      ),
       sessionExport: booleanValue(
         agents.sessionExport,
         DEFAULT_FABRIC_CONFIG.agents.sessionExport,
@@ -1796,6 +1826,9 @@ export const normalizeFabricConfig = (input: Record<string, unknown>): FabricCon
     },
     repairs: {
       enabled: booleanValue(repairs.enabled, DEFAULT_FABRIC_CONFIG.repairs.enabled),
+    },
+    decisions: {
+      supervisorSources: supervisorSourcesValue(decisions.supervisorSources),
     },
     trace: {
       assessment: booleanValue(trace.assessment, DEFAULT_FABRIC_CONFIG.trace.assessment),
