@@ -88,8 +88,12 @@ POSIX `exec` launcher (`dist/cli/pi-fabric`), so interactive windows keep **zero
 Node.js process** on the client side (~`97.4 KiB` PSS on Linux / ~`1.67 MiB` RSS
 on macOS). The proxy connects over an auto-detected **Binary v2 (`PFU2`)**
 `AF_UNIX` wire protocol to a lazily sharded **Interactive UI Host Daemon** pool
-(`src/cli/host/`, defaulting to 1 warm shard up to 256 windows and spilling
-lazily across up to 8 shards via `REDIRECT`). Inside each UI host shard, every
+(`src/cli/host/`). By default a host redirects new windows after six windows or
+when V8 uses at least 60% of its heap limit. Up to 32 hosts start on demand.
+The window count is a soft limit on the last host. If that host is also under
+memory pressure, new windows get an error suggesting `--isolated`. Reattaching
+a detached window still uses its original host. This check does not move existing
+windows or prevent their memory use from growing. Inside each UI host shard, every
 window runs Pi's native `InteractiveMode` over a virtual `SocketTerminal` backed
 by per-session `pi-durable` SQLite WAL storage (`<agentDir>/durable-sessions/`),
 sharing V8, `@earendil-works/pi-coding-agent`, `ModelRuntime`, and the warm Pi
@@ -108,8 +112,8 @@ without importing `@earendil-works/pi-coding-agent` for headless/daemon modes.
 | Environment variable | Default | Description |
 | --- | --- | --- |
 | `PI_FABRIC_SHARED_HOST` | `1` | Set `0` / `false` to disable the shared UI host and run interactive Pi in-process (`--isolated`). |
-| `PI_FABRIC_UI_HOST_SHARDS` | `8` | Max lazy UI host shards (`1..64`). Shard 0 handles normal usage; shards `1..N-1` boot lazily on overflow. |
-| `PI_FABRIC_UI_HOST_MAX_WINDOWS` | `256` | Soft window capacity per UI host shard before spilling new attaches to the next shard via `REDIRECT`. |
+| `PI_FABRIC_UI_HOST_SHARDS` | `32` | Max lazy UI host shards (`1..64`). Shard 0 handles normal usage; shards `1..N-1` boot lazily on overflow. |
+| `PI_FABRIC_UI_HOST_MAX_WINDOWS` | `6` | Soft window capacity per UI host shard before spilling new attaches to the next shard via `REDIRECT`. |
 | `PI_FABRIC_UI_HOST_IDLE_MS` | `600000` | Idle auto-exit delay (ms) after the last window closes (`0` disables). |
 | `PI_FABRIC_UI_HOST_DIR` | auto | Override the base runtime directory (`pf-ui-<uid>-<agentHash>-<buildTag>` under `os.tmpdir()` or `/tmp` to stay under macOS's 104-byte `sun_path` limit). |
 
