@@ -349,7 +349,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     return fs.existsSync(built) ? built : undefined;
   }
 
-  it("handles attach, 512 KiB streaming, redirect, external editor, and exit", async () => {
+  it.each(["current", "retired", "old build", "vacant"])("handles attach, streaming, redirect, editor and exit with a %s first shard", async (state) => {
     const nativeBin = resolveCompiledNativeBinary();
     if (!nativeBin) return;
     const tempDir = makeTempDir("pf-native-tty-");
@@ -371,6 +371,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     const token0 = "a".repeat(64);
     const token1 = "b".repeat(64);
 
+    let firstShardAttaches = 0;
     // Mock shard 0: authenticates binary v2, then immediately redirects to shard 1.
     const srv0 = net.createServer((socket) => {
       let magicChecked = false;
@@ -387,6 +388,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
             expect(msg.token).toBe(token0);
             socket.write(encodeBinaryHostMessage({ type: "auth_ok", pid: process.pid, buildHash, startedAt: 0 }));
           } else if (msg.type === "attach") {
+            firstShardAttaches++;
             socket.write(encodeBinaryHostMessage({ type: "redirect", shardIndex: 1 }));
           }
         }
@@ -396,10 +398,11 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv0.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token0}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
+      `v=1\nbuild=${state === "old build" ? "previous" : buildHash}\nretired=${Number(state === "retired")}\npid=${process.pid}\ntoken=${token0}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
       { mode: 0o600 },
     );
 
+    if (state === "vacant") fs.unlinkSync(paths0.ownerEnvPath);
     // Mock shard 1: verifies attach, enables raw_mode, streams 512 KiB burst, tests open_editor, receives stdin, exits cleanly.
     const receivedInputs: string[] = [];
     let editorResultSeen: Extract<ClientToHostMessage, { type: "editor_result" }> | undefined;
@@ -464,7 +467,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv1.close(() => resolve())));
     fs.writeFileSync(
       paths1.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token1}\nsocket=${paths1.socketPath}\nshard=1\nwindows=0\nmax_windows=2\n`,
+      `v=1\nbuild=${buildHash}\npid=${process.pid}\ntoken=${token1}\nsocket=${paths1.socketPath}\nshard=1\nwindows=0\nmax_windows=2\n`,
       { mode: 0o600 },
     );
 
@@ -503,6 +506,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
       });
     });
 
+    expect(firstShardAttaches).toBe(state === "current" ? 1 : 0);
     expect(stderrText).toBe("");
     expect(exitCode).toBe(0);
     expect(stdoutBytes).toBeGreaterThanOrEqual(512 * 1024);
@@ -562,7 +566,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=4\n`,
+      `v=1\nbuild=${buildHash}\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=4\n`,
       { mode: 0o600 },
     );
 
@@ -683,7 +687,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
+      `v=1\nbuild=${buildHash}\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
       { mode: 0o600 },
     );
 

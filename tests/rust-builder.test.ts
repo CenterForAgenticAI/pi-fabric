@@ -8,6 +8,27 @@ import { describe, expect, it } from "vitest";
 const script = fileURLToPath(new URL("../scripts/build-native-proxy.mjs", import.meta.url));
 
 describe("Rust builder", () => {
+  it("changes the UI host identity for a shared chunk upgrade with the same server entry", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-stamp-"));
+    try {
+      const host = path.join(dir, "cli", "host");
+      fs.mkdirSync(host, { recursive: true });
+      fs.writeFileSync(path.join(host, "server.js"), 'import "../../shared.js";');
+      const build = (source: string) => {
+        fs.writeFileSync(path.join(dir, "shared.js"), source);
+        const result = spawnSync(process.execPath, [script, "--outdir", dir, "--host-only"], {
+          env: { PATH: dir, HOME: dir, SystemRoot: process.env.SystemRoot }, encoding: "utf8",
+        });
+        expect(result.status, result.stderr).toBe(0);
+        return fs.readFileSync(path.join(host, "build-hash.txt"), "utf8").trim();
+      };
+      const first = build("export const n = 1;");
+      expect(build("export const n = 1;")).toBe(first);
+      expect(build("export const n = 2;")).not.toBe(first);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
   function withoutToolchain(...args: string[]) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fabric-rust-builder-"));
     try {

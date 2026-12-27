@@ -117,6 +117,8 @@ pub fn reexec<R: Read>(reader: &mut R, len: usize) -> i32 {
 
 pub struct HostOwnerInfo {
     pub version: i32,
+    pub build_hash: String,
+    pub retired: bool,
     pub pid: u32,
     pub shard: i32,
     pub windows: i32,
@@ -363,6 +365,8 @@ fn should_use_node_fallback(args: &[String]) -> bool {
         }
         if has_flag_prefix(arg, "--isolated")
             || has_flag_prefix(arg, "--thin-tui")
+            // The window may belong to another build. Node locates its exact owner.
+            || has_flag_prefix(arg, "--attach-ui")
             || has_flag_prefix(arg, "--compat-pi")
             || has_flag_prefix(arg, "--list-models")
             || has_flag_prefix(arg, "--export")
@@ -401,24 +405,6 @@ pub fn format_shard_dir(base_runtime_dir: &Path, shard_index: i32) -> PathBuf {
     }
 }
 
-fn parse_window_shard_index(window_id: Option<&str>) -> i32 {
-    let Some(wid) = window_id else {
-        return -1;
-    };
-    let Some(rest) = wid.strip_prefix('s') else {
-        return -1;
-    };
-    let Some((digits, _)) = rest.split_once('-') else {
-        return -1;
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return -1;
-    }
-    match digits.parse::<i32>() {
-        Ok(v) if (0..PFU2_MAX_SHARDS_CAP).contains(&v) => v,
-        _ => -1,
-    }
-}
 
 fn parse_env_int(name: &str, fallback: i32, min_v: i32, max_v: i32) -> i32 {
     let Ok(raw) = std::env::var(name) else {
@@ -437,6 +423,8 @@ pub fn read_live_owner_env(shard_dir: &Path) -> Option<HostOwnerInfo> {
     let content = fs::read_to_string(shard_dir.join("owner.env")).ok()?;
     let mut info = HostOwnerInfo {
         version: 0,
+        build_hash: String::new(),
+        retired: false,
         pid: 0,
         shard: 0,
         windows: 0,
@@ -451,6 +439,8 @@ pub fn read_live_owner_env(shard_dir: &Path) -> Option<HostOwnerInfo> {
         };
         match k {
             "v" => info.version = v.parse().unwrap_or(0),
+            "build" => info.build_hash = v.to_string(),
+            "retired" => info.retired = v != "0",
             "pid" => info.pid = v.parse().unwrap_or(0),
             "shard" => info.shard = v.parse().unwrap_or(0),
             "windows" => info.windows = v.parse().unwrap_or(0),
@@ -469,22 +459,35 @@ pub fn read_live_owner_env(shard_dir: &Path) -> Option<HostOwnerInfo> {
     Some(info)
 }
 
-fn select_initial_shard(base_runtime_dir: &Path, max_shards: i32, max_windows: i32) -> i32 {
-    for i in 0..max_shards {
+fn select_initial_shard(
+    base_runtime_dir: &Path,
+    build_hash: &str,
+    max_shards: i32,
+    max_windows: i32,
+) -> i32 {
+    let mut active = 0;
+    let mut vacant = None;
+    for i in 0..PFU2_MAX_SHARDS_CAP {
         let shard_dir = format_shard_dir(base_runtime_dir, i);
         let Some(owner) = read_live_owner_env(&shard_dir) else {
-            return i;
+            // A replacement can outlive the retired host in a lower slot.
+            vacant.get_or_insert(i);
+            continue;
         };
+        if owner.retired || owner.build_hash != build_hash {
+            continue;
+        }
+        active += 1;
         let cap = if owner.max_windows > 0 {
             owner.max_windows
         } else {
             max_windows
         };
-        if owner.windows < cap || i == max_shards - 1 {
+        if owner.windows < cap || active >= max_shards {
             return i;
         }
     }
-    0
+    vacant.unwrap_or(PFU2_MAX_SHARDS_CAP)
 }
 
 pub fn authenticate_binary_v2<S: Read + Write>(stream: &mut S, token: &str) -> io::Result<()> {
@@ -524,8 +527,18 @@ pub fn ensure_connected_shard(
     max_shards: i32,
     max_windows: i32,
 ) -> Option<platform::HostStream> {
+    // A retirement redirect points at the old slot. Advance past incompatible
+    // owners even when only one active shard is configured.
+    let eligible = |owner: &HostOwnerInfo| !owner.retired && owner.build_hash == build_hash;
+    let shard_index = (shard_index..PFU2_MAX_SHARDS_CAP).find(|&i| {
+        read_live_owner_env(&format_shard_dir(base_runtime_dir, i)).is_none_or(|o| eligible(&o))
+    })?;
     let shard_dir = format_shard_dir(base_runtime_dir, shard_index);
-    if let Some(s) = platform::try_connect_existing_shard(&shard_dir) {
+    let connect = || {
+        let owner = read_live_owner_env(&shard_dir).filter(eligible)?;
+        platform::connect_owner(&owner)
+    };
+    if let Some(s) = connect() {
         return Some(s);
     }
 
@@ -539,7 +552,7 @@ pub fn ensure_connected_shard(
     let mut child_exited = false;
 
     while Instant::now() < deadline {
-        if let Some(s) = platform::try_connect_existing_shard(&shard_dir) {
+        if let Some(s) = connect() {
             return Some(s);
         }
         if child_exited {
@@ -568,9 +581,11 @@ pub fn ensure_connected_shard(
                 let _ = writeln!(lock_file, "pid={}", std::process::id());
                 drop(lock_file);
 
-                if let Some(s) = platform::try_connect_existing_shard(&shard_dir) {
+                // Recheck the same owner we authenticate. Never spawn over a
+                // live, incompatible owner that won the race for this slot.
+                if let Some(owner) = read_live_owner_env(&shard_dir) {
                     let _ = fs::remove_file(&lock_path);
-                    return Some(s);
+                    return eligible(&owner).then(|| platform::connect_owner(&owner)).flatten();
                 }
 
                 let spawn_res = platform::spawn_detached_host(
@@ -591,7 +606,7 @@ pub fn ensure_connected_shard(
                 launched = true;
 
                 while Instant::now() < deadline {
-                    if let Some(s) = platform::try_connect_existing_shard(&shard_dir) {
+                    if let Some(s) = connect() {
                         let _ = fs::remove_file(&lock_path);
                         return Some(s);
                     }
@@ -607,7 +622,7 @@ pub fn ensure_connected_shard(
         std::thread::sleep(Duration::from_millis(30));
     }
 
-    platform::try_connect_existing_shard(&shard_dir)
+    connect()
 }
 
 /* ============================================================================
@@ -903,9 +918,8 @@ pub fn run() -> i32 {
         Err(_) => return exec_node_fallback(&dist_dir, &args),
     };
 
-    // Extract --agent-dir and --attach-ui flags (before --).
+    // Extract --agent-dir before the argument separator.
     let mut raw_agent_dir: Option<String> = None;
-    let mut attach_window_id: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         let arg = &args[i];
@@ -918,12 +932,6 @@ pub fn run() -> i32 {
             continue;
         } else if let Some(v) = arg.strip_prefix("--agent-dir=") {
             raw_agent_dir = Some(v.to_string());
-        } else if arg == "--attach-ui" && i + 1 < args.len() {
-            attach_window_id = Some(args[i + 1].clone());
-            i += 2;
-            continue;
-        } else if let Some(v) = arg.strip_prefix("--attach-ui=") {
-            attach_window_id = Some(v.to_string());
         }
         i += 1;
     }
@@ -978,12 +986,7 @@ pub fn run() -> i32 {
         1,
         100_000,
     );
-    let pinned_shard = parse_window_shard_index(attach_window_id.as_deref());
-    let target_shard = if pinned_shard >= 0 {
-        pinned_shard
-    } else {
-        select_initial_shard(&base_runtime_dir, max_shards, max_windows)
-    };
+    let target_shard = select_initial_shard(&base_runtime_dir, &build_hash, max_shards, max_windows);
 
     let Some(stream) = ensure_connected_shard(
         &dist_dir,
@@ -1016,7 +1019,7 @@ pub fn run() -> i32 {
         max_shards,
         max_windows,
         &args,
-        attach_window_id.as_deref(),
+        None,
         resume_token.as_deref(),
     ) {
         Some(code) => code,

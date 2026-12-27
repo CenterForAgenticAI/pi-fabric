@@ -19,6 +19,7 @@ import {
   INTERACTIVE_HOST_PROTOCOL_VERSION,
   parseWindowShardIndex,
   resolveInteractiveHostBootstrap,
+  INTERACTIVE_HOST_SHARD_LIMIT,
   resolveInteractiveHostMaxShards,
   resolveInteractiveHostMaxWindows,
   resolveInteractiveHostPaths,
@@ -268,7 +269,7 @@ export class InteractiveHostClient {
     socket.on("error", (error) => this.#failAll(error));
   }
 
-  static async connectExisting(options: InteractiveHostClientOptions = {}): Promise<InteractiveHostClient | undefined> {
+  static async connectExisting(options: InteractiveHostClientOptions = {}, forNewWindow = false): Promise<InteractiveHostClient | undefined> {
     const paths = resolveInteractiveHostPaths({
       ...(options.agentDir ? { agentDir: options.agentDir } : {}),
       ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
@@ -277,6 +278,10 @@ export class InteractiveHostClient {
     });
     const owner = readLiveInteractiveHostOwner(paths);
     if (!owner) return undefined;
+    if (forNewWindow && (owner.retired || owner.buildHash !== paths.buildHash)) {
+      // Another launcher won the start lock, or the host retired since selection.
+      return InteractiveHostClient.ensureConnected(options);
+    }
     try {
       return await InteractiveHostClient.#connectWithOwner(
         paths,
@@ -365,8 +370,33 @@ export class InteractiveHostClient {
     return results;
   }
 
+  /** Shard numbers repeat across builds. Never spawn a daemon for a reattach. */
+  static async connectDetached(windowId: string, options: InteractiveHostClientOptions = {}): Promise<InteractiveHostClient | undefined> {
+    const shardIndex = parseWindowShardIndex(windowId);
+    if (shardIndex === undefined) return undefined;
+    const matches = async (client: InteractiveHostClient) => {
+      try {
+        return (await client.status()).windows.some((win) => !win.attached && win.windowId === windowId);
+      } catch {
+        return false;
+      }
+    };
+    const primary = await InteractiveHostClient.connectExisting({ ...options, shardIndex });
+    if (primary && primary.owner.agentDir === primary.paths.agentDir && await matches(primary)) return primary;
+    primary?.close();
+    if (options.runtimeDir) return undefined;
+    const others = await InteractiveHostClient.connectOtherBuilds(options);
+    let found: InteractiveHostClient | undefined;
+    for (const { client } of others) {
+      if (!found && client.owner.agentDir === client.paths.agentDir && await matches(client)) found = client;
+      else client.close();
+    }
+    return found;
+  }
+
   static async connectAllExisting(options: InteractiveHostClientOptions = {}): Promise<InteractiveHostClient[]> {
-    const maxShards = resolveInteractiveHostMaxShards(options.maxShards);
+    // Retired hosts and their replacements can outlive the configured active pool.
+    const maxShards = INTERACTIVE_HOST_SHARD_LIMIT;
     const results: InteractiveHostClient[] = [];
     for (let shardIndex = 0; shardIndex < maxShards; shardIndex++) {
       const client = await InteractiveHostClient.connectExisting({ ...options, shardIndex });
@@ -380,29 +410,33 @@ export class InteractiveHostClient {
    * unstarted shard if all live shards are full, falling back to the last shard.
    */
   static selectShardIndex(options: InteractiveHostClientOptions = {}): number {
-    if (options.shardIndex !== undefined) return options.shardIndex;
     const maxShards = resolveInteractiveHostMaxShards(options.maxShards);
     const defaultMaxWindows = resolveInteractiveHostMaxWindows(options.maxWindows);
-    for (let shardIndex = 0; shardIndex < maxShards; shardIndex++) {
-      const paths = resolveInteractiveHostPaths({
-        ...(options.agentDir ? { agentDir: options.agentDir } : {}),
-        ...(options.runtimeDir ? { runtimeDir: options.runtimeDir } : {}),
-        ...(options.buildHash ? { buildHash: options.buildHash } : {}),
-        shardIndex,
-      });
-      const owner = readLiveInteractiveHostOwner(paths);
-      if (!owner) return shardIndex;
+    // A retired host can exit before its replacement. Prefer the live pool
+    // across gaps; remember the first free slot only for a new process.
+    const buildHash = options.buildHash ?? resolveInteractiveHostPaths(options).buildHash;
+    let vacant: number | undefined;
+    let active = 0;
+    for (let shardIndex = options.shardIndex ?? 0; shardIndex < INTERACTIVE_HOST_SHARD_LIMIT; shardIndex++) {
+      const paths = resolveInteractiveHostPaths({ ...options, buildHash, shardIndex });
+      const owner = fs.existsSync(paths.ownerPath) ? readLiveInteractiveHostOwner(paths) : undefined;
+      if (!owner) {
+        vacant ??= shardIndex;
+        continue;
+      }
+      if (owner.retired || owner.buildHash !== paths.buildHash) continue;
       const cap = owner.maxWindows ?? defaultMaxWindows;
       const load = owner.activeWindows ?? 0;
-      if (load < cap || shardIndex === maxShards - 1) return shardIndex;
+      if (options.shardIndex !== undefined || load < cap || ++active >= maxShards) return shardIndex;
     }
-    return 0;
+    if (vacant !== undefined) return vacant;
+    throw new Error("No free interactive host shard slots");
   }
 
   static async ensureConnected(options: InteractiveHostClientOptions = {}): Promise<InteractiveHostClient> {
-    const targetShard = options.shardIndex ?? InteractiveHostClient.selectShardIndex(options);
+    const targetShard = InteractiveHostClient.selectShardIndex(options);
     const resolvedOptions: InteractiveHostClientOptions = { ...options, shardIndex: targetShard };
-    const existing = await InteractiveHostClient.connectExisting(resolvedOptions);
+    const existing = await InteractiveHostClient.connectExisting(resolvedOptions, true);
     if (existing) return existing;
 
     const paths = resolveInteractiveHostPaths({
@@ -420,7 +454,7 @@ export class InteractiveHostClient {
     let spawnedExit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
 
     while (Date.now() < deadline) {
-      const ready = await InteractiveHostClient.connectExisting(resolvedOptions);
+      const ready = await InteractiveHostClient.connectExisting(resolvedOptions, true);
       if (ready) return ready;
 
       if (spawnedExit) {
@@ -431,7 +465,7 @@ export class InteractiveHostClient {
         reapStaleShortLock(paths.lockPath, { staleMs: 15_000 });
         if (tryAcquireShortLock(paths.lockPath, formatShortLockOwner(lockToken))) {
           try {
-            const recheck = await InteractiveHostClient.connectExisting(resolvedOptions);
+            const recheck = await InteractiveHostClient.connectExisting(resolvedOptions, true);
             if (recheck) return recheck;
 
             const bootstrapEntry = resolveInteractiveHostBootstrap(import.meta.url);
@@ -489,7 +523,7 @@ export class InteractiveHostClient {
             // Hold start.lock until the spawned daemon is ready (or exits) so
             // simultaneous window launches never race to spawn a second host.
             while (Date.now() < deadline) {
-              const spawnedReady = await InteractiveHostClient.connectExisting(resolvedOptions);
+              const spawnedReady = await InteractiveHostClient.connectExisting(resolvedOptions, true);
               if (spawnedReady) return spawnedReady;
               if (spawnedExit) break;
               await delay(40);
@@ -502,7 +536,7 @@ export class InteractiveHostClient {
       await delay(40);
     }
 
-    const lateReady = await InteractiveHostClient.connectExisting(resolvedOptions);
+    const lateReady = await InteractiveHostClient.connectExisting(resolvedOptions, true);
     if (lateReady) return lateReady;
 
     let logTail = "";
@@ -752,9 +786,7 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
   }
 
   const { agentDir, attachWindowId } = extractClientRoutingFlags(rawArgv);
-  const pinnedShard = parseWindowShardIndex(attachWindowId);
-  const maxRedirects = resolveInteractiveHostMaxShards();
-  let targetShard = pinnedShard;
+  const maxRedirects = INTERACTIVE_HOST_SHARD_LIMIT;
   let client: InteractiveHostClient;
   const connectTarget = async (shardOverride?: number): Promise<InteractiveHostClient> =>
     InteractiveHostClient.ensureConnected({
@@ -763,8 +795,18 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
     });
 
   try {
-    client = await connectTarget(targetShard);
+    if (attachWindowId) {
+      const existing = await InteractiveHostClient.connectDetached(attachWindowId, agentDir ? { agentDir } : {});
+      if (!existing) {
+        process.stderr.write("pi-fabric: detached interactive window not found\n");
+        return 1;
+      }
+      client = existing;
+    } else {
+      client = await connectTarget();
+    }
   } catch (error) {
+    if (attachWindowId) throw error;
     // Graceful fallback: never block the user from opening Pi if a restricted
     // environment prevents Unix socket / detached daemon creation.
     if (process.env.PI_FABRIC_DEBUG_HOST === "1") {
@@ -904,8 +946,7 @@ export async function runSharedInteractiveClient(rawArgv: string[]): Promise<num
           redirecting = true;
           activeClient.socket.off("close", onSocketClose);
           activeClient.close();
-          targetShard = msg.shardIndex;
-          void connectTarget(targetShard)
+          void connectTarget(msg.shardIndex)
             .then((nextClient) => {
               redirecting = false;
               if (settled) {

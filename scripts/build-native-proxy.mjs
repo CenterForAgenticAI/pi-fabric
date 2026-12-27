@@ -120,14 +120,20 @@ function hashNativeSources() {
 
 function writeBuildHashStamp() {
   const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const serverJs = join(outdir, "cli", "host", "server.js");
-  const contentHash = existsSync(serverJs)
-    ? createHash("sha256").update(readFileSync(serverJs)).digest("hex").slice(0, 12)
-    : createHash("sha256").update(root).digest("hex").slice(0, 12);
-  const buildHash = createHash("sha256")
-    .update(`pi-fabric-ui@${pkg.version ?? "0.0.0"}:${contentHash}`)
-    .digest("hex")
-    .slice(0, 12);
+  // The server entry can be identical across upgrades: the worker SDK is
+  // external and the bundler puts most of the runtime in shared chunks.
+  const hash = createHash("sha256").update(`pi-fabric-ui@${pkg.version}\0${pkg.dependencies["pi-fabric-worker-sdk"]}\0`);
+  const addModules = (dir, prefix) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))) {
+      const file = join(dir, entry.name);
+      if (entry.isDirectory()) addModules(file, `${prefix}${entry.name}/`);
+      else if (entry.isFile() && /\.[cm]?js$/.test(entry.name)) {
+        hash.update(prefix + entry.name).update("\0").update(readFileSync(file)).update("\0");
+      }
+    }
+  };
+  if (existsSync(outdir)) addModules(outdir, "");
+  const buildHash = hash.digest("hex").slice(0, 12);
   const hostDir = join(outdir, "cli", "host");
   mkdirSync(hostDir, { recursive: true });
   writeFileSync(join(hostDir, "build-hash.txt"), `${buildHash}\n`, "utf8");
