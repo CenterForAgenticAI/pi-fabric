@@ -58,6 +58,8 @@ export interface DaemonClientOptions {
   runtimeDir?: string;
   stateDir?: string;
   buildHash?: string;
+  /** Bootstrap belonging to the currently installed CLI, not necessarily this long-lived client. */
+  bootstrapEntry?: string;
   maxShards?: number;
   idleExitMs?: number;
   contextRetentionMs?: number;
@@ -250,7 +252,7 @@ export class FabricDaemonClient {
   }
 
   static async #spawnDaemon(paths: DaemonPaths, options: DaemonClientOptions): Promise<ChildProcess> {
-    const entry = resolveDaemonEntry("bootstrap", import.meta.url);
+    const entry = options.bootstrapEntry ?? resolveDaemonEntry("bootstrap", import.meta.url);
     const runtime = await resolveScriptRuntime({ requireNode: true });
     const args: string[] = [
       ...(entry.endsWith(".ts") ? ["--experimental-strip-types"] : []),

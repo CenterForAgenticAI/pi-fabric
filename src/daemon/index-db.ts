@@ -114,6 +114,7 @@ export class DaemonIndexDb {
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS settlements (id TEXT PRIMARY KEY, result TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_conversations_cwd ON conversations(cwd, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_conversations_kind ON conversations(kind, updated_at DESC);
@@ -271,7 +272,18 @@ export class DaemonIndexDb {
     return Number(row?.cnt ?? 0);
   }
 
+  settlement(id: string): string | undefined {
+    const row = this.#db.prepare("SELECT result FROM settlements WHERE id = ?").get(id);
+    return row?.result as string | undefined;
+  }
+
+  setSettlement(id: string, result?: string): void {
+    if (result === undefined) this.#db.prepare("DELETE FROM settlements WHERE id = ?").run(id);
+    else this.#db.prepare("INSERT OR REPLACE INTO settlements VALUES (?, ?)").run(id, result);
+  }
+
   remove(id: string): boolean {
+    this.setSettlement(id);
     const res = this.#db.prepare("DELETE FROM conversations WHERE id = ?").run(id);
     return Number(res.changes ?? 0) > 0;
   }

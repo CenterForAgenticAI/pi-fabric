@@ -392,7 +392,7 @@ export interface PiExtensionBridge {
     routeOptions: { questionRenderers?: boolean },
     context: Context,
   ): Promise<AgentChildQuestionResponse | undefined>;
-  evictConversation(conversationId: ConversationId): Promise<void>;
+  evictConversation(conversationId: ConversationId, options?: { preservePolicy?: boolean }): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -3425,7 +3425,7 @@ export async function createPiExtensionBridge(
         lifetime.abort();
       }
     },
-    evictConversation: (id) => evictConversation(id),
+    evictConversation,
     close: async () => {
       for (const id of [...convStates.keys()]) {
         await evictConversation(id);
