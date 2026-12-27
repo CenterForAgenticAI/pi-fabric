@@ -742,6 +742,11 @@ export class DaemonShard {
           if (!extId) return Promise.resolve({ status: "unavailable", reason: "no interactive client" });
           return options.bridge.presentQuestion(extId, surface, presentation, signal);
         },
+        getToolAgent: async (conversationId) => {
+          const conversation = await harnessRef?.conversation(conversationId, BACKGROUND_CONTEXT);
+          if (!conversation) throw new Error("Cannot resolve conversation tool policy");
+          return conversation.agent(BACKGROUND_CONTEXT);
+        },
         getContextUsage: async (conversationId) => {
           if (!harnessRef) return undefined;
           const conv = await harnessRef.conversation(conversationId, BACKGROUND_CONTEXT);
@@ -1330,11 +1335,26 @@ export class DaemonShard {
     }
 
     if (this.#piBridge && meta.piExtensionsEnabled !== false) {
+      // Hooks must see the committed metadata, not the pre-configure snapshot.
+      const hookMeta: DaemonConversationMeta = {
+        ...meta,
+        ...(params.name !== undefined ? { name: params.name } : {}),
+        ...(params.cwd !== undefined ? { cwd: path.resolve(params.cwd) } : {}),
+        ...(params.fullCodeMode !== undefined ? { fullCodeMode: params.fullCodeMode } : {}),
+      };
+      if (toolChange.tools !== undefined) {
+        const nextAgent = await conversation.agent(BACKGROUND_CONTEXT);
+        this.#piBridge.setConversationTools(conversation.id, {
+          callableTools: nextAgent.callable.map((t) => t.name),
+          modelTools: nextAgent.tools.map((t) => t.name),
+          fullCodeMode: nextFullCode,
+        });
+      }
       if (modelRef !== undefined) {
         const nextModelObj = modelRef ? this.#models.getModel?.(modelRef.provider, modelRef.modelId) : undefined;
         await this.#piBridge.emitModelSelect(
           conversation.id,
-          meta,
+          hookMeta,
           nextModelObj,
           prevModelObj,
           "set",
@@ -1344,7 +1364,7 @@ export class DaemonShard {
       if (params.thinking !== undefined) {
         await this.#piBridge.emitThinkingSelect(
           conversation.id,
-          meta,
+          hookMeta,
           params.thinking ?? "off",
           prevThinking,
           BACKGROUND_CONTEXT,
@@ -1353,7 +1373,7 @@ export class DaemonShard {
       if (params.name !== undefined) {
         await this.#piBridge.emitSessionInfoChanged(
           conversation.id,
-          meta,
+          hookMeta,
           params.name,
           BACKGROUND_CONTEXT,
         );
