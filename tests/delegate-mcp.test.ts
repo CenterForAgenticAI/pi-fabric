@@ -4,10 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import { parseFabricCliArgs } from "../src/cli/args.js";
-import { stripHerdrEnvironment, createDelegateMcpHandler } from "../src/cli/delegate-mcp.js";
+import { DELEGATE_MCP_TOOLS, stripHerdrEnvironment, createDelegateMcpHandler } from "../src/cli/delegate-mcp.js";
 import { createDelegateRouter } from "../src/cli/delegate-mcp.js";
 import { FabricDaemonClient } from "../src/daemon/client.js";
 import { computeDaemonBuildHash } from "../src/daemon/protocol.js";
@@ -520,6 +520,146 @@ describe("pi-fabric delegate-mcp", () => {
     const waitRes = await waitPromise;
     expect(waitRejected).toBe(false);
     expect(waitRes).toBeNull();
+  });
+
+  it("defaults wait to 120s and documents the 180s client limit", async () => {
+    const wait = vi.fn(async () => ({ conversationId: "c", submissionId: 1, status: "done", text: "ok" }));
+    const client = { wait, getConversation: async () => ({ id: "c", kind: "session", status: "idle" }) };
+    const handler = createDelegateMcpHandler({ getClient: async () => client as unknown as FabricDaemonClient });
+    await handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "wait", arguments: { runId: "c" } } });
+    expect(wait).toHaveBeenCalledWith("c", 120_000);
+    const tool = DELEGATE_MCP_TOOLS.find((candidate) => candidate.name === "wait")!;
+    expect(JSON.stringify(tool.inputSchema)).toMatch(/default 120000.*180s/);
+  });
+
+  it.each([
+    ["session", { status: "done" }, "running", "idle"],
+    ["agent", { status: "done" }, "sleeping", "completed"],
+    ["session", { status: "done", error: "schema mismatch" }, "waiting", "failed"],
+    ["session", { status: "unanswered", reason: "aborted", error: "Run unanswered: aborted" }, "running", "stopped"],
+    ["agent", { status: "unanswered", reason: "error" }, "running", "failed"],
+    ["session", { status: "done" }, "failed", "failed"],
+  ])("reports a settled %s wait %j over a %s summary as %s", async (kind, settlement, status, expected) => {
+    const client = {
+      wait: async () => ({ conversationId: "c", submissionId: 1, ...settlement }),
+      getConversation: async () => ({ id: "c", kind, status }),
+    };
+    const handler = createDelegateMcpHandler({ getClient: async () => client as unknown as FabricDaemonClient });
+    const reply = await handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "wait", arguments: { runId: "c" } } });
+    const result = JSON.parse((reply!.result as { content: Array<{ text: string }> }).content[0]!.text);
+    expect(result).toMatchObject({ settled: true, status: expected });
+  });
+
+  it("keeps the running status when a wait times out", async () => {
+    const client = {
+      wait: async () => { throw new Error("Timed out waiting for conversation c after 1000ms"); },
+      getConversation: async () => ({ id: "c", kind: "session", status: "running" }),
+    };
+    const handler = createDelegateMcpHandler({ getClient: async () => client as unknown as FabricDaemonClient });
+    const reply = await handler({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "wait", arguments: { runId: "c" } } });
+    const result = JSON.parse((reply!.result as { content: Array<{ text: string }> }).content[0]!.text);
+    expect(result).toMatchObject({ settled: false, timedOut: true, status: "running" });
+  });
+
+  it.each([
+    ["start", "createConversation"],
+    ["start", "submit"],
+    ["start", "getConversation"],
+    ["follow-up", "getConversation"],
+    ["follow-up", "submit"],
+    ["status", "getConversation"],
+    ["list", "listConversations"],
+    ["wait", "wait"],
+    ["wait", "getConversation"],
+    ["cancel", "abort"],
+    ["cancel", "getConversation"],
+    ["inspect", "getConversation"],
+    ["inspect", "entries"],
+  ])("cancels %s while the daemon holds %s", async (operation, held) => {
+    const summary = { id: "c", kind: "session", status: "running" };
+    const replies: Record<string, unknown> = {
+      createConversation: summary,
+      getConversation: summary,
+      submit: { submissionId: 1, conversationId: "c" },
+      listConversations: { conversations: [] },
+      wait: { conversationId: "c", submissionId: 1, status: "done" },
+      abort: { ok: true },
+      entries: { items: [] },
+    };
+    let reached!: () => void;
+    const holding = new Promise<void>((resolve) => { reached = resolve; });
+    const client = Object.fromEntries(Object.entries(replies).map(([method, reply]) => [method, async () => {
+      if (method !== held) return reply;
+      reached();
+      return new Promise<never>(() => {});
+    }])) as unknown as FabricDaemonClient;
+    const releaseClient = vi.fn();
+    const handler = createDelegateMcpHandler({ getClient: async () => client, releaseClient, defaultCwd: os.tmpdir() });
+    const name = operation === "follow-up" ? "start" : operation === "list" ? "status" : operation;
+    const args = {
+      ...(name === "start" ? { task: "hello" } : {}),
+      ...(operation === "start" || operation === "list" ? {} : { runId: "c" }),
+    };
+    const reply = handler({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } });
+    await holding;
+    await handler({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } });
+    expect(await reply).toBeNull();
+    expect(releaseClient).toHaveBeenCalledExactlyOnceWith(client);
+  });
+
+  it("cancels while connecting and releases the client that arrives late", async () => {
+    let connect!: (client: FabricDaemonClient) => void;
+    const connecting = new Promise<FabricDaemonClient>((resolve) => { connect = resolve; });
+    let release!: (client: FabricDaemonClient) => void;
+    const released = new Promise<FabricDaemonClient>((resolve) => { release = resolve; });
+    const handler = createDelegateMcpHandler({ getClient: () => connecting, releaseClient: release });
+    const reply = handler({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "status", arguments: {} } });
+    await handler({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 8 } });
+    expect(await reply).toBeNull();
+    const late = {} as FabricDaemonClient;
+    connect(late);
+    expect(await released).toBe(late);
+  });
+
+  it("closes daemon sockets and exits on stdin EOF while an operation is held", async () => {
+    const { runtimeDir, stateDir, agentDir, workDir, server } = await startTestDaemon([]);
+    const { id } = await server.createConversation({ cwd: workDir, delegated: true });
+    let reached!: () => void;
+    const holding = new Promise<void>((resolve) => { reached = resolve; });
+    vi.spyOn(server, "abort").mockImplementation(() => { reached(); return new Promise<never>(() => {}); });
+    const useDist = fs.existsSync(distCliEntry);
+    const child = spawn(useDist ? process.execPath : "bun", [
+      useDist ? distCliEntry : path.join(repoRoot, "src", "cli", "index.ts"),
+      "delegate-mcp", "--runtime-dir", runtimeDir, "--state-dir", stateDir, "--agent-dir", agentDir,
+    ], { stdio: ["pipe", "ignore", "ignore"] });
+    cleanups.push(() => { child.kill("SIGKILL"); });
+    const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "cancel", arguments: { runId: id } } }) + "\n");
+    await holding;
+    child.stdin.end();
+    expect(await exited).toBe(0);
+  });
+
+  it("does not block a drain on a wait whose client disconnected", async () => {
+    const env = await startTestDaemon([]);
+    const { id } = await env.server.createConversation({ cwd: env.workDir, delegated: true });
+    const client = (await FabricDaemonClient.connectExisting(env))!;
+    const waiter = (await FabricDaemonClient.connectExisting(env))!;
+    cleanups.push(() => { client.close(); waiter.close(); });
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(client.paths.indexDbPath);
+    try {
+      db.prepare("UPDATE conversations SET status = 'running' WHERE id = ?").run(id);
+      const waits = vi.spyOn(env.server, "waitForSettlement");
+      const waiting = waiter.wait(id).catch(() => undefined);
+      await waiter.ping(); // Same socket: the wait has been dispatched.
+      expect(await client.call("drain")).toMatchObject({ draining: false, busy: true });
+      waiter.close();
+      await waiting;
+      await expect(waits.mock.results[0]!.value).rejects.toThrow("Client disconnected");
+      db.prepare("UPDATE conversations SET status = 'idle' WHERE id = ?").run(id);
+    } finally { db.close(); }
+    expect(await client.call("drain")).toMatchObject({ draining: true, busy: false });
   });
 
   it("propagates global capture.risks readOnlyTools on readOnly: true start while stripping mutators and ignoring untrusted project config", async () => {

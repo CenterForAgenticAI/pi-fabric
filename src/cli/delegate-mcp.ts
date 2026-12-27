@@ -4,10 +4,11 @@ import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { readOnlyToolsFromCaptureRisks, type FabricWritePolicy } from "../agents/child-env.js";
 import { loadFabricConfig } from "../config.js";
-import { FabricDaemonClient, type DaemonClientOptions } from "../daemon/client.js";
+import { FabricDaemonClient, type DaemonClientOptions, type DaemonSettlementEvent } from "../daemon/client.js";
 import {
   computeDaemonBuildHash,
   resolveDaemonPaths,
+  type DaemonConversationStatus,
   type DaemonConversationSummary,
   type DaemonCreateConversationParams,
 } from "../daemon/protocol.js";
@@ -23,7 +24,8 @@ const MAX_ENTRY_TEXT_CHARS = 4_000;
 const MAX_TURNS = 500;
 const MIN_WAIT_MS = 1_000;
 const MAX_WAIT_MS = 3_600_000;
-const DEFAULT_WAIT_MS = 300_000;
+// Below the 180s limit some MCP clients put on a single tool call.
+const DEFAULT_WAIT_MS = 120_000;
 const MAX_INSPECT_LIMIT = 100;
 const DEFAULT_INSPECT_LIMIT = 20;
 
@@ -86,11 +88,15 @@ export function createDelegateRouter(options: DaemonClientOptions, launcher = pr
       if (closed) return;
       const client = await FabricDaemonClient.connectExisting(target);
       if (!client) continue;
+      clients.add(client);
       try {
         if (target !== retired.get(hash) || closed) continue;
         const result = await client.call<{ draining: boolean }>("drain");
         if (!result.draining) process.stderr.write(`delegate-mcp drain ${hash}: ${sanitizeLine(JSON.stringify(result), 1000)}\n`);
-      } finally { client.close(); }
+      } finally {
+        clients.delete(client);
+        client.close();
+      }
     }
   }
 
@@ -121,6 +127,10 @@ export function createDelegateRouter(options: DaemonClientOptions, launcher = pr
       }
       // A request owns its connection through create + submit or wait + get. Never replay writes.
       const client = await FabricDaemonClient.ensureConnected(target);
+      if (closed) {
+        client.close();
+        throw new Error("delegate-mcp is shutting down");
+      }
       clients.add(client);
       return client;
     },
@@ -152,21 +162,15 @@ class RequestAbortedError extends Error {
   }
 }
 
-function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+/** Run one daemon operation, giving up on it as soon as the caller goes away. */
+function raceWithAbort<T>(operation: () => Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) return Promise.reject(new RequestAbortedError());
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => reject(new RequestAbortedError());
     signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
+    operation()
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", onAbort));
   });
 }
 
@@ -343,6 +347,14 @@ function formatConversation(summary: DaemonConversationSummary) {
   };
 }
 
+/** A settled wait never reports an active status, even when a follow-up is already running. */
+function settledStatus(summary: DaemonConversationSummary, settlement: DaemonSettlementEvent): DaemonConversationStatus {
+  if (summary.status !== "running" && summary.status !== "waiting" && summary.status !== "sleeping") return summary.status;
+  if (settlement.reason === "aborted") return "stopped";
+  if (settlement.status !== "done" || settlement.error) return "failed";
+  return summary.kind === "agent" ? "completed" : "idle";
+}
+
 function toolOk(payload: unknown) {
   return {
     content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
@@ -421,7 +433,7 @@ export const DELEGATE_MCP_TOOLS = [
           type: "integer",
           minimum: MIN_WAIT_MS,
           maximum: MAX_WAIT_MS,
-          description: `Wait timeout in milliseconds (default ${DEFAULT_WAIT_MS}).`,
+          description: `Wait timeout in milliseconds (default ${DEFAULT_WAIT_MS}). Some MCP clients end a tool call after 180000 ms (180s), so stay below that and call wait again if the run has not settled.`,
         },
       },
     },
@@ -468,6 +480,14 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
     if (!isRecord(args)) return toolError("arguments must be a JSON object");
 
     let client: FabricDaemonClient | undefined;
+    const run = <T>(operation: () => Promise<T>): Promise<T> => raceWithAbort(operation, callerSignal);
+    const connect = (runId?: string): Promise<FabricDaemonClient> => run(async () => {
+      const connected = await options.getClient(runId);
+      // The caller left while this was connecting, so nobody else will release it.
+      if (callerSignal.aborted) options.releaseClient?.(connected);
+      else client = connected;
+      return connected;
+    });
     try {
       switch (name) {
         case "start": {
@@ -475,16 +495,16 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
           if (!taskRaw || !taskRaw.trim()) throw new Error("task must be a non-empty string");
 
           const existingRunId = parseOptionalSingleLine(args.runId, "runId");
-          client = await options.getClient(existingRunId);
+          const daemon = await connect(existingRunId);
 
           if (existingRunId) {
-            const summary = await client.getConversation(existingRunId);
-            const submitted = await client.submit({
+            const summary = await run(() => daemon.getConversation(existingRunId));
+            const submitted = await run(() => daemon.submit({
               conversationId: summary.id,
               content: taskRaw,
               whenBusy: "followUp",
-            });
-            const updated = await client.getConversation(summary.id);
+            }));
+            const updated = await run(() => daemon.getConversation(summary.id));
             return toolOk({
               ...formatConversation(updated),
               submissionId: submitted.submissionId,
@@ -553,13 +573,13 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
             ...(writePolicy ? { writePolicy } : {}),
           };
 
-          const created = await client.createConversation(createParams);
-          const submitted = await client.submit({
+          const created = await run(() => daemon.createConversation(createParams));
+          const submitted = await run(() => daemon.submit({
             conversationId: created.id,
             content: taskRaw,
             whenBusy: "followUp",
-          });
-          const latest = await client.getConversation(created.id).catch(() => created);
+          }));
+          const latest = await run(() => daemon.getConversation(created.id).catch(() => created));
           return toolOk({
             ...formatConversation(latest),
             submissionId: submitted.submissionId,
@@ -569,9 +589,9 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
 
         case "status": {
           const runId = parseOptionalSingleLine(args.runId, "runId");
-          client = await options.getClient(runId);
+          const daemon = await connect(runId);
           if (runId) {
-            const summary = await client.getConversation(runId);
+            const summary = await run(() => daemon.getConversation(runId));
             return toolOk(formatConversation(summary));
           }
           const cwdFilter =
@@ -579,11 +599,11 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
               ? resolveExistingDirectory(args.cwd, defaultCwd, "cwd")
               : undefined;
           const limit = parseOptionalInt(args.limit, "limit", 1, MAX_INSPECT_LIMIT) ?? DEFAULT_INSPECT_LIMIT;
-          const listed = await client.listConversations({
+          const listed = await run(() => daemon.listConversations({
             kind: "session",
             ...(cwdFilter ? { cwd: cwdFilter } : {}),
             limit,
-          });
+          }));
           return toolOk({
             runs: listed.conversations.map(formatConversation),
           });
@@ -593,15 +613,14 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
           const runId = assertSingleLineToken(args.runId, "runId");
           const timeoutMs =
             parseOptionalInt(args.timeoutMs, "timeoutMs", MIN_WAIT_MS, MAX_WAIT_MS) ?? DEFAULT_WAIT_MS;
-          client = await options.getClient(runId);
-          if (callerSignal.aborted) throw new RequestAbortedError();
+          const daemon = await connect(runId);
 
           try {
-            const settlement = await raceWithAbort(client.wait(runId, timeoutMs), callerSignal);
-            if (callerSignal.aborted) throw new RequestAbortedError();
-            const summary = await client.getConversation(runId);
+            const settlement = await run(() => daemon.wait(runId, timeoutMs));
+            const summary = await run(() => daemon.getConversation(runId));
             return toolOk({
               ...formatConversation(summary),
+              status: settledStatus(summary, settlement),
               settled: true,
               settlementStatus: settlement.status,
               ...(settlement.reason ? { reason: sanitizeLine(settlement.reason, 200) } : {}),
@@ -613,7 +632,7 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
             if (error instanceof RequestAbortedError || callerSignal.aborted) throw new RequestAbortedError();
             const message = error instanceof Error ? error.message : String(error);
             if (message.includes("Timed out waiting")) {
-              const summary = await client.getConversation(runId);
+              const summary = await run(() => daemon.getConversation(runId));
               return toolOk({
                 ...formatConversation(summary),
                 settled: false,
@@ -626,9 +645,9 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
 
         case "cancel": {
           const runId = assertSingleLineToken(args.runId, "runId");
-          client = await options.getClient(runId);
-          const res = await client.abort(runId);
-          const summary = await client.getConversation(runId).catch(() => undefined);
+          const daemon = await connect(runId);
+          const res = await run(() => daemon.abort(runId));
+          const summary = await run(() => daemon.getConversation(runId).catch(() => undefined));
           return toolOk({
             runId,
             ok: res.ok,
@@ -639,13 +658,13 @@ export function createDelegateMcpHandler(options: DelegateMcpOptions) {
         case "inspect": {
           const runId = assertSingleLineToken(args.runId, "runId");
           const limit = parseOptionalInt(args.limit, "limit", 1, MAX_INSPECT_LIMIT) ?? DEFAULT_INSPECT_LIMIT;
-          client = await options.getClient(runId);
-          const summary = await client.getConversation(runId);
-          const page = await client.entries({
+          const daemon = await connect(runId);
+          const summary = await run(() => daemon.getConversation(runId));
+          const page = await run(() => daemon.entries({
             conversationId: runId,
             limit,
             order: "descending",
-          });
+          }));
           const entries = page.items
             .map(extractEntryText)
             .filter((item): item is NonNullable<typeof item> => item !== undefined)
@@ -911,7 +930,9 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
     });
 
     rl.once("close", () => {
+      // Release every call before waiting for it: a silent daemon must not hold the process open.
       stopTransport("stdin_eof");
+      router.close();
       void Promise.allSettled([...pending]).then(() => resolve());
     });
   });
@@ -921,6 +942,5 @@ export async function runDelegateMcpCli(argv: string[]): Promise<number> {
   process.stdout.off("error", onStdoutBroken);
   process.stdout.off("close", onStdoutBroken);
   clearInterval(refresh);
-  router.close();
   return 0;
 }
