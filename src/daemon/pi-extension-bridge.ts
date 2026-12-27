@@ -56,8 +56,8 @@ import {
   answerFabricDecisionRequest,
   answerFabricDecisionsCapability,
 } from "../decisions/events.js";
-import { routeChildQuestion } from "../decisions/host.js";
-import type { DecisionStore } from "../decisions/store.js";
+import { offerExternalQuestion, routeChildQuestion } from "../decisions/host.js";
+import { DecisionStore } from "../decisions/store.js";
 import {
   FABRIC_DECISION_ANSWER_EVENT,
   FABRIC_DECISION_REQUEST_EVENT,
@@ -67,10 +67,14 @@ import {
   type FabricDecisionAnswerRequestV1,
   type FabricDecisionRequestV1,
   type FabricDecisionsCapabilityRequestV1,
+  type FabricQuestionPresentationResultV1,
+  type FabricQuestionPresentationV1,
+  type FabricQuestionPresentV1,
 } from "../protocol.js";
 import { FabricQuestionRenderers, registerQuestionRendererFromEvent } from "../core/action-policy-hooks.js";
 import {
   discoverAndClassifyPiExtensions,
+  isHeadlessExcludedExtension,
   type ClassifiedPiExtension,
 } from "./extension-classifier.js";
 import {
@@ -86,6 +90,7 @@ import type {
   DaemonUiPromptKind,
   DaemonUiPromptResult,
 } from "./protocol.js";
+import { parseFabricQuestionPresentationV1 } from "./question-presentation.js";
 
 export const PI_EXTENSION_BRIDGE_NAME = "fabric-pi-extension-bridge";
 export const PI_PROVIDER_BRIDGE_NAME = "fabric-pi-provider-bridge";
@@ -182,12 +187,23 @@ export interface PiExtensionBridgeOptions {
       signal?: AbortSignal;
     },
   ) => Promise<DaemonUiPromptResult>;
+  /**
+   * Show a question renderer's presentation on the attached client terminal
+   * (`FabricQuestionRenderInputV1.present`). Never rejects; aborting
+   * `signal` withdraws it from the client.
+   */
+  onQuestionPresentation?: (
+    conversationId: ConversationId,
+    surface: "child-question" | "decisions-command",
+    presentation: FabricQuestionPresentationV1,
+    signal: AbortSignal,
+  ) => Promise<FabricQuestionPresentationResultV1>;
   /** Resolve live context usage for `ctx.getContextUsage()`. */
   getContextUsage?: (
     conversationId: ConversationId,
   ) => Promise<{ tokens: number | null; contextWindow: number; percent: number | null } | undefined>;
   /** Resolve the project DecisionStore for `pi.events` decisions hooks (`pi-fabric:decisions:*`). */
-  resolveDecisionStore?: (cwd: string, projectRoot?: string) => DecisionStore | undefined;
+  resolveDecisionStore?: (cwd: string, projectRoot?: string, meshRoot?: string) => DecisionStore | undefined;
   /** Atomic Session commit hook for persisting `PiExtensionEntriesDoc` from hooks and commands. */
   commitTx?: (change: (tx: Tx) => Promise<void> | void, context: Context) => Promise<void>;
   /** Snapshot `PiExtensionEntriesDoc` on cold conversation rehydration (e.g. `emitInput` / `runCommand` after daemon restart). */
@@ -245,6 +261,7 @@ export interface PiExtensionBridge {
     args: string,
     context: Context,
   ): Promise<{ handled: boolean; output?: string }>;
+  presentDecision(conversationId: ConversationId, meta: DaemonConversationMeta, id: string, holder: string, signal: AbortSignal, context: Context): Promise<void>;
   listShortcuts(): DaemonShortcutInfo[];
   runShortcut(
     conversationId: ConversationId,
@@ -350,12 +367,24 @@ export interface PiExtensionBridge {
     request: AgentChildQuestionRequest,
     routeOptions: { questionRenderers?: boolean },
     context: Context,
-  ): Promise<AgentChildQuestionResponse>;
+  ): Promise<AgentChildQuestionResponse | undefined>;
   evictConversation(conversationId: ConversationId): Promise<void>;
   close(): Promise<void>;
 }
 
 type HandlerFn = (...args: unknown[]) => unknown;
+
+const FABRIC_DECISIONS_COMMAND: BridgedCommandInfo = {
+  name: "fabric",
+  description: "Answer an open Fabric decision: /fabric decisions [id]",
+  source: "pi-fabric",
+};
+
+/** `decisions [id]` yields the requested id; any other `/fabric` subcommand yields undefined. */
+const parseFabricDecisionsArgs = (args: string): { id: string | undefined } | undefined => {
+  const [subcommand, id] = args.trim().split(/\s+/);
+  return subcommand === "decisions" ? { id } : undefined;
+};
 
 interface MiniEventBus {
   emit(channel: string, data: unknown): void;
@@ -435,6 +464,8 @@ interface ConversationBridgeState {
   conversationId: ConversationId;
   cwd: string;
   projectRoot?: string;
+  meshRoot?: string;
+  externalId?: string;
   sessionName?: string | undefined;
   eventBus: MiniEventBus;
   instances: ScopedExtensionInstance[];
@@ -452,6 +483,7 @@ interface ConversationBridgeState {
   idleWaiters: Set<() => void>;
   lastAccessedAt: number;
   abortController: AbortController;
+  questionController: AbortController;
   decisionFeed?: DecisionChangeFeed;
   decisionFeedStop?: () => void;
   /** Renderers this conversation's extensions registered over `pi-fabric:question-renderer:register:v1`. */
@@ -577,6 +609,52 @@ async function loadNativeDurableExtensions(
 }
 
 /**
+ * Runtime members that are loader/runner plumbing rather than session actions.
+ * `createExtensionRuntime()` starts every action as a "not initialized" thrower;
+ * the Pi runner replaces them in `bindCore()`. The bridge has no runner, so it
+ * performs that binding itself, delegating each remaining function to the
+ * caller's scoped `ExtensionAPI`.
+ */
+const EXTENSION_RUNTIME_PLUMBING: ReadonlySet<string> = new Set([
+  "assertActive",
+  "invalidate",
+  "trackEventBusSubscription",
+  "reportError",
+  "createContext",
+  "refreshTools",
+  "registerProvider",
+  "registerNativeProvider",
+  "unregisterProvider",
+  "registerVirtualModel",
+  "unregisterVirtualModel",
+]);
+
+/**
+ * Bind every action method of a loader-created extension runtime to the caller's
+ * bridged `pi`, so `pi.getCommands()`, `pi.appendEntry()`, etc. called by the
+ * loaded extension at run time reach the bridged API instead of throwing
+ * "Extension runtime not initialized". Generic over the runtime's own members so
+ * actions added by newer Pi releases are covered; an action the bridged `pi`
+ * lacks fails with a clear error naming it.
+ */
+function bindExtensionRuntimeActions(runtime: ExtensionRuntime, pi: ExtensionAPI): void {
+  const target = runtime as unknown as Record<string, unknown>;
+  const source = pi as unknown as Record<string, unknown>;
+  for (const [name, value] of Object.entries(target)) {
+    if (typeof value !== "function" || EXTENSION_RUNTIME_PLUMBING.has(name)) continue;
+    target[name] = (...args: unknown[]) => {
+      const action = source[name];
+      if (typeof action !== "function") {
+        throw new Error(
+          `Extension runtime action "${name}" is not available in the daemon extension bridge.`,
+        );
+      }
+      return (action as (...a: unknown[]) => unknown).apply(pi, args);
+    };
+  }
+}
+
+/**
  * Load a Pi `ExtensionAPI` module ONCE per shard and return its `ExtensionFactory`
  * function (cached in memory so per-conversation instantiation costs ~0.02 ms).
  */
@@ -638,6 +716,7 @@ async function loadPiFactoryFromFile(
     if (res.errors.length > 0) {
       throw new Error(res.errors.map((e) => e.error).join("; "));
     }
+    bindExtensionRuntimeActions(rt, pi);
     // Keep registrations made after the loader returns visible to the scoped instance.
     rt.refreshTools = () => {
       for (const loaded of res.extensions) {
@@ -718,6 +797,7 @@ function createScopedExtensionApi(params: {
   onGetSessionName?: () => string | undefined;
   pending: PendingNamespaces;
   getAllToolNames: () => string[];
+  getActiveToolNames?: () => string[];
   getAllToolInfos?: () => ToolInfo[];
 }): { api: ExtensionAPI; instance: ScopedExtensionInstance } {
   const handlers = new Map<string, HandlerFn[]>();
@@ -868,7 +948,7 @@ function createScopedExtensionApi(params: {
         child.on("error", (err) => resolve({ stdout, stderr: err.message, code: 1, killed: false }));
       });
     },
-    getActiveTools: () => params.getAllToolNames(),
+    getActiveTools: () => (params.getActiveToolNames ?? params.getAllToolNames)(),
     getAllTools: () =>
       params.getAllToolInfos
         ? params.getAllToolInfos()
@@ -944,6 +1024,7 @@ export async function createPiExtensionBridge(
     const resolved = path.isAbsolute(explicitPath)
       ? explicitPath
       : path.resolve(options.defaultCwd, explicitPath);
+    if (isHeadlessExcludedExtension(explicitPath, resolved)) continue;
     scopedFilePaths.add(resolved);
   }
 
@@ -1047,7 +1128,15 @@ export async function createPiExtensionBridge(
   //    - slash commands!
   const providerShardInstances: ScopedExtensionInstance[] = [];
   const scopedFactories: LoadedPiFactory[] = [];
+  const isToolDefaultActive = (def: ToolDefinition): boolean =>
+    (def as { defaultActive?: boolean }).defaultActive !== false;
   const discoveredTools = new Map<string, RegisteredTool>();
+  const getActiveToolNames = (): string[] => [
+    ...options.builtInTools.keys(),
+    ...[...discoveredTools.entries()]
+      .filter(([, tool]) => isToolDefaultActive(tool.definition))
+      .map(([name]) => name),
+  ];
   const discoveredCommands = new Map<string, BridgedCommandInfo>();
   const discoveredShortcuts = new Map<string, DaemonShortcutInfo>();
   const probeInstances: ScopedExtensionInstance[] = [];
@@ -1117,6 +1206,7 @@ export async function createPiExtensionBridge(
       onAppendEntry: () => {},
       onSendMessage: () => {},
       getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+      getActiveToolNames,
       getAllToolInfos: collectToolInfos,
     });
     try {
@@ -1165,8 +1255,9 @@ export async function createPiExtensionBridge(
     if ((instance.handlers.get("tool_execution_update")?.length ?? 0) > 0) {
       hasToolExecutionUpdateHandlers = true;
     }
+    const hasActiveTools = [...instance.tools.values()].some((tool) => isToolDefaultActive(tool.definition));
     const hasToolsOrCommands =
-      instance.tools.size > 0 ||
+      hasActiveTools ||
       instance.commands.size > 0 ||
       instance.shortcuts.size > 0 ||
       instance.markdownTransformers.length > 0;
@@ -1278,12 +1369,27 @@ export async function createPiExtensionBridge(
       if (!state || !options.onUiPrompt || !options.hasInteractiveUi?.(state.conversationId)) {
         return { cancelled: true };
       }
+      if (prompt.signal?.aborted) {
+        return { cancelled: true };
+      }
       await emitUiPromptEventToState(state, meta, "start", prompt.kind, prompt.title);
+      let onAbort: (() => void) | undefined;
       try {
-        return await options.onUiPrompt(state.conversationId, prompt);
+        const pending = options.onUiPrompt(state.conversationId, prompt);
+        if (!prompt.signal) return await pending;
+        return await Promise.race([
+          pending,
+          new Promise<DaemonUiPromptResult>((resolve) => {
+            onAbort = () => resolve({ cancelled: true });
+            prompt.signal!.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
       } catch {
         return { cancelled: true };
       } finally {
+        if (onAbort && prompt.signal) {
+          prompt.signal.removeEventListener("abort", onAbort);
+        }
         await emitUiPromptEventToState(state, meta, "end", prompt.kind, prompt.title);
       }
     };
@@ -1506,7 +1612,14 @@ export async function createPiExtensionBridge(
       isIdle: () => !(state?.runActive ?? false),
       isProjectTrusted: () => false,
       signal: signal ?? state?.abortController.signal,
-      abort: () => state?.abortController.abort(),
+      abort: () => {
+        if (!state) return;
+        // Withdraw current questions without disabling later offers on this conversation.
+        const questions = state.questionController;
+        if (convStates.get(state.conversationId) === state) state.questionController = new AbortController();
+        questions.abort();
+        state.abortController.abort();
+      },
       hasPendingMessages: () => (state?.pendingUserMessages.length ?? 0) > 0,
       shutdown: () => {},
       getContextUsage: () => state?.lastContextUsage,
@@ -1553,9 +1666,11 @@ export async function createPiExtensionBridge(
   };
 
   const wireDecisionsEventBus = (state: ConversationBridgeState): void => {
-    const resolveStore = async (ctx: ExtensionContext) => {
-      const store = options.resolveDecisionStore?.(ctx.cwd || state.cwd, state.projectRoot);
-      return store ? { store } : { reason: "Decision store is unavailable for this workspace" };
+    const resolveStore = async () => {
+      // The scoped bus owns this request, not the extension-supplied context.
+      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
+      if (!store || !state.externalId) return { reason: "Decision store is unavailable for this workspace" };
+      return { store: new DecisionStore(store.mesh, { ...store.identity, sessionId: state.externalId }) };
     };
     state.eventBus.on(FABRIC_DECISIONS_CAPABILITY_EVENT, (req) => {
       void answerFabricDecisionsCapability(req as FabricDecisionsCapabilityRequestV1, resolveStore);
@@ -1577,7 +1692,7 @@ export async function createPiExtensionBridge(
 
   const ensureDecisionFeed = (state: ConversationBridgeState): void => {
     if (state.decisionFeed) return;
-    const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
+    const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
     if (!store) return;
     const feed = new DecisionChangeFeed(
       store.mesh,
@@ -1606,10 +1721,60 @@ export async function createPiExtensionBridge(
     }
   };
 
+  // `present` for this conversation's question renderers: the attempt is
+  // withdrawn when the renderer's signal aborts or the conversation closes.
+  const presentOnClient = (
+    state: ConversationBridgeState,
+    surface: "child-question" | "decisions-command",
+  ): FabricQuestionPresentV1 | undefined => {
+    const deliver = options.onQuestionPresentation;
+    if (!deliver) return undefined;
+    const conversation = state.questionController.signal;
+    return async (value, { signal: renderer }) => {
+      const interrupted = (): FabricQuestionPresentationResultV1 | undefined => {
+        if (conversation.aborted) return { status: "unavailable", reason: "conversation interrupted" };
+        if (renderer.aborted) return { status: "cancelled" };
+        return undefined;
+      };
+      const stopped = interrupted();
+      if (stopped) return stopped;
+      try {
+        // A process shard must not send renderer-owned objects over IPC.
+        const presentation = parseFabricQuestionPresentationV1(value);
+        if (!presentation) return { status: "unavailable", reason: "invalid question presentation" };
+        const result = await deliver(state.conversationId, surface, presentation, AbortSignal.any([renderer, conversation]));
+        return interrupted() ?? result;
+      } catch (error) {
+        return interrupted() ?? { status: "unavailable", reason: error instanceof Error ? error.message : String(error) };
+      }
+    };
+  };
+
+  // `/fabric decisions`: the selected record goes through this conversation's
+  // question renderers and client presentation, as a routed child question does.
+  const openDecisionsCommand = async (
+    state: ConversationBridgeState,
+    ctx: ExtensionContext,
+    store: DecisionStore,
+    requestedId: string | undefined,
+    automatic?: { holder: string; signal: AbortSignal },
+  ): Promise<void> => {
+    const [{ openFabricDecisions }, { loadFabricConfig }] = await Promise.all([
+      import("../decisions/command.js"),
+      import("../config.js"),
+    ]);
+    const config = loadFabricConfig({ cwd: state.cwd, agentDir: options.agentDir, projectTrusted: false });
+    const renderers = state.questionRenderers.active(config.ui.questionRenderers === true);
+    const surface = automatic?.holder === "root" ? "child-question" : "decisions-command";
+    const present = renderers ? presentOnClient(state, surface) : undefined;
+    await openFabricDecisions(store.mesh, ctx, requestedId, renderers, present, automatic);
+  };
+
   const evictConversation = async (conversationId: ConversationId): Promise<void> => {
     const state = convStates.get(conversationId);
     if (!state) return;
     convStates.delete(conversationId);
+    state.questionController.abort();
     state.decisionFeedStop?.();
     const ctx = makeExtensionContext(state, undefined);
     for (const inst of state.instances) {
@@ -1637,6 +1802,8 @@ export async function createPiExtensionBridge(
       existing.lastAccessedAt = Date.now();
       if (meta?.cwd) existing.cwd = meta.cwd;
       if (meta?.projectRoot) existing.projectRoot = meta.projectRoot;
+      if (meta) existing.externalId = meta.externalId;
+      if (meta?.meshRoot) existing.meshRoot = meta.meshRoot;
       return existing;
     }
 
@@ -1652,6 +1819,8 @@ export async function createPiExtensionBridge(
       conversationId,
       cwd: meta?.cwd ?? options.defaultCwd,
       ...(meta?.projectRoot ? { projectRoot: meta.projectRoot } : {}),
+      ...(meta ? { externalId: meta.externalId } : {}),
+      ...(meta?.meshRoot ? { meshRoot: meta.meshRoot } : {}),
       ...(meta?.name ? { sessionName: meta.name } : {}),
       eventBus: createMiniEventBus((channel) => {
         if (channel === FABRIC_DECISIONS_CHANGED_EVENT) {
@@ -1670,6 +1839,7 @@ export async function createPiExtensionBridge(
       idleWaiters: new Set(),
       lastAccessedAt: Date.now(),
       abortController: new AbortController(),
+      questionController: new AbortController(),
       questionRenderers: new FabricQuestionRenderers(),
       sessionStartEmitted: false,
     };
@@ -1758,6 +1928,7 @@ export async function createPiExtensionBridge(
           }
         },
         getAllToolNames: () => [...options.builtInTools.keys(), ...discoveredTools.keys()],
+        getActiveToolNames,
         getAllToolInfos: collectToolInfos,
       });
       try {
@@ -2076,6 +2247,9 @@ export async function createPiExtensionBridge(
 
   for (const [toolName, registered] of discoveredTools) {
     const def = registered.definition;
+    // Honor Pi's `defaultActive: false`: inactive / display-only tools never enter
+    // headless daemon tool registries, `agent.callable`, or `fabric_exec`.
+    if (!isToolDefaultActive(def)) continue;
     const builtIn = options.builtInTools.get(toolName);
     if (builtIn) {
       overriddenToolNames.push(toolName);
@@ -2582,7 +2756,18 @@ export async function createPiExtensionBridge(
     discoveredResources,
     hasMarkdownTransformers: markdownTransformersRegistered > 0,
     summary,
-    listCommands: () => [...discoveredCommands.values()],
+    listCommands: () => [
+      ...discoveredCommands.values(),
+      ...(options.resolveDecisionStore && !discoveredCommands.has("fabric") ? [FABRIC_DECISIONS_COMMAND] : []),
+    ],
+    presentDecision: async (conversationId, meta, id, holder, signal, context) => {
+      const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
+      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
+      if (!store || signal.aborted) return;
+      await openDecisionsCommand(state, makeExtensionContext(state, meta), store, id, {
+        holder, signal: AbortSignal.any([signal, state.questionController.signal]),
+      });
+    },
     runCommand: async (conversationId, meta, name, args, context) => {
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
       let command: RegisteredCommand | undefined;
@@ -2593,7 +2778,11 @@ export async function createPiExtensionBridge(
           break;
         }
       }
-      if (!command) return { handled: false };
+      // Fabric itself is not a bridged extension here, so the daemon serves
+      // `/fabric decisions [id]` for the attached client.
+      const decisions = command || name !== "fabric" ? undefined : parseFabricDecisionsArgs(args);
+      const decisionStore = decisions ? options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot) : undefined;
+      if (!command && !decisionStore) return { handled: false };
       const notifications: string[] = [];
       const baseCtx = makeExtensionContext(state, meta);
       const cmdCtx = extendContext(baseCtx, {
@@ -2615,7 +2804,8 @@ export async function createPiExtensionBridge(
         switchSession: async () => ({ cancelled: true }),
         reload: async () => {},
       });
-      await command.handler(args, cmdCtx as never);
+      if (command) await command.handler(args, cmdCtx as never);
+      else await openDecisionsCommand(state, cmdCtx, decisionStore!, decisions!.id);
       await persistDirtyEntries(state, undefined, context);
       return {
         handled: true,
@@ -2976,18 +3166,23 @@ export async function createPiExtensionBridge(
     },
     routeChildQuestion: async (conversationId, meta, request, routeOptions, context) => {
       const state = await getOrCreateConversationState(conversationId, meta, undefined, context);
-      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot);
+      const store = options.resolveDecisionStore?.(state.cwd, state.projectRoot, state.meshRoot);
       const renderers = state.questionRenderers.active(routeOptions.questionRenderers);
       // Pi's editor API has no dialog signal. Retire its prompt even when a timeout
       // or an external decision finishes the question before the editor returns.
       const lifetime = new AbortController();
       const signal = AbortSignal.any([request.signal, lifetime.signal]);
       try {
-        return await routeChildQuestion(request, {
+        const present = renderers ? presentOnClient(state, "child-question") : undefined;
+        const deps = {
           context: makeExtensionContext(state, meta, signal),
           ...(store ? { store } : {}),
           ...(renderers ? { renderers } : {}),
-        });
+          ...(present ? { present } : {}),
+        };
+        return await (request.question.method === "external"
+          ? offerExternalQuestion(request, deps)
+          : routeChildQuestion(request, deps));
       } finally {
         lifetime.abort();
       }

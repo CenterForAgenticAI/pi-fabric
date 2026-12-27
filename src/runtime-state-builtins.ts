@@ -17,6 +17,7 @@ import { WorkerMemoryProvider } from "./memory/worker-provider.js";
 import { MeshProvider } from "./providers/mesh-provider.js";
 import { DecisionsProvider } from "./providers/decisions-provider.js";
 import { DecisionStore } from "./decisions/store.js";
+import type { ExternalQuestionDecision } from "./decisions/external.js";
 import { PiToolsProvider } from "./providers/pi-tools-provider.js";
 import { powerShellToolDefinitionFactory } from "./providers/pi-bash-cwd.js";
 import type { FabricShellJobStore } from "./core/shell-jobs.js";
@@ -133,7 +134,13 @@ export class RuntimeStateBuiltins {
     }
   }
 
-  async mesh(config: FabricConfig, mesh: MeshStore, identity: MeshIdentity, participants: ParticipantDirectory): Promise<void> {
+  async mesh(
+    config: FabricConfig,
+    mesh: MeshStore,
+    identity: MeshIdentity,
+    participants: ParticipantDirectory,
+    externalQuestions?: () => ExternalQuestionDecision[],
+  ): Promise<void> {
     if (this.managedHost) {
       for (const provider of ["mesh", "state"]) {
         if (this.managedHost.has(provider)) await this.install(createProviderComponent({provider, description: "Managed scoped provider", create: () => this.managedHost!.provider(provider)}));
@@ -155,7 +162,7 @@ export class RuntimeStateBuiltins {
         provider: "decisions",
         description: "Durable pending decisions over the project mesh",
         requires: ["mesh.get"],
-        create: () => new DecisionsProvider(new DecisionStore(mesh, identity), identity, config.executor.maxTimeoutMs),
+        create: () => new DecisionsProvider(new DecisionStore(mesh, identity), identity, config.executor.maxTimeoutMs, externalQuestions),
       }));
     } else {
       const meshDisabled =

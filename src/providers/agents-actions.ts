@@ -79,6 +79,12 @@ const runProperties = {
     description:
       `Optional longer wall-clock limit in milliseconds. Omit to use agents.timeoutMs (${formatAgentTimeoutDuration(DEFAULT_AGENT_TIMEOUT_MS)} by default, the policy ceiling); values below the configured default are ignored.`,
   },
+  maxTurns: {
+    type: "integer",
+    minimum: 1,
+    description:
+      "Optional turn limit for this child alone, replacing agents.maxTurnsPerChild (which may be 0 = none). A child that reaches it and still calls tools stops as timed_out; a turn that ends with an answer completes. May lower the limit or raise it up to agents.maxTurnsPerChildCeiling (default 1000); a larger value is refused. Pi runners only (pi, pi-durable). Omit to use agents.maxTurnsPerChild.",
+  },
   extensions: { type: "boolean" },
   recursive: { type: "boolean" },
   cwd: {

@@ -37,7 +37,8 @@ function colorFn(ansi: string): (s: string) => string {
   return (s: string) => (s ? `${ansi}${s}${RESET}` : "");
 }
 
-function readPiThemeColors(agentDir: string): Record<string, string> {
+/** The configured Pi theme's tokens resolved to `#rrggbb`; empty when none is configured or readable. */
+export function readPiThemeColors(agentDir: string): Record<string, string> {
   try {
     const settingsPath = path.join(agentDir, "settings.json");
     if (!fs.existsSync(settingsPath)) return {};

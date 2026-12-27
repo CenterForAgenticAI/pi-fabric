@@ -2,6 +2,7 @@ import os from "node:os";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type {
   FabricQuestionDecisionV1,
+  FabricQuestionPresentV1,
   FabricQuestionRenderInputV1,
   FabricQuestionRenderSurfaceV1,
 } from "../protocol.js";
@@ -26,7 +27,7 @@ export const terminalOperator = (): string => {
 };
 
 export interface DecisionWatch {
-  /** Aborts when the decision leaves `open` or the outer signal aborts. */
+  /** Aborts on settlement, a change of the expected holder, or outer cancellation. */
   signal: AbortSignal;
   /** The settled record once the store reports one. */
   current(): DecisionRecord | undefined;
@@ -34,7 +35,7 @@ export interface DecisionWatch {
 }
 
 /** Watch one decision so a dialog showing it closes when it settles elsewhere. */
-export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSignal): DecisionWatch => {
+export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSignal, holder?: string): DecisionWatch => {
   const stopWaiting = new AbortController();
   const settledElsewhere = new AbortController();
   let final: DecisionRecord | undefined;
@@ -46,9 +47,9 @@ export const watchDecision = (store: DecisionStore, id: string, outer?: AbortSig
   } else {
     outer?.addEventListener("abort", onOuterAbort, { once: true });
   }
-  void store.wait(id, { signal: stopWaiting.signal }).then(
+  void store.wait(id, { signal: stopWaiting.signal, ...(holder ? { holder } : {}) }).then(
     (record) => {
-      final = record;
+      if (record.status !== "open") final = record;
       settledElsewhere.abort(new Error(`Decision ${id} is ${record.status}`));
     },
     () => undefined,
@@ -110,6 +111,12 @@ const parseResult = (value: unknown, id: string): ParsedResult | undefined => {
 
 const STOPPED = Symbol("stopped");
 
+/** Rechecked inside every answer/cancel CAS, including native fallback dialogs. */
+export const authorizePresentation = (record: DecisionRecord, signal: AbortSignal) => (current: DecisionRecord): void => {
+  signal.throwIfAborted();
+  if (current.holder !== record.holder) throw new Error("Decision holder changed");
+};
+
 /**
  * Offer one open decision to each renderer in registration order until one
  * answers. Resolves `fallback` when every renderer declines or one fails, so
@@ -119,12 +126,15 @@ export const renderDecision = async (options: {
   renderers: FabricQuestionRenderers;
   surface: FabricQuestionRenderSurfaceV1;
   ui: ExtensionContext["ui"];
+  /** Handed to renderers as `input.present` on a daemon conversation, where `ui` has no terminal. */
+  present?: FabricQuestionPresentV1;
   store: DecisionStore;
   record: DecisionRecord;
   watch: DecisionWatch;
   by: DecisionBy;
 }): Promise<RenderOutcome> => {
   const { store, record, watch, by } = options;
+  const authorize = authorizePresentation(record, watch.signal);
   const stopped = (): RenderOutcome => {
     const settled = watch.current();
     return settled ? { kind: "settled", record: settled } : { kind: "aborted" };
@@ -140,6 +150,9 @@ export const renderDecision = async (options: {
   try {
     for (const { render } of options.renderers.list()) {
       if (watch.signal.aborted) return stopped();
+      const latest = await store.get(record.id);
+      if (!latest || latest.holder !== record.holder || watch.signal.aborted) return stopped();
+      if (latest.status !== "open") return { kind: "settled", record: latest };
       // Each renderer gets its own copy of the decision.
       const input: FabricQuestionRenderInputV1 = {
         version: 1,
@@ -147,6 +160,7 @@ export const renderDecision = async (options: {
         ui: options.ui,
         decision: renderCopy(record),
         signal: watch.signal,
+        ...(options.present ? { present: options.present } : {}),
       };
       // An async wrapper turns a synchronous throw into a rejection.
       const rendered = (async () => render(input))();
@@ -164,13 +178,14 @@ export const renderDecision = async (options: {
       if (result.status === "dismissed") return { kind: "dismissed" };
       try {
         const settled = result.status === "answered"
-          ? await store.answer(record.id, result.answer, by)
-          : await store.cancel(record.id, by);
+          ? await store.answer(record.id, result.answer, by, authorize)
+          : await store.cancel(record.id, by, authorize);
         return { kind: "settled", record: settled };
       } catch {
         // Settled elsewhere in the meantime, or an answer the store refuses.
         const latest = await store.get(record.id).catch(() => undefined);
-        return latest && latest.status !== "open" ? { kind: "settled", record: latest } : { kind: "fallback" };
+        if (watch.signal.aborted || latest?.holder !== record.holder) return { kind: "aborted" };
+        return latest.status !== "open" ? { kind: "settled", record: latest } : { kind: "fallback" };
       }
     }
     return { kind: "fallback" };
@@ -215,6 +230,7 @@ export const renderExternalQuestion = async (options: {
   renderers: FabricQuestionRenderers;
   surface: FabricQuestionRenderSurfaceV1;
   ui: ExtensionContext["ui"];
+  present?: FabricQuestionPresentV1;
   decision: FabricQuestionDecisionV1;
   signal: AbortSignal;
 }): Promise<ExternalRenderOutcome> => {
@@ -240,6 +256,7 @@ export const renderExternalQuestion = async (options: {
         ui: options.ui,
         decision: cloneExternalDecision(decision),
         signal,
+        ...(options.present ? { present: options.present } : {}),
       };
       const rendered = (async () => render(input))();
       rendered.catch(() => undefined);

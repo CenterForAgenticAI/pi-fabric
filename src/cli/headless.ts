@@ -3,12 +3,14 @@ import path from "node:path";
 import readline from "node:readline";
 import type { Op } from "@earendil-works/chord/delta";
 import type { ConversationView, LiveState } from "@earendil-works/pi-durable";
-import type { FabricWritePolicy } from "../agents/write-guard.js";
+import { readOnlyToolsFromCaptureRisks, type FabricWritePolicy } from "../agents/write-guard.js";
+import { loadFabricConfig } from "../config.js";
 import { FabricDaemonClient, type DaemonSettlementEvent } from "../daemon/client.js";
-import type {
-  DaemonConversationSummary,
-  DaemonCreateConversationParams,
-  DaemonPendingApproval,
+import {
+  resolveDaemonPaths,
+  type DaemonConversationSummary,
+  type DaemonCreateConversationParams,
+  type DaemonPendingApproval,
 } from "../daemon/protocol.js";
 import type { FabricThinking } from "../thinking.js";
 import { buildPromptContent, type ParsedFabricCliArgs } from "./args.js";
@@ -23,12 +25,21 @@ export function clientOptionsFromArgs(parsed: ParsedFabricCliArgs) {
 }
 
 /** Build a writePolicy if the user passed --read-only or --writable-root. */
-function writePolicyFromArgs(parsed: ParsedFabricCliArgs): FabricWritePolicy | undefined {
+function writePolicyFromArgs(parsed: ParsedFabricCliArgs, cwd: string): FabricWritePolicy | undefined {
   if (!parsed.readOnly && parsed.writableRoots.length === 0) return undefined;
+  let readOnlyTools: string[] | undefined;
+  try {
+    const paths = resolveDaemonPaths(clientOptionsFromArgs(parsed));
+    const config = loadFabricConfig({ cwd, agentDir: paths.agentDir, projectTrusted: false });
+    readOnlyTools = readOnlyToolsFromCaptureRisks(config.capture.risks);
+  } catch {
+    // Missing/unreadable config falls back cleanly to built-in READ_ONLY_TOOLS.
+  }
   return {
     readOnly: parsed.readOnly,
     writableRoots: parsed.readOnly ? [] : parsed.writableRoots,
     shell: parsed.readOnly ? "deny" : "unconfined",
+    ...(readOnlyTools ? { readOnlyTools } : {}),
   };
 }
 
@@ -57,7 +68,7 @@ export async function openCliConversation(
     if (latest) return latest;
   }
 
-  const writePolicy = writePolicyFromArgs(parsed);
+  const writePolicy = writePolicyFromArgs(parsed, cwd);
   const createParams: DaemonCreateConversationParams = {
     ...(parsed.sessionId
       ? { id: parsed.sessionId }

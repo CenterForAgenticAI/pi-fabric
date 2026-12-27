@@ -384,7 +384,10 @@ export async function runFabricCommand(
   if (command === "decisions") {
     const { openFabricDecisions } = await import("../decisions/command.js");
     const renderers = state.questionRenderers.active(state.config.ui.questionRenderers);
-    await openFabricDecisions(state.mesh, context, argumentsList[0], renderers);
+    const run = () => openFabricDecisions(state.mesh, context, argumentsList[0], renderers);
+    const inbox = state.questionInbox();
+    if (!inbox) await run();
+    else await inbox.manual(context.sessionManager.getSessionId(), argumentsList[0], run);
     return;
   }
   if (command === "programs" || command === "run") {

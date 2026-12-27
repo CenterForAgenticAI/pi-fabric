@@ -4,6 +4,8 @@
 import { defineTool, type Extension, type ToolRegistration } from "@earendil-works/pi-durable";
 import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
+import { resolveAgentCwd } from "../src/agents/manager.js";
+import { FabricDurableRefusal as LeafFabricDurableRefusal, isFabricDurableRefusal } from "../src/core/durable-refusal.js";
 import {
   createFabricExtension,
   FABRIC_DURABLE_DEFAULTS,
@@ -542,5 +544,51 @@ describe("results hold no host secrets", () => {
     const run = await runProgram('const value = null; return value.missing;');
     expect(run.isError).toBe(true);
     expect(run.text).not.toMatch(/\/home\/|node_modules|\.worktrees|src\/runtime/);
+  });
+
+  it("preserves cross-bundle and AgentManager FabricDurableRefusal causes while masking unexpected errors", async () => {
+    const onError = vi.fn();
+    const symbolMarked = Object.assign(new Error("cross-chunk refusal reason"), {
+      [Symbol.for("pi-fabric.durable-refusal.v1")]: true,
+    });
+    expect(isFabricDurableRefusal(symbolMarked)).toBe(true);
+    const run = await runProgram(
+      `
+      const out = [];
+      for (const action of ["leaf", "crossChunk", "badCwd", "unexpected"]) {
+        try { await fabric.tools.call({ ref: "diag." + action, args: {} }); } catch (e) { out.push(e.message); }
+      }
+      return out;
+      `,
+      {
+        fabric: {
+          onError,
+          providers: {
+            diag: {
+              actions: {
+                leaf: () => {
+                  throw new LeafFabricDurableRefusal("explicit leaf refusal");
+                },
+                crossChunk: () => {
+                  throw symbolMarked;
+                },
+                badCwd: () => resolveAgentCwd("/tmp", ""),
+                unexpected: () => {
+                  throw new Error("internal secret=topsecret");
+                },
+              },
+            },
+          },
+        },
+      },
+    );
+    expect(parsed<string[]>(run.text)).toEqual([
+      "explicit leaf refusal",
+      "cross-chunk refusal reason",
+      'Invalid Fabric agent cwd "": path must not be empty',
+      "Fabric action diag.unexpected failed",
+    ]);
+    expect(run.text).not.toContain("topsecret");
+    expect(onError).toHaveBeenCalledTimes(1);
   });
 });

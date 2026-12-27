@@ -23,6 +23,17 @@ export interface ChildQuestionExternalRecord {
   id: string;
 }
 
+/** The oldest open external-record question, as recorded in the run's `blockedOn`. */
+export interface ChildQuestionExternalStatus {
+  requestId: string;
+  title: string;
+  externalRecord: ChildQuestionExternalRecord;
+  hold: boolean;
+  options?: string[];
+  openedAt: number;
+  deadline?: number;
+}
+
 export interface ChildQuestionEvent {
   requestId: string;
   method: ChildQuestionMethod;
@@ -48,6 +59,7 @@ const MAX_PENDING = 16;
 const MAX_TITLE_CHARS = 1_000;
 const MAX_TEXT_CHARS = 8_000;
 const MAX_OPTIONS = 64;
+const MAX_STATUS_TITLE_CHARS = 200;
 const MAX_VALUE_CHARS = 64 * 1024;
 const MAX_TIMEOUT_MS = 86_400_000;
 const MAX_DECISION_ID_CHARS = 128;
@@ -56,6 +68,12 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 const text = (value: unknown, max: number): string | undefined =>
   typeof value === "string" ? value.slice(0, max) : undefined;
+
+/** One capped line with control characters turned into spaces. */
+const singleLine = (value: string, max: number): string => {
+  const line = value.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+  return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+};
 
 const parseExternalRecord = (value: unknown): ChildQuestionExternalRecord | undefined => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
@@ -79,6 +97,8 @@ interface PendingQuestion {
   timer?: NodeJS.Timeout;
   decisionId?: string;
   externalRecord?: ChildQuestionExternalRecord;
+  /** Set with `externalRecord`: what `blocked` reports while this is the oldest external ask. */
+  external?: ChildQuestionExternalStatus;
 }
 
 export class ChildQuestionRelay {
@@ -86,6 +106,8 @@ export class ChildQuestionRelay {
   #since: number | undefined;
   /** The decision last reported through `blocked`. */
   #decisionId: string | undefined;
+  /** The external question last reported through `blocked`. */
+  #externalRequestId: string | undefined;
 
   constructor(
     readonly defaultTimeoutMs: number,
@@ -93,8 +115,11 @@ export class ChildQuestionRelay {
       emit(question: ChildQuestionEvent): void;
       cancel?(requestId: string): void;
       send(frame: ChildQuestionFrame): void;
-      /** Blocked since a time, with the decision of the oldest question that has one; undefined when unblocked. */
-      blocked(since: number | undefined, decisionId?: string): void;
+      /**
+       * Blocked since a time, with the decision of the oldest question that has one
+       * and the oldest open external-record question; undefined when unblocked.
+       */
+      blocked(since: number | undefined, decisionId?: string, externalQuestion?: ChildQuestionExternalStatus): void;
     },
     readonly now: () => number = Date.now,
     readonly options: { hold?: boolean } = {},
@@ -144,7 +169,7 @@ export class ChildQuestionRelay {
     });
     if (this.#pending.size === 1) {
       this.#since = this.now();
-      this.io.blocked(this.#since);
+      this.#report(true);
     }
     return true;
   }
@@ -195,9 +220,25 @@ export class ChildQuestionRelay {
       timer = setTimeout(() => this.withdraw(requestId), timeout);
       timer.unref?.();
     }
+    const openedAt = this.now();
+    const options = Array.isArray(frame.options)
+      ? frame.options
+          .filter((option): option is string => typeof option === "string")
+          .slice(0, MAX_OPTIONS)
+          .map((option) => singleLine(option, MAX_STATUS_TITLE_CHARS))
+      : undefined;
     this.#pending.set(requestId, {
       method: "external",
       externalRecord,
+      external: {
+        requestId,
+        title: singleLine(text(frame.title, MAX_TITLE_CHARS) ?? "", MAX_STATUS_TITLE_CHARS),
+        externalRecord,
+        hold,
+        ...(options?.length ? { options } : {}),
+        openedAt,
+        ...(hold ? {} : { deadline: openedAt + timeout }),
+      },
       ...(timer ? { timer } : {}),
     });
     this.io.emit({
@@ -209,8 +250,10 @@ export class ChildQuestionRelay {
       externalRecord,
     });
     if (this.#pending.size === 1) {
-      this.#since = this.now();
-      this.io.blocked(this.#since);
+      this.#since = openedAt;
+      this.#report(true);
+    } else {
+      this.#report();
     }
     return true;
   }
@@ -242,7 +285,7 @@ export class ChildQuestionRelay {
     const pending = this.#pending.get(id);
     if (!pending) return false;
     pending.decisionId = decisionId;
-    this.#reportDecision();
+    this.#report();
     return true;
   }
 
@@ -280,6 +323,7 @@ export class ChildQuestionRelay {
     this.#pending.clear();
     this.#since = undefined;
     this.#decisionId = undefined;
+    this.#externalRequestId = undefined;
   }
 
   #finish(id: string, frame: ChildQuestionFrame): void {
@@ -299,22 +343,30 @@ export class ChildQuestionRelay {
     if (this.#pending.size === 0) {
       this.#since = undefined;
       this.#decisionId = undefined;
+      this.#externalRequestId = undefined;
       this.io.blocked(undefined);
     } else {
-      this.#reportDecision();
+      this.#report();
     }
   }
 
-  #reportDecision(): void {
+  /**
+   * Report the oldest question's decision and the oldest external-record
+   * question; only on change unless `force` (the first question opening).
+   */
+  #report(force = false): void {
+    if (this.#since === undefined) return;
     let decisionId: string | undefined;
+    let external: ChildQuestionExternalStatus | undefined;
     for (const pending of this.#pending.values()) {
-      if (pending.decisionId) {
-        decisionId = pending.decisionId;
-        break;
-      }
+      decisionId ??= pending.decisionId;
+      external ??= pending.external;
     }
-    if (decisionId === this.#decisionId || this.#since === undefined) return;
+    if (!force && decisionId === this.#decisionId && external?.requestId === this.#externalRequestId) return;
     this.#decisionId = decisionId;
-    this.io.blocked(this.#since, decisionId);
+    this.#externalRequestId = external?.requestId;
+    if (external) this.io.blocked(this.#since, decisionId, external);
+    else if (decisionId !== undefined || !force) this.io.blocked(this.#since, decisionId);
+    else this.io.blocked(this.#since);
   }
 }

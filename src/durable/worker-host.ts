@@ -3,14 +3,15 @@ import { lstat, readdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
-  AgentSessionRuntime, createAgentSessionServices, createCodemodeExtension,
-  createMcpExtension, createToolSearchExtension, ExtensionRunner, getAgentDir,
+  AgentSessionRuntime, createAgentSessionServices, ExtensionRunner, getAgentDir,
   hasTrustRequiringProjectResources, ProjectTrustStore, resolveCliModel,
   runRpcMode, SessionManager, SettingsManager,
   type CreateAgentSessionRuntimeFactory, type LoadExtensionsResult,
   type ProjectTrustContext, type ProjectTrustHandler,
 } from "@earendil-works/pi-coding-agent";
+import * as PiSdk from "@earendil-works/pi-coding-agent";
 import { nativeFabricExecExclusions } from "../core/child-tool-allowlist.js";
+import { piBuiltinExtensions } from "../core/pi-builtin-extensions.js";
 import { durableExtensionLoadError } from "./extension-load-error.js";
 import { createDurableAgentSession } from "./session.js";
 import { openDurableWorkerStorage } from "./storage.js";
@@ -131,11 +132,7 @@ export async function createDurableWorkerRuntime(options: DurableWorkerOptions):
         noSkills: options.noSkills,
         additionalSkillPaths: options.skills,
         appendSystemPrompt: options.appendSystemPrompt ? [options.appendSystemPrompt] : [],
-        extensionFactories: [
-          { name: "codemode", factory: createCodemodeExtension(), builtin: true, replaceable: true },
-          { name: "tool-search", factory: createToolSearchExtension(), builtin: true, replaceable: true },
-          { name: "mcp", factory: createMcpExtension(), builtin: true, replaceable: true },
-        ],
+        extensionFactories: piBuiltinExtensions(PiSdk),
       },
     });
     const extensionErrors = services.resourceLoader.getExtensions().errors;

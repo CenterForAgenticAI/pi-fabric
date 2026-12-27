@@ -12,6 +12,7 @@ import { durableTypeScriptNodeArgs } from "./durable/node-runtime-options.js";
 import { explainMissingInstall } from "./worker/missing-install.js";
 import { normalizeRunDisplay } from "./run-display.js";
 import { nativeFabricExecExclusions } from "./core/child-tool-allowlist.js";
+import { stripPaneAttachmentEnv } from "./core/pane-env.js";
 
 import { StringDecoder } from "node:string_decoder";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -479,7 +480,7 @@ const main = async (): Promise<void> => {
     cwd: options.cwd,
     detached: process.platform !== "win32",
     env: {
-      ...process.env,
+      ...stripPaneAttachmentEnv(process.env),
       ...(options.inheritedSessionPins && options.inheritedSessionPins.length > 0
         ? {
             PI_MULTIPROVIDER_SESSION_PINS: JSON.stringify(options.inheritedSessionPins),
@@ -570,10 +571,14 @@ const main = async (): Promise<void> => {
         emit: (question) => emitLifecycle("question", { ...question, ...(record.runnerSessionId ? { childSessionId: record.runnerSessionId } : {}) }),
         cancel: (requestId) => emitLifecycle("question_cancelled", { requestId }),
         send: (frame) => child.stdin?.write(`${JSON.stringify(frame)}\n`),
-        blocked: (since, decisionId) => {
+        blocked: (since, decisionId, externalQuestion) => {
           stallWatchdog.blocked(since !== undefined);
           if (since === undefined) delete record.blockedOn;
-          else record.blockedOn = { since, ...(decisionId ? { decisionId } : {}) };
+          else record.blockedOn = {
+            since,
+            ...(decisionId ? { decisionId } : {}),
+            ...(externalQuestion ? { externalQuestion } : {}),
+          };
           update();
         },
       }, Date.now, { hold: options.childQuestionHold === true })
@@ -789,9 +794,9 @@ const main = async (): Promise<void> => {
     if (record.turns < options.maxTurns || !endedOnToolCall) return;
     terminalStatus = "timed_out";
     terminalError =
-      `Fabric turn limit reached: ${record.turns} turns (limit ${options.maxTurns} set by agents.maxTurnsPerChild); terminating child before another model call. ` +
+      `Fabric turn limit reached: ${record.turns} turns (limit ${options.maxTurns}, from agents.maxTurnsPerChild or the run's maxTurns); terminating child before another model call. ` +
       `The last turn still called a tool (${endedOnToolCall}), so the run was not finishing; ` +
-      `raise or disable agents.maxTurnsPerChild in /fabric settings (0 disables), or split the task into smaller agent runs.`;
+      `raise or disable agents.maxTurnsPerChild in /fabric settings (0 disables), pass a larger maxTurns on this run, or split the task into smaller agent runs.`;
     killChild();
   };
 
@@ -1258,8 +1263,10 @@ const main = async (): Promise<void> => {
       if (!endedOnToolCall) {
         endedOnToolCall = toolResultNames(event.toolResults);
       }
-      record.turns++;
-      enforceTurnLimit();
+      if (!terminalStatus) {
+        record.turns++;
+        enforceTurnLimit();
+      }
       update();
       return;
     }

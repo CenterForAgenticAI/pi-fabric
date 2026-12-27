@@ -1,0 +1,23 @@
+{
+  "answered": {
+    "status": "answered",
+    "answers": [
+      {
+        "id": "targets",
+        "status": "answered",
+        "selected": [0, 2],
+        "customText": "FreeBSD too",
+        "notes": [
+          { "target": { "kind": "option", "index": 2 }, "text": "arm64 only" },
+          { "target": { "kind": "custom" }, "text": "best effort" }
+        ]
+      },
+      { "id": "channel", "status": "answered", "selected": [1], "note": "for one week" }
+    ],
+    "comment": "Ship after the freeze."
+  },
+  "dismissed": { "status": "dismissed" },
+  "cancelled": { "status": "cancelled" },
+  "declined": { "status": "declined" },
+  "unavailable": { "status": "unavailable", "reason": "client disconnected" }
+}
