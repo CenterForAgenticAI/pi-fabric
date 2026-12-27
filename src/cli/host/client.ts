@@ -427,7 +427,7 @@ export class InteractiveHostClient {
       if (owner.retired || owner.buildHash !== paths.buildHash) continue;
       const cap = owner.maxWindows ?? defaultMaxWindows;
       const load = owner.activeWindows ?? 0;
-      if (options.shardIndex !== undefined || load < cap || ++active >= maxShards) return shardIndex;
+      if (options.shardIndex !== undefined || (owner.accepting !== false && load < cap) || ++active >= maxShards) return shardIndex;
     }
     if (vacant !== undefined) return vacant;
     throw new Error("No free interactive host shard slots");
