@@ -19,6 +19,7 @@ export const INTERACTIVE_HOST_ENV_MAX_WINDOWS = "PI_FABRIC_UI_HOST_MAX_WINDOWS";
 export const DEFAULT_INTERACTIVE_HOST_IDLE_EXIT_MS = 10 * 60_000;
 /** Default max lazy UI host shards (shard 0 serves normal usage; additional shards boot on demand). */
 export const DEFAULT_INTERACTIVE_HOST_MAX_SHARDS = 32;
+export const INTERACTIVE_HOST_SHARD_LIMIT = 64;
 /** Default soft window cap per UI host shard before spilling new windows to the next shard. */
 export const DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS = 6;
 export const MAX_INTERACTIVE_HOST_FRAME_BYTES = 32 * 1024 * 1024;
@@ -85,6 +86,8 @@ export interface InteractiveHostOwnerRecord extends OwnerHeartbeatFields {
   activeWindows?: number;
   accepting?: boolean;
   maxWindows?: number;
+  /** Still serving existing windows, but loaded code has changed on disk. */
+  retired?: boolean;
 }
 
 export interface InteractiveHostTerminalEnv {
@@ -283,12 +286,12 @@ export type InteractiveHostWireMessage = ClientToHostMessage | HostToClientMessa
 
 export function resolveInteractiveHostMaxShards(override?: number): number {
   if (override !== undefined && Number.isFinite(override) && override >= 1) {
-    return Math.min(64, Math.floor(override));
+    return Math.min(INTERACTIVE_HOST_SHARD_LIMIT, Math.floor(override));
   }
   const envVal = process.env[INTERACTIVE_HOST_ENV_MAX_SHARDS];
   const parsed = envVal !== undefined ? Number.parseInt(envVal, 10) : Number.NaN;
   if (Number.isFinite(parsed) && parsed >= 1) {
-    return Math.min(64, parsed);
+    return Math.min(INTERACTIVE_HOST_SHARD_LIMIT, parsed);
   }
   return DEFAULT_INTERACTIVE_HOST_MAX_SHARDS;
 }
@@ -310,7 +313,7 @@ export function parseWindowShardIndex(windowId: string | undefined): number | un
   const match = /^s(\d+)-/.exec(windowId);
   if (!match) return undefined;
   const parsed = Number.parseInt(match[1]!, 10);
-  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed < 64 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed < INTERACTIVE_HOST_SHARD_LIMIT ? parsed : undefined;
 }
 
 /**
@@ -451,6 +454,8 @@ export function formatInteractiveHostOwnerEnv(record: InteractiveHostOwnerRecord
     `accepting=${record.accepting === false ? 0 : 1}`,
     `max_windows=${record.maxWindows ?? DEFAULT_INTERACTIVE_HOST_MAX_WINDOWS}`,
     `heartbeat_at=${record.heartbeatAt ?? record.readyAt}`,
+    `build=${record.buildHash}`,
+    `retired=${record.retired ? 1 : 0}`,
     "",
   ].join("\n");
 }

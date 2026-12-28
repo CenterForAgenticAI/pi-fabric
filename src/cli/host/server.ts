@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { HostInputs } from "./host-inputs.js";
 import { performance } from "node:perf_hooks";
 import v8 from "node:v8";
 import type { AgentSessionRuntime, ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -169,6 +170,8 @@ export class InteractiveHostServer {
   readonly token: string;
   readonly startedAt: number;
   readonly #shardIndex: number;
+  readonly #inputs = new HostInputs();
+  #retired = false;
   readonly #maxShards: number;
   readonly #maxWindows: number;
   readonly #idleExitMs: number;
@@ -293,6 +296,7 @@ export class InteractiveHostServer {
 
   async #boot(skipPrewarm: boolean): Promise<void> {
     // Load Pi SDK + TUI eagerly on daemon boot so Window #1 and Window #2+ start fast.
+    this.#inputs.trackSdk();
     await Promise.all([this.#loadSdk(), this.#loadTui()]);
     if (!skipPrewarm) {
       // Pre-warm the default agentDir ModelRuntime in the background so the socket
@@ -454,7 +458,8 @@ export class InteractiveHostServer {
       agentDir: this.paths.agentDir,
       shardIndex: this.#shardIndex,
       activeWindows: this.#activeWindows.size + this.#detachedWindows.size + this.#pendingAttaches,
-      accepting: this.#hasHeapHeadroom(),
+      retired: this.#retired,
+      accepting: !this.#retired && this.#hasHeapHeadroom(),
       maxWindows: this.#maxWindows,
       startedAt: this.startedAt,
       readyAt: this.#readyAt,
@@ -873,6 +878,14 @@ export class InteractiveHostServer {
       return existing;
     }
 
+    // An upgrade is not a drain: keep every existing window and its lease.
+    // Publish before redirecting so a concurrent launcher skips this owner too.
+    if (this.#retired || this.#inputs.changed()) {
+      this.#retired = true;
+      this.#scheduleOwnerRefresh(true);
+      this.#send(socket, { type: "redirect", shardIndex: this.#shardIndex });
+      return undefined;
+    }
     // Spill new windows to the next shard once this shard reaches capacity.
     const currentLoad = this.#activeWindows.size + this.#detachedWindows.size + this.#pendingAttaches;
     const hasHeadroom = this.#hasHeapHeadroom();
@@ -1022,6 +1035,9 @@ export class InteractiveHostServer {
     });
 
     const { services, session, modelFallbackMessage } = runtime;
+    for (const extension of services.resourceLoader.getExtensions().extensions) {
+      this.#inputs.trackExtension(extension.resolvedPath);
+    }
     const { settingsManager } = services;
     setCapabilityOverrides(settingsManager.getTerminalCapabilityOverrides());
 

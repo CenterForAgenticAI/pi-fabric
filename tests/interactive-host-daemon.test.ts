@@ -338,6 +338,81 @@ export default function (pi) {
     expect(process.argv).not.toContain("win-one");
   });
 
+  it.each(["extension entry", "extension package", "Pi"])("retires a host with spare capacity after upgrading %s", async (kind) => {
+    const cwd = makeTempDir("pf-rot-");
+    const agentDir = path.join(cwd, "agent");
+    fs.mkdirSync(agentDir);
+    const entry = path.join(cwd, "index.mjs");
+    const manifest = path.join(cwd, "package.json");
+    fs.writeFileSync(entry, "export default function probe() {}");
+    fs.writeFileSync(manifest, '{"version":"1.0.0"}');
+    const pi = path.join(cwd, process.platform === "win32" ? "pi.cmd" : "pi");
+    if (kind === "Pi") {
+      const previous = process.env.PATH;
+      fs.writeFileSync(pi, "#!/bin/sh\nexit 0", { mode: 0o755 });
+      process.env.PATH = `${cwd}${path.delimiter}${previous}`;
+      cleanup.push(() => { process.env.PATH = previous; });
+    }
+    const opts = { agentDir, runtimeDir: path.join(cwd, "ui"), buildHash: "same-build", maxShards: 1, maxWindows: 8 };
+    const server = await InteractiveHostServer.start({ ...opts, idleExitMs: 0, skipPrewarm: true, modelRuntimeFactory: createOfflineModelRuntime });
+    cleanup.push(() => server.close());
+    const argv = ["--no-extensions", "--offline", "-e", entry, "--no-session"];
+    const first = await attachWindow(server, { cwd, argv });
+    const before = await InteractiveHostClient.ensureConnected(opts);
+    cleanup.push(() => before.close());
+    expect((await before.status()).pid).toBe(process.pid);
+    if (kind === "extension entry") fs.appendFileSync(entry, "\n// updated");
+    else if (kind === "Pi") fs.appendFileSync(pi, "\n# new Pi");
+    else fs.writeFileSync(manifest, '{"version":"2.0.0"}');
+
+    // Even a client that connected just before the update must not get a window.
+    const response = new Promise<string>((resolve) => before.onMessage(({ type }) => {
+      if (["ready", "redirect", "exit", "error"].includes(type)) resolve(type);
+    }));
+    before.send({ type: "attach", argv, cwd, columns: 100, rows: 40 });
+    expect(await response).toBe("redirect");
+    const next = await InteractiveHostClient.ensureConnected(opts);
+    cleanup.push(async () => { await next.shutdownHost(); next.close(); });
+    expect((await next.status()).pid).not.toBe(process.pid);
+    const again = await InteractiveHostClient.ensureConnected(opts);
+    cleanup.push(() => again.close());
+    expect((await again.status()).pid).toBe(next.owner.pid);
+    expect(server.status().windows.map(w => w.windowId)).toEqual([first.ready.windowId]);
+    const detached = first.waitForDetached();
+    first.client.send({ type: "detach" });
+    await detached;
+    const resumed = await attachWindow(server, { cwd, argv: [], windowId: first.ready.windowId });
+    expect(resumed.ready.reattached).toBe(true);
+    expect(resumed.ready.sessionId).toBe(first.ready.sessionId);
+  }, 30_000);
+
+  it("reuses the replacement when the retired shard has freed its slot", async () => {
+    const cwd = makeTempDir("pf-hole-");
+    const opts = { agentDir: cwd, runtimeDir: path.join(cwd, "ui"), buildHash: "same-build", maxShards: 1 };
+    const server = await InteractiveHostServer.start({ ...opts, shardIndex: 1, idleExitMs: 0, skipPrewarm: true, modelRuntimeFactory: createOfflineModelRuntime });
+    cleanup.push(() => server.close());
+    expect(InteractiveHostClient.selectShardIndex(opts)).toBe(1);
+  });
+  it("finds the detached window on its original build even when both have shard zero", async () => {
+    const agentDir = makeTempDir("pf-generation-");
+    const opts = { agentDir, idleExitMs: 0, skipPrewarm: true, modelRuntimeFactory: createOfflineModelRuntime };
+    const old = await InteractiveHostServer.start({ ...opts, buildHash: "dddddddd0001" });
+    cleanup.push(() => old.close());
+    const win = await attachWindow(old, { cwd: agentDir, argv: ["--no-extensions", "--offline", "--no-session"] });
+    const detached = win.waitForDetached();
+    win.client.send({ type: "detach" });
+    const { windowId } = await detached;
+    const current = await InteractiveHostServer.start({ ...opts, buildHash: "eeeeeeee0002" });
+    cleanup.push(() => current.close());
+    const launch = { agentDir, buildHash: current.paths.buildHash };
+    const fresh = await InteractiveHostClient.ensureConnected(launch);
+    cleanup.push(() => fresh.close());
+    expect(fresh.owner.buildHash).toBe(current.paths.buildHash);
+    const original = await InteractiveHostClient.connectDetached(windowId, launch);
+    cleanup.push(() => original?.close());
+    expect(original?.owner.buildHash).toBe(old.paths.buildHash);
+    expect(await InteractiveHostClient.connectDetached("s0-doesnotexist", launch)).toBeUndefined();
+  });
   it("supports detaching a live interactive window and reattaching from a new socket", async () => {
     const root = makeTempDir("pf-ui-host-detach-");
     const agentDir = path.join(root, "agent");

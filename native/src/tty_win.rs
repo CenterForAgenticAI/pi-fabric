@@ -7,7 +7,7 @@
 use crate::sha256::sha256_hex_prefix;
 use crate::tty::{
     authenticate_binary_v2, build_attach_payload, discard_exact, ensure_connected_shard,
-    handle_open_editor, read_live_owner_env, read_u16_str_bounded, send_frame,
+    handle_open_editor, read_u16_str_bounded, send_frame,
     stream_exact_track_last, PFU2_MAX_FRAME_BYTES, TAG_C_ATTACH, TAG_C_INPUT, TAG_C_RESIZE,
     TAG_C_RESUMED, TAG_H_DETACHED, TAG_H_ERROR, TAG_H_EXIT, TAG_H_OPEN_EDITOR, TAG_H_OUTPUT,
     TAG_H_RAW_MODE, TAG_H_READY, TAG_H_REDIRECT, TAG_H_SUSPEND,
@@ -340,8 +340,7 @@ pub fn is_host_alive(pid: u32, _socket_path: &str) -> bool {
     }
 }
 
-pub fn try_connect_existing_shard(shard_dir: &Path) -> Option<HostStream> {
-    let owner = read_live_owner_env(shard_dir)?;
+pub fn connect_owner(owner: &crate::tty::HostOwnerInfo) -> Option<HostStream> {
     let mut stream = HostStream::connect(&owner.socket_path).ok()?;
     stream.set_io_timeout(Some(Duration::from_secs(5)));
     if authenticate_binary_v2(&mut stream, &owner.token).is_err() {
@@ -620,7 +619,7 @@ pub fn run_session(
                     break Some(0);
                 }
                 let next_shard = u16::from_be_bytes(sb) as i32;
-                if redirects >= max_shards || next_shard < 0 || next_shard >= max_shards {
+                if redirects >= crate::tty::PFU2_MAX_SHARDS_CAP || next_shard >= crate::tty::PFU2_MAX_SHARDS_CAP {
                     raw_guard.set(false);
                     let _ = stderr.write_all(b"pi-fabric: interactive host redirect limit exceeded\n");
                     break Some(1);

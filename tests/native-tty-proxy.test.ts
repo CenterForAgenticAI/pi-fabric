@@ -387,7 +387,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     return fs.existsSync(built) ? built : undefined;
   }
 
-  it.each([false, true])("handles attach, 512 KiB streaming, redirect, external editor, and exit (pressure: %s)", async (pressured) => {
+  it.each(["current", "pressured", "retired", "old build", "vacant"])("handles attach, streaming, redirect, editor and exit with a %s first shard", async (state) => {
     const nativeBin = resolveCompiledNativeBinary();
     if (!nativeBin) return;
     const tempDir = makeTempDir("pf-native-tty-");
@@ -436,10 +436,11 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv0.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token0}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n${pressured ? "accepting=0\n" : ""}`,
+      `v=1\nbuild=${state === "old build" ? "previous" : buildHash}\nretired=${Number(state === "retired")}\npid=${process.pid}\ntoken=${token0}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n${state === "pressured" ? "accepting=0\n" : ""}`,
       { mode: 0o600 },
     );
 
+    if (state === "vacant") fs.unlinkSync(paths0.ownerEnvPath);
     // Mock shard 1: verifies attach, enables raw_mode, streams 512 KiB burst, tests open_editor, receives stdin, exits cleanly.
     const receivedInputs: string[] = [];
     let editorResultSeen: Extract<ClientToHostMessage, { type: "editor_result" }> | undefined;
@@ -504,7 +505,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv1.close(() => resolve())));
     fs.writeFileSync(
       paths1.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token1}\nsocket=${paths1.socketPath}\nshard=1\nwindows=0\nmax_windows=2\n`,
+      `v=1\nbuild=${buildHash}\npid=${process.pid}\ntoken=${token1}\nsocket=${paths1.socketPath}\nshard=1\nwindows=0\nmax_windows=2\n`,
       { mode: 0o600 },
     );
 
@@ -550,12 +551,12 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
       });
     });
 
+    expect(firstShardAttaches).toBe(state === "current" ? 1 : 0);
     if (process.platform === "darwin" || process.platform === "linux") {
       expect(identity).toMatch(/^pi\s+pi --offline$/);
     }
     expect(stderrText).toBe("");
     expect(exitCode).toBe(0);
-    expect(firstShardAttaches).toBe(pressured ? 0 : 1);
     expect(stdoutBytes).toBeGreaterThanOrEqual(512 * 1024);
     expect(editorResultSeen).toEqual({
       type: "editor_result",
@@ -613,7 +614,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=4\n`,
+      `v=1\nbuild=${buildHash}\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=4\n`,
       { mode: 0o600 },
     );
 
@@ -734,7 +735,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
+      `v=1\nbuild=${buildHash}\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
       { mode: 0o600 },
     );
 
@@ -872,7 +873,7 @@ describe("Native Rust TTY proxy (pi-fabric-native)", () => {
     cleanup.push(() => new Promise<void>((resolve) => srv.close(() => resolve())));
     fs.writeFileSync(
       paths0.ownerEnvPath,
-      `v=1\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
+      `v=1\nbuild=${buildHash}\npid=${process.pid}\ntoken=${token}\nsocket=${paths0.socketPath}\nshard=0\nwindows=0\nmax_windows=2\n`,
       { mode: 0o600 },
     );
 
