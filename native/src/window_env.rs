@@ -34,7 +34,24 @@ pub const WINDOW_ENV_NAMES: &[&str] = &[
     "SSH_CONNECTION",
     "SSH_CLIENT",
     "SSH_TTY",
+    "HERDR_ENV",
+    "HERDR_PANE_ID",
+    "HERDR_TAB_ID",
+    "HERDR_WORKSPACE_ID",
+    "HERDR_SOCKET_PATH",
+    "HERDR_CLIENT_SOCKET_PATH",
+    "HC_TERMINAL_ID",
+    "HC_TERMINAL_SOCKET",
 ];
+
+pub fn clear_host_pane_env(cmd: &mut std::process::Command) {
+    for name in WINDOW_ENV_NAMES {
+        if name.starts_with("HERDR_") || name.starts_with("HC_") || *name == "TMUX_PANE" {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.env_remove("PI_HERDR_HANDOFF").env_remove("PI_HERDR_HANDOFF_FILE");
+}
 
 const WINDOW_ENV_RESERVED: &[&str] = &["PI_FABRIC_", "PI_CODING_AGENT"];
 
