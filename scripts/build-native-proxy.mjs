@@ -143,6 +143,7 @@ function writePosixLauncher() {
 # Resolves symlinks (npm/bun global bin) and execs the unified Rust native binary
 # in place (same PID, zero parent shell/Node process) on macOS & Linux.
 SOURCE="$0"
+export PI_FABRIC_LAUNCHER="$SOURCE"
 while [ -L "$SOURCE" ]; do
   DIR=$(CDPATH= cd -- "$(dirname -- "$SOURCE")" && pwd -P)
   TARGET=$(readlink -- "$SOURCE")

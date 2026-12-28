@@ -670,7 +670,9 @@ async function spawnRemoteShard(options: {
         await callRpc("close").catch(() => undefined);
       }
       if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
         child.kill("SIGTERM");
+        await exited;
       }
     },
   };
@@ -714,7 +716,7 @@ export class FabricDaemonServer {
   readonly #openingShards = new Map<number, Promise<ShardHandle>>();
   readonly #clients = new Set<ClientConnection>();
   readonly #waiters = new Map<string, Set<(result: SettlementResult) => void>>();
-  readonly #lastSettlement = new Map<string, SettlementResult>();
+  #requests = 0;
   readonly #pendingApprovals = new Map<string, DaemonPendingApproval>();
   readonly #pendingUiPrompts = new Map<string, PendingUiPromptEntry>();
   readonly #questionAborts = new Map<string, Set<AbortController>>();
@@ -1207,7 +1209,7 @@ export class FabricDaemonServer {
         this.#questionPresentations.bind(conversationId, surface)(presentation, { signal }),
       onSubmissionSettled: (settled) => {
         this.#stepIdle({ type: "RunEnd" });
-        this.#lastSettlement.set(settled.conversationId, settled);
+        this.#indexDb.setSettlement(settled.conversationId, JSON.stringify(settled));
         const waiters = this.#waiters.get(settled.conversationId);
         if (waiters) {
           this.#waiters.delete(settled.conversationId);
@@ -1349,7 +1351,7 @@ export class FabricDaemonServer {
 
   async submit(params: DaemonSubmitParams): Promise<{ submissionId: number; conversationId: string }> {
     const { shard, summary } = await this.#shardForConversation(params.conversationId);
-    this.#lastSettlement.delete(summary.id);
+    this.#indexDb.setSettlement(summary.id);
     this.#stepIdle({ type: "RunStart" });
     try {
       return await shard.submit({ ...params, conversationId: summary.id });
@@ -1389,9 +1391,9 @@ export class FabricDaemonServer {
   waitForSettlement(id: string, timeoutMs?: number): Promise<SettlementResult> {
     const summary = this.#indexDb.resolve(id);
     const targetId = summary?.id ?? id;
-    const cached = this.#lastSettlement.get(targetId);
+    const cached = this.#indexDb.settlement(targetId);
     if (cached && summary && summary.status !== "running" && summary.status !== "sleeping") {
-      return Promise.resolve(cached);
+      return Promise.resolve(JSON.parse(cached) as SettlementResult);
     }
     return new Promise<SettlementResult>((resolve, reject) => {
       let timer: NodeJS.Timeout | undefined;
@@ -1791,7 +1793,8 @@ export class FabricDaemonServer {
       }
       for (const msg of messages) {
         if (msg.type === "req") {
-          void this.#handleRequest(client, msg);
+          this.#requests++;
+          void this.#handleRequest(client, msg).finally(() => { this.#requests--; });
         }
       }
     });
@@ -1882,6 +1885,21 @@ export class FabricDaemonServer {
         case "status":
           replyOk(await this.status());
           return;
+        case "drain": {
+          const snap = await this.status();
+          // Recheck admission synchronously after shard RPCs, then fence new work before replying.
+          const clients = this.#clients.size - Number(this.#clients.has(client));
+          const watchers = snap.shards.reduce((n, shard) => n + shard.watchedConversations, 0);
+          const blockers = (["running", "sleeping", "waiting"] as const).flatMap((status) =>
+            this.#indexDb.list({ status, limit: 20 }).map(({ id, updatedAt, turns }) => ({ id, status, updatedAt, turns })));
+          const active = Math.max(snap.activeConversations, this.#idleState.activeRuns);
+          const busy = this.#requests > 1 || this.#openingShards.size > 0 || this.#closing;
+          const draining = !clients && !watchers && !active && !busy && !blockers.length;
+          if (draining) this.#closing = true;
+          replyOk({ draining, clients, watchers, active, busy, blockers });
+          if (draining) setImmediate(() => void this.close());
+          return;
+        }
         case "shutdown":
           replyOk({ ok: true });
           setImmediate(() => void this.close());
@@ -1917,6 +1935,7 @@ export class FabricDaemonServer {
           return;
         case "conversation.continue": {
           const { shard, summary } = await this.#shardForConversation(String(params.conversationId ?? ""));
+          this.#indexDb.setSettlement(summary.id);
           replyOk(await shard.continueConversation(summary.id));
           return;
         }
