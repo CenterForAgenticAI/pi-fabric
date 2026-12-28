@@ -1,0 +1,37 @@
+{
+  "attemptId": "qp-7f3c2a",
+  "conversationId": "conv-parent-1",
+  "surface": "child-question",
+  "requestedAt": 1764000000000,
+  "presentation": {
+    "version": 1,
+    "questions": [
+      {
+        "id": "targets",
+        "question": "Which targets should the release build?",
+        "description": "Pick every platform.\nThe recommended set ships today.",
+        "options": [
+          { "label": "macOS", "description": "arm64 and x64" },
+          { "label": "Linux" },
+          { "label": "Windows" }
+        ],
+        "multi": true,
+        "recommended": 0,
+        "confidence": 70,
+        "defaults": [0, 1],
+        "allowCustom": true,
+        "category": "implementation"
+      },
+      {
+        "id": "channel",
+        "question": "Which channel?",
+        "options": [{ "label": "stable" }, { "label": "beta" }],
+        "allowCustom": false,
+        "category": "scope-product"
+      }
+    ],
+    "notice": "Child ask (record rec-42): also in the decision queue; first answer wins. Esc leaves it open.",
+    "personOnly": false,
+    "deadline": 1764000600000
+  }
+}

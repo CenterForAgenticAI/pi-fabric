@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import crossSpawn from "cross-spawn";
+import { stripPaneAttachmentEnv } from "../core/pane-env.js";
 import { liveOwnerPid, observeResidentOwner } from "./launcher-owner.js";
 
 // Same pattern as worker.ts: on Windows, `pi` resolves to a node_modules/.bin
@@ -87,7 +88,7 @@ try {
     detached: false,
     // RPC ends on stdin EOF. Keep it open only while this child owns residency.
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, PI_FABRIC_RESIDENT_CONFIG: configPath },
+    env: { ...stripPaneAttachmentEnv(process.env), PI_FABRIC_RESIDENT_CONFIG: configPath },
   });
   let seenOwner = false;
   let claimedOwner = false;

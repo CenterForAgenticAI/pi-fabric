@@ -11,6 +11,7 @@ import {
   releaseShortLock,
   tryAcquireShortLock,
 } from "../core/atomic-write.js";
+import { stripPaneAttachmentEnv } from "../core/pane-env.js";
 import { resolveScriptRuntime } from "../agents/transports/process-utils.js";
 import {
   DAEMON_PROTOCOL_VERSION,
@@ -19,6 +20,7 @@ import {
   resolveDaemonEntry,
   resolveDaemonPaths,
   type DaemonAnswerApprovalParams,
+  type DaemonAnswerQuestionPresentationParams,
   type DaemonAnswerUiPromptParams,
   type DaemonBashExecParams,
   type DaemonBeforeSwitchParams,
@@ -86,10 +88,18 @@ export interface DaemonClientWatchHandlers {
   onUiState?: (state: DaemonUiStateSnapshot) => void;
   onUiPromptRequest?: (prompt: DaemonUiPromptRequest) => void;
   onUiPromptCancelled?: (requestId: string) => void;
+  /**
+   * `question_presentation_request`, delivered only on a watch with
+   * `questionPresentation: true`. Unparsed: hand it to `QuestionPresentationClient`.
+   */
+  onQuestionPresentationRequest?: (request: unknown) => void;
+  onQuestionPresentationCancelled?: (attemptId: string) => void;
 }
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+// Only the interactive TUI can wait for a person to answer a command or shortcut dialog.
+const INTERACTIVE_COMMAND_TIMEOUT_MS = 24 * 60 * 60_000;
 
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -261,6 +271,7 @@ export class FabricDaemonClient {
         detached: true,
         stdio: ["ignore", logFd, logFd],
         windowsHide: true,
+        env: stripPaneAttachmentEnv(process.env),
       });
     } finally {
       fs.closeSync(logFd);
@@ -351,6 +362,12 @@ export class FabricDaemonClient {
       case "ui_prompt_cancelled":
         handlers.onUiPromptCancelled?.(ev.requestId);
         break;
+      case "question_presentation_request":
+        handlers.onQuestionPresentationRequest?.(ev.request);
+        break;
+      case "question_presentation_cancelled":
+        if (typeof ev.attemptId === "string") handlers.onQuestionPresentationCancelled?.(ev.attemptId);
+        break;
     }
   }
 
@@ -411,16 +428,16 @@ export class FabricDaemonClient {
     return this.call("commands.list");
   }
 
-  runCommand(params: DaemonRunCommandParams): Promise<{ handled: boolean; output?: string }> {
-    return this.call("conversation.command", params);
+  runCommand(params: DaemonRunCommandParams, mode?: "interactive"): Promise<{ handled: boolean; output?: string }> {
+    return this.call("conversation.command", params, mode === "interactive" ? INTERACTIVE_COMMAND_TIMEOUT_MS : undefined);
   }
 
   listShortcuts(): Promise<{ shortcuts: DaemonShortcutInfo[] }> {
     return this.call("shortcuts.list");
   }
 
-  runShortcut(params: DaemonRunShortcutParams): Promise<{ handled: boolean; output?: string }> {
-    return this.call("conversation.shortcut", params);
+  runShortcut(params: DaemonRunShortcutParams, mode?: "interactive"): Promise<{ handled: boolean; output?: string }> {
+    return this.call("conversation.shortcut", params, mode === "interactive" ? INTERACTIVE_COMMAND_TIMEOUT_MS : undefined);
   }
 
   listResources(): Promise<DaemonDiscoveredResources> {
@@ -441,6 +458,12 @@ export class FabricDaemonClient {
 
   answerUiPrompt(params: DaemonAnswerUiPromptParams): Promise<{ accepted: boolean }> {
     return this.call("conversation.answerUiPrompt", params);
+  }
+
+  answerQuestionPresentation(
+    params: DaemonAnswerQuestionPresentationParams,
+  ): Promise<{ accepted: true } | { accepted: false; error: string }> {
+    return this.call("conversation.answerQuestionPresentation", params);
   }
 
   syncUiClientState(params: DaemonSyncUiClientStateParams): Promise<{ ok: boolean }> {

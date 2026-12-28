@@ -90,6 +90,12 @@ export interface AgentRunRequest {
   /** Host-only attenuation across resident dispatch. Presence can only deny, never grant. */
   recursiveToolAuthority?: "deny";
   timeoutMs?: number;
+  /**
+   * Turn limit for this child alone, replacing agents.maxTurnsPerChild. A positive
+   * integer up to max(agents.maxTurnsPerChildCeiling, agents.maxTurnsPerChild);
+   * see src/agents/child-limits.ts.
+   */
+  maxTurns?: number;
   extensions?: boolean;
   recursive?: boolean;
   /** Leaf or recursive execution cwd; relative to the immediate caller, independent of project/mesh lineage. */
@@ -179,6 +185,25 @@ export interface AgentCompactionStatus {
   error?: string;
 }
 
+/**
+ * A child question backed by an outside record (for example `pi-decision`). Fabric
+ * raises no decision for it; the run record names it while it is open, so a
+ * supervisor never has to read the child's event log.
+ */
+export interface AgentExternalQuestion {
+  requestId: string;
+  /** The child's title, single line and capped. */
+  title: string;
+  externalRecord: { system: string; id: string };
+  /** The run holds this question with no deadline. */
+  hold: boolean;
+  options?: string[];
+  /** Epoch ms the question opened. */
+  openedAt: number;
+  /** Epoch ms after which an unheld question is withdrawn. */
+  deadline?: number;
+}
+
 export interface AgentRunRecord {
   /** Requested launch model; model below follows verified state/assistant attribution. */
   requestedModel?: string;
@@ -225,7 +250,7 @@ export interface AgentRunRecord {
   nestedAgents?: AgentRunRecord[];
   pendingMessages?: { steering: string[]; followUp: string[] };
   /** Set while a routed child dialog waits for an answer (status detail waiting_for_answer). */
-  blockedOn?: { decisionId?: string; since: number };
+  blockedOn?: { decisionId?: string; since: number; externalQuestion?: AgentExternalQuestion };
   compaction?: AgentCompactionStatus;
   /** Settlement diff summary of a worktree: true run; `worktree` stays the path. */
   worktreeResult?: AgentWorktreeResult;

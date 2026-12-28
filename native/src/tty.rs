@@ -317,6 +317,12 @@ fn get_tmpdir_clean() -> PathBuf {
  * CLI routing and Node fallback
  * ========================================================================== */
 
+#[test]
+fn delegate_mcp_passthrough() {
+    assert!(is_passthrough_first_arg("delegate-mcp"));
+    assert!(!is_passthrough_first_arg("delegate-mcp-extra"));
+}
+
 fn is_passthrough_first_arg(arg: &str) -> bool {
     matches!(
         arg,
@@ -327,6 +333,7 @@ fn is_passthrough_first_arg(arg: &str) -> bool {
             | "mesh"
             | "decisions"
             | "daemon"
+            | "delegate-mcp"
             | "attach"
             | "auth"
             | "config"

@@ -3,7 +3,9 @@ import type {
   BashOperations,
   BashToolOptions,
   CompactionResult,
+  ExtensionAPI,
   ExtensionContext,
+  ExtensionUIContext,
   SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -99,6 +101,9 @@ export interface FabricAgentRunEventV1 {
 
 /** Host-local request: run a saved program or caller-supplied code without the model, like `/fabric run`. */
 export const FABRIC_PROGRAM_RUN_EVENT = "pi-fabric:program:run:v1";
+
+/** @caair/pi-agy asks this window for a fabric_exec adapter: payload `{ register(adapter) }`, emitted synchronously. */
+export const PI_AGY_HOST_BRIDGE_QUERY_EVENT = "pi-agy:host-bridge:query:v1";
 
 export type FabricProgramRunReplyV1 =
   | { ok: true; program: string; value: unknown; logs: string[] }
@@ -794,6 +799,8 @@ export type FabricDecisionsCapabilityResultV1 =
       maxTextChars: number;
       minTimeoutMs: number;
       maxTimeoutMs: number;
+      /** True when the request `source` is in `decisions.supervisorSources`, so `supervisor` is honoured. */
+      supervisor: boolean;
     }
   | { ok: true; available: false; reason: string }
   | { ok: false; error: string };
@@ -805,11 +812,19 @@ export type FabricDecisionsCapabilityResultV1 =
 export interface FabricDecisionsCapabilityRequestV1 {
   version: 1;
   context: ExtensionContext;
+  /**
+   * The asking extension, as in `FabricDecisionRequestV1.source`. Lets Fabric
+   * report whether that source may name a supervisor holder.
+   */
+  source?: string;
   claim: () => boolean;
   respond: (result: FabricDecisionsCapabilityResultV1) => void;
 }
 
-/** One question for a person. Fabric always holds it for `"user"` and never applies a default. */
+/**
+ * One question for a person. Fabric holds it for `"user"` and never applies a
+ * default; a trusted source may first name a supervisor (see `supervisor`).
+ */
 export interface FabricDecisionQuestionV1 {
   title: string;
   body?: string;
@@ -923,6 +938,15 @@ export interface FabricDecisionRequestV1 {
    * `[A-Za-z0-9@][A-Za-z0-9@._/-]{0,63}`; omit it to record the session.
    */
   source?: string;
+  /**
+   * A Fabric participant id such as `session:<piSessionId>` that holds the
+   * decision first. Honoured only when `source` is listed in the host's
+   * `decisions.supervisorSources`; otherwise it is ignored and the user holds
+   * the decision. `question.timeoutMs` is how long the supervisor holds it.
+   * The chain is `[supervisor:<id>, "user"]`, never `root`, and the supervisor
+   * cannot be `user`, `root`, an `extension:` id, or the raising session.
+   */
+  supervisor?: string;
   /** Called once the decision is stored, before waiting starts. */
   onRaised?: (id: string) => void;
   claim: () => boolean;
@@ -939,7 +963,8 @@ export const readFabricDecisionsCapabilityRequestV1 = (
     typeof record.context !== "object" ||
     record.context === null ||
     typeof record.claim !== "function" ||
-    typeof record.respond !== "function"
+    typeof record.respond !== "function" ||
+    (record.source !== undefined && typeof record.source !== "string")
   ) {
     return undefined;
   }
@@ -986,6 +1011,7 @@ export const readFabricDecisionRequestV1 = (
     typeof record.respond !== "function" ||
     (signal !== undefined && (typeof signal !== "object" || signal === null || typeof signal.aborted !== "boolean")) ||
     (record.source !== undefined && typeof record.source !== "string") ||
+    (record.supervisor !== undefined && typeof record.supervisor !== "string") ||
     (record.onRaised !== undefined && typeof record.onRaised !== "function")
   ) {
     return undefined;
@@ -1041,6 +1067,13 @@ export interface FabricQuestionRenderInputV1 {
    * when the asking child run settles. Fabric then uses the stored record.
    */
   signal: AbortSignal;
+  /**
+   * Present on a daemon conversation, where `ui` has no terminal (`ctx.mode`
+   * is `"rpc"`): shows questions on the attached client's terminal through
+   * the presenter that client configured locally. The renderer keeps lookup,
+   * authorization and settlement; the client only displays and answers.
+   */
+  present?: FabricQuestionPresentV1;
 }
 
 /**
@@ -1064,6 +1097,140 @@ export type FabricQuestionRenderResultV1 =
 export type FabricQuestionRendererV1 = (
   input: FabricQuestionRenderInputV1,
 ) => FabricQuestionRenderResultV1 | undefined | Promise<FabricQuestionRenderResultV1 | undefined>;
+
+/** Question categories a presenter may style; the same values as pi-ask style asks. */
+export type FabricPresentQuestionCategoryV1 = "implementation" | "scope-product" | "security-permission";
+
+/**
+ * One question shown on a client terminal. Pure display data: answers name
+ * options by zero-based index, never by label.
+ */
+export interface FabricPresentQuestionV1 {
+  /** Unique within one presentation; control characters are refused. */
+  id: string;
+  question: string;
+  description?: string;
+  options: Array<{ label: string; description?: string }>;
+  multi?: boolean;
+  /** Zero-based index into `options`. */
+  recommended?: number;
+  /** Integer 0–100. */
+  confidence?: number;
+  /** Zero-based indices that start checked; multi-select only. Never an answer. */
+  defaults?: number[];
+  /** Whether free text is offered. Default true. */
+  allowCustom?: boolean;
+  category?: FabricPresentQuestionCategoryV1;
+}
+
+/** What a renderer asks a client terminal to show. */
+export interface FabricQuestionPresentationV1 {
+  version: 1;
+  /**
+   * Canonical order. A presenter may show another order (for example the
+   * recommended option first) but must restore indices before it answers.
+   */
+  questions: FabricPresentQuestionV1[];
+  /** One line shown muted in the frame header, for example where else the ask is open. */
+  notice?: string;
+  /** The ask must be answered by a person in focus; a presenter must not offer automated paths. */
+  personOnly?: boolean;
+  /**
+   * Ask the single question as a one-line text field (`ui.input`) instead of a
+   * choice list. The question has no options and allows free text.
+   */
+  text?: { placeholder?: string };
+  /** Epoch ms, display only. The renderer's signal owns expiry and cancels the presentation. */
+  deadline?: number;
+}
+
+/** A note on one selected option or on the free-text answer. */
+export interface FabricPresentAnswerNoteV1 {
+  target: { kind: "option"; index: number } | { kind: "custom" };
+  text: string;
+}
+
+/** One answered question, in canonical option indices. */
+export interface FabricPresentAnswerV1 {
+  id: string;
+  status: "answered";
+  selected: number[];
+  customText?: string;
+  note?: string;
+  notes?: FabricPresentAnswerNoteV1[];
+}
+
+/**
+ * What the person did. `answered` carries one answer per question in
+ * canonical order. `dismissed`: the person closed it without deciding (Esc).
+ * `cancelled`: the person or the renderer's signal cancelled it. `declined`:
+ * the client has no presenter for it, so the renderer should fall back.
+ * `unavailable`: no client, a disconnect, or a failing presenter. Only the
+ * renderer settles anything; none of these outcomes settles a record.
+ */
+export type FabricQuestionPresentationResultV1 =
+  | { status: "answered"; answers: FabricPresentAnswerV1[]; comment?: string }
+  | { status: "dismissed" | "cancelled" | "declined" }
+  | { status: "unavailable"; reason?: string };
+
+/**
+ * Show `presentation` on the attached client terminal. Never rejects. Aborting
+ * `signal` (settled elsewhere, expired, run ended) withdraws the presentation
+ * from the client and resolves `cancelled`.
+ */
+export type FabricQuestionPresentV1 = (
+  presentation: FabricQuestionPresentationV1,
+  options: { signal: AbortSignal },
+) => Promise<FabricQuestionPresentationResultV1>;
+
+/**
+ * Named export of a local question presenter entry: a module the person
+ * configures in their own client by absolute path. The client imports that one
+ * module on the first question and calls the factory once; it never loads the
+ * conversation's other extensions, and the daemon never names the module.
+ */
+export const FABRIC_LOCAL_QUESTION_PRESENTER_EXPORT = "createFabricQuestionPresenter";
+
+/**
+ * The client's TUI primitives, with Pi's own signatures. `ui.custom` mounts a
+ * component in the client terminal (`blocked` reports OSC 7501 status);
+ * `ui.input` honours `signal`; `on` delivers `ui_prompt_start` and
+ * `ui_prompt_end` for the client's own dialogs, so a presenter can wait while
+ * another prompt is open. No other event fires.
+ */
+export interface FabricLocalQuestionPresenterHostV1 {
+  version: 1;
+  mode: "tui";
+  ui: Pick<ExtensionUIContext, "custom" | "input" | "notify">;
+  on: ExtensionAPI["on"];
+  cwd: string;
+  agentDir: string;
+}
+
+/** One presentation for a local presenter, with its daemon correlation. */
+export interface FabricLocalQuestionPresentationRequestV1 {
+  /** Unique per attempt; a reply for a finished attempt is refused. */
+  attemptId: string;
+  conversationId: string;
+  surface: FabricQuestionRenderSurfaceV1;
+  presentation: FabricQuestionPresentationV1;
+}
+
+export interface FabricLocalQuestionPresenterV1 {
+  /**
+   * Show one request. Return `undefined` to decline. `signal` aborts when the
+   * daemon withdraws the attempt or the client closes; the reply is then dropped.
+   */
+  present(
+    request: FabricLocalQuestionPresentationRequestV1,
+    options: { signal: AbortSignal },
+  ): Promise<FabricQuestionPresentationResultV1 | undefined>;
+  dispose?(): void;
+}
+
+export type FabricLocalQuestionPresenterFactoryV1 = (
+  host: FabricLocalQuestionPresenterHostV1,
+) => FabricLocalQuestionPresenterV1 | Promise<FabricLocalQuestionPresenterV1>;
 
 export interface FabricQuestionRendererRegistrationV1 {
   version: 1;

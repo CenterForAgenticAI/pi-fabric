@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { isGuardedContainerTool, isReadOnlyTool } from "../agents/write-guard.js";
 
 const SKIP_DIRS = new Set([".git", "node_modules"]);
 const MAX_READ_CACHE_ENTRIES = 1_024;
@@ -435,8 +436,21 @@ export class DaemonWorkspaceCache {
 
   /** Hook called by `ToolTask.afterTool` whenever a mutating tool executes in the daemon. */
   invalidateOnToolMutation(cwd: string, toolName: string, args: Record<string, unknown> | undefined): void {
-    if (toolName === "write" || toolName === "edit") {
-      const targetPath = typeof args?.path === "string" ? args.path : undefined;
+    if (!isGuardedContainerTool(toolName) && isReadOnlyTool(toolName)) return;
+    if (
+      toolName === "write" ||
+      toolName === "edit" ||
+      toolName === "replace" ||
+      toolName === "replace_match" ||
+      toolName === "insert" ||
+      toolName === "undo_last_change"
+    ) {
+      const targetPath =
+        (typeof args?.path === "string" && args.path) ||
+        (typeof args?.file_path === "string" && args.file_path) ||
+        (typeof args?.filePath === "string" && args.filePath) ||
+        (typeof args?.target === "string" && args.target) ||
+        undefined;
       if (targetPath) {
         const cleaned = targetPath.startsWith("@") ? targetPath.slice(1) : targetPath;
         this.invalidateFile(path.resolve(cwd, cleaned));
@@ -445,9 +459,7 @@ export class DaemonWorkspaceCache {
       }
       return;
     }
-    if (toolName === "bash" || toolName === "powershell" || toolName === "fabric_exec") {
-      this.invalidateRepo(cwd);
-    }
+    this.invalidateRepo(cwd);
   }
 
   dispose(): void {

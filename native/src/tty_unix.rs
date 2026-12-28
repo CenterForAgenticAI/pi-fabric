@@ -211,6 +211,7 @@ pub fn spawn_detached_host(
     let log_err = log_file.try_clone()?;
 
     let mut cmd = Command::new(node_bin);
+    crate::window_env::clear_host_pane_env(&mut cmd);
     cmd.arg(bootstrap_path)
         .arg("--agent-dir")
         .arg(agent_dir)

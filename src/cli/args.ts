@@ -5,7 +5,7 @@ import type { FabricThinking } from "../thinking.js";
 export type CliMode = "tui" | "text" | "json" | "rpc" | "compat-pi";
 
 export interface ParsedFabricCliArgs {
-  subcommand?: "mesh" | "decisions" | "daemon" | "attach" | "help" | "version";
+  subcommand?: "mesh" | "decisions" | "daemon" | "delegate-mcp" | "attach" | "help" | "version";
   subcommandArgv: string[];
   mode?: "text" | "json" | "rpc";
   print: boolean;
@@ -48,7 +48,7 @@ const VALID_THINKING = new Set<FabricThinking>([
   "max",
 ]);
 
-const SUBCOMMANDS = new Set(["mesh", "decisions", "daemon", "attach"]);
+const SUBCOMMANDS = new Set(["mesh", "decisions", "daemon", "delegate-mcp", "attach"]);
 
 export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
   const result: ParsedFabricCliArgs = {
@@ -68,7 +68,7 @@ export function parseFabricCliArgs(argv: string[]): ParsedFabricCliArgs {
   };
 
   const first = argv[0];
-  if (first === "mesh" || first === "decisions" || first === "daemon" || first === "attach") {
+  if (first === "mesh" || first === "decisions" || first === "daemon" || first === "delegate-mcp" || first === "attach") {
     result.subcommand = first;
     result.subcommandArgv = argv.slice(1);
     return result;
@@ -301,6 +301,7 @@ export function formatCliUsage(): string {
     "",
     "Commands:",
     "  daemon <start|stop|status|ls|logs|abort>  Manage the shared sharded pi-durable daemon",
+    "  delegate-mcp [options]                    Run stdio MCP server for Tier 1 -> Tier 2 delegation",
     "  attach <conversation-id>                  Attach the lightweight TUI to a running daemon conversation",
     "  mesh <subcommand>                         Inspect or publish to the Fabric project mesh",
     "  decisions <subcommand>                    Manage routed human decisions",
