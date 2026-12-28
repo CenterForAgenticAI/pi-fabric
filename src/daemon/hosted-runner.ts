@@ -9,6 +9,7 @@ import type {
 } from "../agents/runner-registry.js";
 import type { AgentUsage } from "../agents/types.js";
 import { FabricDaemonClient, type DaemonClientOptions, type DaemonSettlementEvent } from "./client.js";
+import { runtimeLoaderDiagnostic } from "../agents/transports/process-utils.js";
 import type { DaemonConversationSummary, DaemonPendingApproval } from "./protocol.js";
 
 export interface SharedDaemonLocator {
@@ -346,7 +347,7 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
       const seedMessages = !context.actorId ? readPiSeedMessages(context.sessionFile) : undefined;
       // The run's own limit (request maxTurns) wins over the runner-wide default.
       const maxTurns = context.maxTurns ?? options.maxTurnsPerChild;
-      await client.createConversation({
+      const conversation = await client.createConversation({
         id: locator.conversationId,
         kind: context.actorId ? "actor" : "agent",
         name: context.actorName ?? context.name,
@@ -369,7 +370,21 @@ export function createSharedDaemonHostedRunner(options: SharedDaemonRunnerOption
         lineage: context.lineage,
         ...(context.schema ? { schema: context.schema } : {}),
         ...(seedMessages ? { seedMessages } : {}),
+      }).catch((error: unknown) => {
+        // Older daemons send only the pre-ready exit message over RPC.
+        const message = error instanceof Error ? error.message : String(error);
+        const loader = runtimeLoaderDiagnostic(/^Shard \d+ exited before ready \([^)]+\): ([\s\S]*)$/.exec(message)?.[1]);
+        if (!loader) {
+          throw error;
+        }
+        reporter.fail({
+          retryable: false,
+          error: "Shard runtime loader failed. Verify Node works. Restart only the affected worker daemon when idle; stopping all daemons also closes interactive windows. " +
+            `Diagnostic: ${loader}`,
+        });
+        return undefined;
       });
+      if (!conversation) return;
 
       const active = await attachWatch(client, locator, reporter);
       const content = context.images?.length
